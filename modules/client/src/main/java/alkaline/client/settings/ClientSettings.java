@@ -41,6 +41,13 @@ public final class ClientSettings {
         }
     }
 
+    /**
+     * The material of glass surfaces. Frosted blurs what lies behind them. Liquid is a lens: a squircle bezel bends
+     * the light at the rim (Snell refraction, faint dispersion), a highlight runs along the edge facing the light,
+     * and a soft shadow follows what is behind; the surfaces on top grow clearer so the lensing shows.
+     */
+    public enum GlassStyle { FROSTED, LIQUID }
+
     /** Vanilla's view bobbing, plus Minimal: the hand bobs while the camera stays level. */
     public enum ViewBobbing { OFF, MINIMAL, FULL }
 
@@ -150,8 +157,12 @@ public final class ClientSettings {
             "menu.background", "Interface", "Menu background", "Animated scene behind the menus.",
             Background.class, Background.FLUID));
     public static final Setting.BooleanSetting MENU_GLASS = BUILDER.add(Setting.bool(
-            "menu.glass", "Interface", "Frosted surfaces",
-            "Blur the scene behind menu panels and buttons. HUD elements have their own Blur option.", true));
+            "menu.glass", "Interface", "Glass surfaces",
+            "Glass behind menu panels and buttons. HUD elements have their own Blur option.", true));
+    public static final Setting.EnumSetting<GlassStyle> GLASS_STYLE = BUILDER.add(Setting.choice(
+            "interface.glass_style", "Interface", "Glass",
+            "Frosted blurs the scene behind surfaces. Liquid also bends light at their edges, like a lens.",
+            GlassStyle.class, GlassStyle.LIQUID));
     /** The HUD's redraw cap, in Hz; {@link #HUD_RATE_DISPLAY} follows the display's refresh rate. */
     public static final Setting.IntSetting HUD_RATE = BUILDER.add(Setting.integer(
             "interface.hud_rate", "Interface", "HUD frame rate",

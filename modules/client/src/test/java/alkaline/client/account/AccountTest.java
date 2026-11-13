@@ -54,4 +54,24 @@ class AccountTest {
         assertTrue(accounts.state() instanceof AccountManager.State.SignedIn);
         assertFalse(Files.exists(directory.resolve("account.json")));
     }
+
+    /** Review finding B4: a restore that finishes after sign-out must not save the token or sign the player in. */
+    @Test
+    void signInFinishingAfterSignOutIsDropped(@TempDir Path directory) {
+        Path file = directory.resolve("account.json");
+        AccountManager accounts = new AccountManager(file, OAuthClient.fromEnvironment());
+        long started = accounts.generation();
+        accounts.signOut();
+        MinecraftProfile profile = new MinecraftProfile("id", "Steve", null);
+        accounts.complete(new MicrosoftAuth.Result(new MinecraftSession(profile, "token", 0L), "refresh"), started);
+        assertFalse(Files.exists(file));
+        assertTrue(accounts.state() instanceof AccountManager.State.SignedOut);
+        assertEquals(null, accounts.session());
+
+        // A sign-in of the current generation still completes.
+        accounts.complete(new MicrosoftAuth.Result(new MinecraftSession(profile, "token", 0L), "refresh"),
+                accounts.generation());
+        assertTrue(Files.exists(file));
+        assertTrue(accounts.state() instanceof AccountManager.State.SignedIn);
+    }
 }

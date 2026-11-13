@@ -9,6 +9,14 @@ import org.junit.jupiter.api.Test;
 
 class VanillaFontTest {
     @Test
+    void styleCodeTableMatchesTheLowerCasedLookupForAscii() {
+        for (char c = 0; c < 128; c++) {
+            assertEquals("0123456789abcdefklmnor".indexOf(Character.toLowerCase(c)), VanillaFont.STYLE_CODES[c],
+                    "char " + (int) c);
+        }
+    }
+
+    @Test
     void atlasIndexIsTheFirstCellHoldingTheCharacter() {
         StringBuilder table = new StringBuilder();
         for (int index = 0; index < 256; index++) {

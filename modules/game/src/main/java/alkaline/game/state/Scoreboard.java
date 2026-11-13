@@ -23,7 +23,7 @@ public final class Scoreboard {
     public enum Visibility {
         ALWAYS, NEVER, HIDE_FOR_OTHER_TEAMS, HIDE_FOR_OWN_TEAM;
 
-        /** Team.EnumVisible.func_178824_a; an unknown name counts as always. */
+        /** A visibility rule by its protocol name; an unknown name counts as always. */
         static Visibility of(String name) {
             if (name != null) {
                 for (Visibility value : values()) {
@@ -47,6 +47,14 @@ public final class Scoreboard {
     private String sidebarObjective;
     private String belowNameObjective;
     private int version;
+    /**
+     * Name tag texts already built at {@link #memoVersion}: every tagged player asked for both each frame, and
+     * each answer was a new concatenated string. Cleared when anything changes, and when they grow past a bound.
+     */
+    private final Map<String, String> formatted = new HashMap<>();
+    private final Map<String, String> belowNames = new HashMap<>();
+    private int memoVersion = -1;
+    private static final int MEMO_LIMIT = 1024;
 
     /** Bumped on every change, so the HUD rebuilds its lines only when something changed. */
     public int version() {
@@ -147,7 +155,25 @@ public final class Scoreboard {
     /** ScorePlayerTeam.formatPlayerName: the team's prefix and suffix around a name (with § codes). */
     public String format(String name) {
         Team info = teamOf(name);
-        return info == null ? name : info.prefix() + name + info.suffix();
+        if (info == null) {
+            return name;
+        }
+        refreshMemo();
+        String text = formatted.get(name);
+        if (text == null) {
+            text = info.prefix() + name + info.suffix();
+            formatted.put(name, text);
+        }
+        return text;
+    }
+
+    /** Drops remembered texts once the scoreboard has changed since they were built, or when there are too many. */
+    private void refreshMemo() {
+        if (memoVersion != version || formatted.size() > MEMO_LIMIT || belowNames.size() > MEMO_LIMIT) {
+            formatted.clear();
+            belowNames.clear();
+            memoVersion = version;
+        }
     }
 
     /** The team a player (by name) belongs to, or null (World.getScoreboard().getPlayersTeam). */
@@ -170,9 +196,15 @@ public final class Scoreboard {
         if (belowNameObjective == null || !objectives.containsKey(belowNameObjective)) {
             return null;
         }
-        int points = scores.getOrDefault(belowNameObjective, Map.of()).getOrDefault(player, 0);
-        String title = objectives.get(belowNameObjective);
-        return points + " " + (title == null ? belowNameObjective : title);
+        refreshMemo();
+        String text = belowNames.get(player);
+        if (text == null) {
+            int points = scores.getOrDefault(belowNameObjective, Map.of()).getOrDefault(player, 0);
+            String title = objectives.get(belowNameObjective);
+            text = points + " " + (title == null ? belowNameObjective : title);
+            belowNames.put(player, text);
+        }
+        return text;
     }
 
     /**

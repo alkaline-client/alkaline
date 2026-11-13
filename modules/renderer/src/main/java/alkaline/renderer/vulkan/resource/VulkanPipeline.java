@@ -80,10 +80,13 @@ public final class VulkanPipeline implements AutoCloseable {
     private final long layout;
     private long pipeline;
     private boolean closed;
+    /** The Vulkan color format of an offscreen pipeline's target (as the renderer creates such targets). */
+    private final int offscreenColorFormat;
 
     VulkanPipeline(VulkanRenderer owner, VkDevice device, PipelineSpec spec, long imageSetLayout,
-                   int mainColorFormat, int depthFormat) {
+                   int offscreenColorFormat, int mainColorFormat, int depthFormat) {
         this.owner = Objects.requireNonNull(owner, "owner");
+        this.offscreenColorFormat = offscreenColorFormat;
         this.device = Objects.requireNonNull(device, "device");
         this.spec = Objects.requireNonNull(spec, "spec");
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -265,7 +268,7 @@ public final class VulkanPipeline implements AutoCloseable {
                     .sType(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO)
                     .colorAttachmentCount(1)
                     .pColorAttachmentFormats(stack.ints(GammaSpace.attachmentFormat(
-                            main ? mainColorFormat : spec.offscreenFormat().vulkanFormat(), spec.gammaSpace())))
+                            main ? mainColorFormat : offscreenColorFormat, spec.gammaSpace())))
                     .depthAttachmentFormat(main || spec.offscreenDepth() ? depthFormat : VK_FORMAT_UNDEFINED);
             VkGraphicsPipelineCreateInfo.Buffer info = VkGraphicsPipelineCreateInfo.calloc(1, stack)
                     .sType(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO)

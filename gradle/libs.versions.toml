@@ -10,6 +10,9 @@ javacpp = "1.5.14"
 ffmpeg = "8.1.2-1.5.14"
 # Material You ("Monet") tonal palettes and dynamic schemes; Kotlin port of Google's material-color-utilities.
 material-color-utilities = "5.0.1"
+# Primitive-keyed collections for hot paths (no boxing). The core artifact only: int, long, double and object
+# collections, about 6.6 MB instead of the full jar's 23 MB.
+fastutil = "8.5.19"
 
 [libraries]
 lwjgl = { module = "org.lwjgl:lwjgl", version.ref = "lwjgl" }
@@ -22,6 +25,7 @@ javacpp = { module = "org.bytedeco:javacpp", version.ref = "javacpp" }
 ffmpeg = { module = "org.bytedeco:ffmpeg", version.ref = "ffmpeg" }
 compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "material3" }
 material-color-utilities = { module = "com.materialkolor:material-color-utilities", version.ref = "material-color-utilities" }
+fastutil-core = { module = "it.unimi.dsi:fastutil-core", version.ref = "fastutil" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
 junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }

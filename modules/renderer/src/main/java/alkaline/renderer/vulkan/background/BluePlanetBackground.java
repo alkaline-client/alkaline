@@ -11,28 +11,38 @@ import java.util.Objects;
 import org.lwjgl.system.MemoryUtil;
 
 /**
- * "Blue Planet": deep space, a procedurally generated Earth with a scattering atmosphere, and a large satellite
- * in the foreground. Needs no game assets. On the first frame the planet is baked into one 2048x2048 map (surface
- * and clouds on top, ocean/elevation/lights/ice below); afterwards each frame is one full-screen pass of analytic
- * ray tracing, a few texture reads, an 8-sample atmosphere, and a 4x-supersampled satellite near its silhouette.
+ * "Blue Planet": deep space, a procedurally generated Earth with a scattering atmosphere, the Moon, the bright
+ * planets, and a large satellite in the foreground. Needs no game assets. The Earth and Moon are first baked into
+ * one 2048x2560 map, a strip per frame so no single draw runs long (the menu's loading screen stays up until it is
+ * done); afterwards each frame is one full-screen pass of analytic ray tracing, a few texture reads, an 8-sample
+ * atmosphere, and a 4x-supersampled satellite near its silhouette.
  *
- * <p>Composition: the menu sits on the left, so the planet fills the lower right and the satellite floats above
- * its limb, slowly turning its wings toward the sun.
+ * <p>Composition: the menu sits in the middle, so the planet fills the lower right, the satellite floats above its
+ * limb, and the Moon hangs in the empty lower left. The sun is behind the camera, up and to the left: the
+ * satellite's wings turn their cells toward it and so toward the viewer, and the Earth shows its day side with
+ * the terminator and city lights at its right edge. The Moon shows today's real
+ * phase, and Venus, Mars, Jupiter and Saturn sit at today's real elongations from the sun ({@link SkyEphemeris}).
  */
 public final class BluePlanetBackground implements MenuBackground {
     public static final String ID = "blue_planet";
-    private static final int MAP_SIZE = 2048;
+    private static final int MAP_WIDTH = 2048;
+    private static final int MAP_HEIGHT = 2560;
+    /** Rows baked per frame: about 1/40 of the map, a few milliseconds on a mid-range GPU. */
+    private static final int BAKE_ROWS = 64;
+    /** Seconds the Earth and Moon take to fade in when the background was switched to after the menu opened. */
+    private static final float REVEAL_SECONDS = 1.2f;
+    /** How often the sky's real-time positions are recomputed; they move by well under a pixel in this time. */
+    private static final long EPHEMERIS_MILLIS = 60_000L;
     private static final int PUSH_BYTES = 128;
     private static final float TAN_HALF_FOV = (float) Math.tan(Math.toRadians(25.0));
     private static final float EARTH_RADIUS = 3.4f;
     private static final float EARTH_DISTANCE = 8.2f;
     private static final float SATELLITE_DISTANCE = 4.2f;
     private static final float SATELLITE_SCALE = 0.62f;
-    /** Farthest model point from the satellite origin, in model units (wing tips). */
-    private static final float SATELLITE_BOUNDS = 3.3f;
-    /** Where the sun sits on screen (normalized device coordinates, y up): upper left, clear of the menu. */
-    private static final float SUN_NDC_X = -0.70f;
-    private static final float SUN_NDC_Y = 0.62f;
+    /** Direction toward the sun in view space (normalized below): behind the camera, up and to the left. */
+    private static final float SUN_X = -0.80f;
+    private static final float SUN_Y = 0.36f;
+    private static final float SUN_Z = 0.42f;
 
     private final VulkanRenderTarget surface;
     private final VulkanPipeline bake;
@@ -41,12 +51,20 @@ public final class BluePlanetBackground implements MenuBackground {
     private final float[] sun = new float[3];
     private final float[] earth = new float[3];
     private final float[] satellite = new float[16];
-    private boolean baked;
+    private final float[] axisX = new float[3];
+    private final float[] axisY = new float[3];
+    private final float[] axisZ = new float[3];
+    private final float[] north = new float[3];
+    private final float[] planets = new float[SkyEphemeris.PLANETS];
+    private int bakedRows;
+    private float revealStart = -1f;
+    private long ephemerisMillis = Long.MIN_VALUE;
+    private float moonPhase;
     private long ticks;
 
     public BluePlanetBackground(VulkanRenderer renderer) {
         Objects.requireNonNull(renderer, "renderer");
-        surface = renderer.createRenderTarget(MAP_SIZE, MAP_SIZE, RenderTargetFormat.RGBA8_UNORM, true, true);
+        surface = renderer.createRenderTarget(MAP_WIDTH, MAP_HEIGHT, RenderTargetFormat.RGBA8_UNORM, true, true);
         VulkanPipeline createdBake = null;
         try {
             createdBake = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "blue_planet_bake.frag")
@@ -70,14 +88,22 @@ public final class BluePlanetBackground implements MenuBackground {
     }
 
     @Override
+    public boolean ready() {
+        return bakedRows >= MAP_HEIGHT;
+    }
+
+    @Override
     public void tick() {
         ticks++;
     }
 
     @Override
     public void render(VulkanFrame frame, VulkanRenderTarget target, float partialTick) {
-        if (!baked) {
+        float time = (ticks + partialTick) / 20f;
+        if (bakedRows < MAP_HEIGHT) {
+            // One strip per frame: the full map in one draw takes seconds on integrated GPUs, past the watchdog.
             frame.beginRendering(surface, false, 0f, 0f, 0f, 0f);
+            frame.setScissor(0, bakedRows, MAP_WIDTH, Math.min(BAKE_ROWS, MAP_HEIGHT - bakedRows));
             frame.bindPipeline(bake);
             push.clear();
             push.putFloat(0, 0.1871f);
@@ -85,15 +111,18 @@ public final class BluePlanetBackground implements MenuBackground {
             frame.pushConstants(push);
             frame.draw(3, 1, 0, 0);
             frame.endRendering();
-            baked = true;
+            bakedRows += BAKE_ROWS;
+        } else if (revealStart < 0f) {
+            revealStart = time;
         }
-        float time = (ticks + partialTick) / 20f;
+        float reveal = revealStart < 0f ? 0f : Math.min(1f, (time - revealStart) / REVEAL_SECONDS);
+        reveal = reveal * reveal * (3f - 2f * reveal);
+        updateEphemeris();
         float aspect = target.width() / (float) target.height();
 
-        // The sun is pinned to a screen position, so it stays in frame at any aspect ratio.
-        sun[0] = SUN_NDC_X * aspect * TAN_HALF_FOV;
-        sun[1] = SUN_NDC_Y * TAN_HALF_FOV;
-        sun[2] = -1f;
+        sun[0] = SUN_X;
+        sun[1] = SUN_Y;
+        sun[2] = SUN_Z;
         normalizeInPlace(sun);
         // The planet's center sits below and right of the frame; a slow drift keeps the scene alive.
         float drift = (float) Math.sin(time * 0.021) * 0.10f;
@@ -101,6 +130,8 @@ public final class BluePlanetBackground implements MenuBackground {
         earth[1] = -2.9f + drift * 0.4f;
         earth[2] = -EARTH_DISTANCE;
         float wingAngle = writeSatellite(time, aspect);
+        satellite[3] = reveal;
+        satellite[7] = moonPhase;
 
         push.clear();
         for (int index = 0; index < 16; index++) {
@@ -108,10 +139,11 @@ public final class BluePlanetBackground implements MenuBackground {
         }
         push.putFloat(64, sun[0]).putFloat(68, sun[1]).putFloat(72, sun[2]).putFloat(76, time);
         push.putFloat(80, earth[0]).putFloat(84, earth[1]).putFloat(88, earth[2]).putFloat(92, EARTH_RADIUS);
-        push.putFloat(96, aspect).putFloat(100, TAN_HALF_FOV);
-        push.putFloat(104, time * 0.010f).putFloat(108, time * 0.0035f);
-        push.putFloat(112, SATELLITE_BOUNDS).putFloat(116, 1.1f).putFloat(120, 1f / target.height())
-                .putFloat(124, wingAngle);
+        push.putFloat(96, aspect).putFloat(100, TAN_HALF_FOV).putFloat(104, 1f / target.height())
+                .putFloat(108, wingAngle);
+        for (int index = 0; index < SkyEphemeris.PLANETS; index++) {
+            push.putFloat(112 + index * 4, planets[index]);
+        }
         push.limit(PUSH_BYTES);
 
         frame.beginRendering(target, false, 0f, 0f, 0f, 1f);
@@ -120,6 +152,35 @@ public final class BluePlanetBackground implements MenuBackground {
         frame.pushConstants(push);
         frame.draw(3, 1, 0, 0);
         frame.endRendering();
+    }
+
+    /**
+     * Refreshes the Moon's phase and the planets' elongations from the wall clock. With the sun behind the camera,
+     * the visible stretch of the ecliptic is the one far from the sun, where planets near opposition stand; when
+     * more of them are west of the sun today, the ecliptic is turned half a turn about the sun so they show
+     * (a rotation about the sun changes no angle between bodies).
+     */
+    private void updateEphemeris() {
+        long now = System.currentTimeMillis();
+        if (ephemerisMillis != Long.MIN_VALUE && now - ephemerisMillis < EPHEMERIS_MILLIS) {
+            return;
+        }
+        ephemerisMillis = now;
+        double t = SkyEphemeris.centuries(now);
+        moonPhase = (float) SkyEphemeris.moonPhaseAngle(t);
+        SkyEphemeris.planetElongations(t, planets);
+        int east = 0;
+        int west = 0;
+        for (float elongation : planets) {
+            float degrees = (float) Math.toDegrees(elongation);
+            east += degrees > 95f ? 1 : 0;
+            west += degrees < -95f ? 1 : 0;
+        }
+        if (west > east) {
+            for (int index = 0; index < planets.length; index++) {
+                planets[index] = -planets[index];
+            }
+        }
     }
 
     /**
@@ -132,11 +193,15 @@ public final class BluePlanetBackground implements MenuBackground {
         float x = 0.52f * aspect * halfHeight + 0.03f * (float) Math.sin(time * 0.07);
         float y = 0.30f * halfHeight + 0.04f * (float) Math.sin(time * 0.11);
         float z = -SATELLITE_DISTANCE;
-        float[] axisZ = normalize(new float[]{earth[0] - x, earth[1] - y, earth[2] - z});
+        // Scratch vectors, reused: this runs every frame and allocates nothing.
+        float[] axisZ = set(this.axisZ, earth[0] - x, earth[1] - y, earth[2] - z);
+        normalizeInPlace(axisZ);
         float sway = 0.12f * (float) Math.sin(time * 0.045);
-        float[] north = normalize(new float[]{-0.55f + sway, 1f, 0.35f});
-        float[] axisX = normalize(cross(north, axisZ));
-        float[] axisY = cross(axisZ, axisX);
+        float[] north = set(this.north, -0.55f + sway, 1f, 0.35f);
+        normalizeInPlace(north);
+        float[] axisX = cross(north, axisZ, this.axisX);
+        normalizeInPlace(axisX);
+        float[] axisY = cross(axisZ, axisX, this.axisY);
         float[] m = satellite;
         m[0] = axisX[0];
         m[1] = axisX[1];
@@ -159,8 +224,15 @@ public final class BluePlanetBackground implements MenuBackground {
         return (float) Math.atan2(sunX, sunZ);
     }
 
-    private static float[] cross(float[] a, float[] b) {
-        return new float[]{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    private static float[] set(float[] out, float x, float y, float z) {
+        out[0] = x;
+        out[1] = y;
+        out[2] = z;
+        return out;
+    }
+
+    private static float[] cross(float[] a, float[] b, float[] out) {
+        return set(out, a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
     }
 
     private static void normalizeInPlace(float[] vector) {
@@ -168,11 +240,6 @@ public final class BluePlanetBackground implements MenuBackground {
         vector[0] /= length;
         vector[1] /= length;
         vector[2] /= length;
-    }
-
-    private static float[] normalize(float[] vector) {
-        float length = (float) Math.sqrt(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]);
-        return new float[]{vector[0] / length, vector[1] / length, vector[2] / length};
     }
 
     @Override

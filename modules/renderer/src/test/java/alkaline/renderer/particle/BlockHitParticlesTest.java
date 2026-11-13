@@ -28,11 +28,11 @@ class BlockHitParticlesTest {
         for (int index = 0; index < count; index++) {
             effects.blockHit(10, 64, -3, STONE, face);
         }
-        ByteBuffer out = ByteBuffer.allocate(ParticleSystem.INSTANCE_BYTES * count).order(ByteOrder.nativeOrder());
-        assertEquals(count, system.writeInstances(out, 0, count, 0f, 0, 0, 0, ParticleType.Sheet.BLOCKS, false, null));
+        ByteBuffer out = ByteBuffer.allocate(ParticleRecords.INSTANCE_BYTES * count).order(ByteOrder.nativeOrder());
+        assertEquals(count, ParticleRecords.expand(system, out, 0f, 0, 0, 0, ParticleRecords.BLOCKS, null));
         float[][] positions = new float[count][];
         for (int index = 0; index < count; index++) {
-            int at = index * ParticleSystem.INSTANCE_BYTES;
+            int at = index * ParticleRecords.INSTANCE_BYTES;
             positions[index] = new float[]{out.getFloat(at), out.getFloat(at + 4), out.getFloat(at + 8)};
         }
         return positions;
@@ -68,13 +68,13 @@ class BlockHitParticlesTest {
         effects.blockHit(0, 0, 0, STONE, 1);
         effects.blockDestroyed(0, 0, 0, STONE);
         assertEquals(1 + 64, system.count());
-        ByteBuffer out = ByteBuffer.allocate(ParticleSystem.INSTANCE_BYTES * 65).order(ByteOrder.nativeOrder());
-        system.writeInstances(out, 0, 65, 0f, 0, 0, 0, ParticleType.Sheet.BLOCKS, false, null);
+        ByteBuffer out = ByteBuffer.allocate(ParticleRecords.INSTANCE_BYTES * 65).order(ByteOrder.nativeOrder());
+        ParticleRecords.expand(system, out, 0f, 0, 0, 0, ParticleRecords.BLOCKS, null);
         float hit = out.getFloat(12);
         float smallestBreak = Float.MAX_VALUE;
         float largestBreak = 0f;
         for (int index = 1; index < 65; index++) {
-            float scale = out.getFloat(index * ParticleSystem.INSTANCE_BYTES + 12);
+            float scale = out.getFloat(index * ParticleRecords.INSTANCE_BYTES + 12);
             smallestBreak = Math.min(smallestBreak, scale);
             largestBreak = Math.max(largestBreak, scale);
         }
@@ -90,8 +90,8 @@ class BlockHitParticlesTest {
         system.spawn(given, 0, 0, 0, 1.0, 0.5, -1.0);
         system.shrinkLast(0.2f, 0.6f);
         system.tick();
-        ByteBuffer out = ByteBuffer.allocate(ParticleSystem.INSTANCE_BYTES).order(ByteOrder.nativeOrder());
-        system.writeInstances(out, 0, 1, 1f, 0, 0, 0, ParticleType.Sheet.BLOCKS, false, null);
+        ByteBuffer out = ByteBuffer.allocate(ParticleRecords.INSTANCE_BYTES).order(ByteOrder.nativeOrder());
+        ParticleRecords.expand(system, out, 1f, 0, 0, 0, ParticleRecords.BLOCKS, null);
         assertEquals(0.2f, out.getFloat(0), 1e-5f);
         assertEquals((0.5f - 0.1f) * 0.2f + 0.1f, out.getFloat(4), 1e-5f);
         assertEquals(-0.2f, out.getFloat(8), 1e-5f);

@@ -85,6 +85,7 @@ fun AlkalineMenu(controller: MenuController) {
             LocalContentColor provides MaterialTheme.colorScheme.onSurface,
             LocalDisplayRate provides controller.displayRate,
             LocalFrosted provides config.get(ClientSettings.MENU_GLASS),
+            LocalLiquidGlass provides (config.get(ClientSettings.GLASS_STYLE) == ClientSettings.GlassStyle.LIQUID),
         ) {
             Box(Modifier.fillMaxSize()) {
                 if (controller.phase == MenuPhase.REVEAL) {
@@ -139,24 +140,28 @@ fun AlkalineMenu(controller: MenuController) {
                 if (controller.phase == MenuPhase.READY && controller.play == PlayPhase.PLAYING && overlay == Overlay.NONE) {
                     Crosshair(Modifier.align(Alignment.Center).graphicsLayer { alpha = worldFade.value })
                 }
-                if (controller.phase == MenuPhase.READY && overlay == Overlay.CLICK_GUI) {
+                val ready = controller.phase == MenuPhase.READY
+                // Screens over the game fade in and out; the pause card and modules dim the world as vanilla does.
+                OverlayLayer(ready && overlay == Overlay.CLICK_GUI, dim = 0.3f) {
                     ClickGui(controller)
                 }
-                if (controller.phase == MenuPhase.READY && overlay == Overlay.INVENTORY) {
+                // The inventory opens and closes instantly: refilling mid-fight, any fade reads as input lag.
+                if (ready && overlay == Overlay.INVENTORY) {
                     CompositionLocalProvider(alkaline.ui.hud.LocalHudSprites provides controller.hudSprites) {
                         ContainerScreen(controller.hud.frame, controller.inventoryInput) { controller.typing = it }
                     }
                 }
-                if (controller.phase == MenuPhase.READY && overlay == Overlay.SIGN) {
+                // Instant, like the inventory: the editor holds the keyboard until it leaves the composition.
+                if (ready && overlay == Overlay.SIGN) {
                     SignEditor(controller)
                 }
-                if (controller.phase == MenuPhase.READY && overlay == Overlay.SERVER_PACK) {
+                OverlayLayer(ready && overlay == Overlay.SERVER_PACK, dim = 0f) {
                     ServerPackPrompt(controller)
                 }
-                if (controller.phase == MenuPhase.READY && overlay == Overlay.PLUGIN) {
+                OverlayLayer(ready && overlay == Overlay.PLUGIN, dim = 0.3f) {
                     controller.pluginScreen?.let { alkaline.ui.plugins.PluginScreenPanel(it) { controller.closeOverlay() } }
                 }
-                if (controller.phase == MenuPhase.READY && overlay == Overlay.DEATH) {
+                OverlayLayer(ready && overlay == Overlay.DEATH, dim = 0f) {
                     DeathScreen(controller)
                 }
                 if (controller.phase == MenuPhase.READY && controller.serverPackProgress != null
@@ -175,8 +180,10 @@ fun AlkalineMenu(controller: MenuController) {
                         }
                     }
                 }
-                if (controller.phase == MenuPhase.READY && controller.play == PlayPhase.PAUSED
-                    && controller.page != MenuPage.SETTINGS && overlay == Overlay.NONE
+                OverlayLayer(
+                    ready && controller.play == PlayPhase.PAUSED && controller.page != MenuPage.SETTINGS
+                        && overlay == Overlay.NONE,
+                    dim = 0.3f,
                 ) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         PauseCard(controller)
@@ -212,6 +219,10 @@ fun AlkalineMenu(controller: MenuController) {
                     ) {
                         FadingGlass(320, 200, 160) { AccountChip(controller) }
                     }
+                }
+                // Above the pages: the EULA notice before the first singleplayer world.
+                OverlayLayer(controller.phase == MenuPhase.READY && controller.eulaPending != null, dim = 0f) {
+                    EulaPrompt(controller)
                 }
                 // Outside the game the menus show notifications in their bottom corner, with the menu's glass.
                 if (controller.phase == MenuPhase.READY && controller.play == PlayPhase.MENU) {

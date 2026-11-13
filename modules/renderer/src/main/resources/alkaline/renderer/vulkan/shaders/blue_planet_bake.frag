@@ -2,9 +2,12 @@
 // Original Alkaline shader; authored for this renderer on 2026-10-16.
 // Dedicated to the public domain under CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
 #version 450
-// Bakes the Blue Planet once into one square map holding two equirectangular layers:
-//   top half    rgb = surface albedo (linear), a = cloud coverage
-//   bottom half r = ocean, g = elevation, b = night lights, a = ice
+// Bakes the Blue Planet once into one 2048x2560 map holding three equirectangular layers:
+//   rows    0-1023  rgb = surface albedo (linear), a = cloud coverage
+//   rows 1024-2047  r = ocean, g = elevation, b = night lights, a = ice
+//   rows 2048-2559  left half: the Moon, r = albedo (linear), g = height; right half unused
+// The host bakes it in horizontal strips over several frames, so no single draw runs long enough to trip a
+// driver's GPU watchdog (2 s by default on Windows).
 // Noise is evaluated on the unit sphere, so there is no seam at the date line and no pinching at the poles.
 // Everything the scene shader needs per pixel is a texture read; nothing sparkles or aliases at runtime.
 layout(push_constant) uniform Bake {
@@ -161,9 +164,73 @@ float cloudCoverage(vec3 n) {
     return coverage * coverage * (3.0 - 2.0 * coverage);
 }
 
+// ---- moon -------------------------------------------------------------------------------------------------
+
+/** One octave of craters: a jittered point per cell, most cells empty. Adds to height and albedo. */
+void craters(vec3 p, float density, float depth, inout float height, inout float albedo) {
+    vec3 cell = floor(p);
+    for (int z = -1; z <= 1; z++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                vec3 c = cell + vec3(x, y, z);
+                vec3 h = hash33(c + 41.0);
+                if (h.x > density) {
+                    continue;
+                }
+                float radius = 0.18 + 0.32 * h.y * h.y;
+                float d = length(c + hash33(c) - p) / radius;
+                if (d < 1.6) {
+                    // Bowl, raised rim, and a halo of bright ejecta that young craters keep.
+                    float bowl = d < 1.0 ? (d * d - 1.0) : 0.0;
+                    float rim = exp(-pow((d - 1.0) / 0.16, 2.0));
+                    height += (bowl * 0.9 + rim * 0.35) * depth;
+                    float fresh = h.z;
+                    albedo += (rim * 0.05 + (1.0 - smoothstep(1.0, 1.6, d)) * 0.03) * fresh;
+                }
+            }
+        }
+    }
+}
+
+vec4 moonSurface(vec3 n) {
+    // Maria: broad, smooth, dark plains, gathered on the near side (+Z, the map's center) as on the real Moon.
+    float near = smoothstep(-0.3, 0.8, n.z + n.y * 0.2 - n.x * 0.25);
+    float mare = smoothstep(0.46, 0.60, fbm(n * 1.7 + 3.0, 6) + near * 0.16 - 0.06);
+    float albedo = mix(0.15, 0.085, mare) * (0.88 + 0.24 * fbm(n * 12.0, 4));
+    float height = -mare * 0.25 + (fbm(n * 6.0, 5) - 0.5) * 0.4 * (1.0 - mare);
+    // Fewer and smaller craters on the maria, which are younger than the highlands.
+    float density = mix(0.55, 0.22, mare);
+    craters(n * 7.0, density * 0.6, 0.55, height, albedo);
+    craters(n * 18.0, density, 0.22, height, albedo);
+    craters(n * 45.0, density, 0.09, height, albedo);
+    // A young rayed crater in the southern highlands: bright streaks running out across the surface.
+    vec3 center = normalize(vec3(-0.12, -0.62, 0.78));
+    float distanceToCenter = acos(clamp(dot(n, center), -1.0, 1.0));
+    vec3 tangent = normalize(cross(center, vec3(0.0, 1.0, 0.0)));
+    vec3 side = cross(center, tangent);
+    vec3 onPlane = n - center * dot(n, center);
+    float angle = atan(dot(onPlane, side), dot(onPlane, tangent));
+    float rays = pow(noise3(vec3(angle * 7.0, 0.0, 3.0)) * noise3(vec3(angle * 23.0, 5.0, 1.0)), 1.4);
+    albedo += rays * 0.22 * exp(-distanceToCenter * 2.6) * smoothstep(0.03, 0.08, distanceToCenter);
+    return vec4(clamp(albedo, 0.02, 0.4), clamp(height * 0.5 + 0.5, 0.0, 1.0), 0.0, 1.0);
+}
+
 void main() {
-    bool aux = uv.y >= 0.5;
-    float v = fract(uv.y * 2.0);
+    float row = uv.y * 2560.0;
+    if (row >= 2048.0) {
+        if (uv.x >= 0.5) {
+            outColor = vec4(0.0);
+            return;
+        }
+        float moonV = (row - 2048.0) / 512.0;
+        float moonLongitude = (uv.x * 2.0 - 0.5) * 2.0 * PI;
+        float moonLatitude = (0.5 - moonV) * PI;
+        outColor = moonSurface(vec3(cos(moonLatitude) * sin(moonLongitude), sin(moonLatitude),
+                                    cos(moonLatitude) * cos(moonLongitude)));
+        return;
+    }
+    bool aux = row >= 1024.0;
+    float v = fract(row / 1024.0);
     float longitude = (uv.x - 0.5) * 2.0 * PI;
     float latitude = (0.5 - v) * PI;
     vec3 n = vec3(cos(latitude) * sin(longitude), sin(latitude), cos(latitude) * cos(longitude));

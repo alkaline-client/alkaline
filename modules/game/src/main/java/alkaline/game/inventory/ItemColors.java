@@ -1,7 +1,7 @@
 package alkaline.game.inventory;
 
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 
 /**
  * Item.getColorFromItemStack for 1.8.9, per render pass (sprite layer, or a block model's tint index): potion
@@ -102,15 +102,15 @@ public final class ItemColors {
      * overrides each Potion.getLiquidColor and the water color.
      */
     static int potion(ItemStack stack, Custom overrides) {
-        NBTTagCompound tag = stack.tag();
-        if (tag != null && tag.hasKey("CustomPotionEffects", 9)) {
-            NBTTagList custom = tag.getTagList("CustomPotionEffects", 10);
+        NbtCompound tag = stack.tag();
+        if (tag != null && tag.contains("CustomPotionEffects", 9)) {
+            NbtList custom = tag.getList("CustomPotionEffects", 10);
             float r = 0;
             float g = 0;
             float b = 0;
             float total = 0;
-            for (int index = 0; index < custom.tagCount(); index++) {
-                NBTTagCompound effect = custom.getCompoundTagAt(index);
+            for (int index = 0; index < custom.size(); index++) {
+                NbtCompound effect = custom.getCompound(index);
                 int effectId = effect.getByte("Id") & 255;
                 if (effectId >= EFFECT_COLORS.length || EFFECT_COLORS[effectId] == 0) {
                     continue;
@@ -160,11 +160,11 @@ public final class ItemColors {
 
     /** ItemFireworkCharge.getColorFromItemStack: the explosion's colors averaged, or gray. */
     static int fireworkStar(ItemStack stack) {
-        NBTTagCompound tag = stack.tag();
-        if (tag == null || !tag.hasKey("Explosion", 10)) {
+        NbtCompound tag = stack.tag();
+        if (tag == null || !tag.contains("Explosion", 10)) {
             return 9079434;
         }
-        int[] colors = tag.getCompoundTag("Explosion").getIntArray("Colors");
+        int[] colors = tag.getCompound("Explosion").getIntArray("Colors");
         if (colors.length == 0) {
             return 9079434;
         }

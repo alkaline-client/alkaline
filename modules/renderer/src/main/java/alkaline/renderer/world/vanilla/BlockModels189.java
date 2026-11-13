@@ -378,7 +378,7 @@ public final class BlockModels189 {
                 part != null);
     }
 
-    /** BlockFaceUV.func_178348_a / func_178346_b: the uv corner a vertex takes after the face's uv rotation. */
+    /** The uv corner a vertex takes after the face's uv rotation (the model format's "rotation" in a face). */
     private static float faceU(float[] uv, int rotation, int vertex) {
         int corner = (vertex + rotation / 90) % 4;
         return corner == 0 || corner == 1 ? uv[0] : uv[2];

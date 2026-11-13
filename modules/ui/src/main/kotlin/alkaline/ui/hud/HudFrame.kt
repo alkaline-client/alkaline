@@ -46,6 +46,8 @@ data class HudChat(
     /** Arrival order; unique within a session. */
     val serial: Long = 0,
     val actions: List<HudChatAction> = emptyList(),
+    /** How many identical lines in a row this one stands for (the Chat module's Stack repeats option). */
+    val repeats: Int = 1,
 )
 
 /**

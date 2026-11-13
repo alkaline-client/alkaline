@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-31.
 
+> Amended 2026-11-10: The launcher version names 1.8.9's jar and asset index; [decision 0029](0029-multi-version-1-8-9-and-26-3.md) adds 26.3+ jars as asset sources.
+
 ## Context
 
 The user asked for a version number system, suggesting `[year].[nth drop].[minor update]-[hotfix]`, and for a

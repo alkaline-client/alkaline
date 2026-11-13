@@ -3,6 +3,8 @@
 Status: accepted. Implemented 2026-10-24 (wave 2: tasks 2A, 2B, 2D, OptiFine and World). Builds on decisions 0012
 and 0013.
 
+> Amended 2026-11-10: Applies to the legacy family (1.8.9); see [decision 0029](0029-multi-version-1-8-9-and-26-3.md).
+
 As before, vanilla rules were read from the **decompiled 1.8.9 client** and OptiFine's from its 1.8.9 sources
 (`net/optifine` in KotlinizedMCP). Each branch was checked against Mojang's 1.8.9 server with `--input-script` and
 `--screenshot`. No check summons, tests or touches TNT; primed TNT rendering was accepted from 2A's own session.

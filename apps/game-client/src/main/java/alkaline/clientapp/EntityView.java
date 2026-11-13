@@ -33,6 +33,7 @@ import alkaline.renderer.vulkan.resource.TextureOptions;
 import alkaline.renderer.vulkan.resource.VulkanFrame;
 import alkaline.renderer.vulkan.resource.VulkanRenderer;
 import alkaline.renderer.vulkan.resource.VulkanTexture;
+import alkaline.renderer.vulkan.world.WorldRenderer;
 import alkaline.renderer.world.vanilla.Blocks189;
 import java.io.IOException;
 import java.io.InputStream;
@@ -204,7 +205,25 @@ final class EntityView implements AutoCloseable {
     private final Map<Integer, Bolt> bolts = new HashMap<>();
     private final Map<Integer, Long> pendingBolts = new HashMap<>();
     private final float[] stand = new float[16];
-    private final Map<Integer, ItemStack> stateStacks = new HashMap<>();
+    /** Debug logging switches, read once: they were looked up per entity per frame. */
+    private static final boolean DEBUG_OBJECTS = System.getProperty("alkaline.debug.objects") != null;
+    private static final boolean DEBUG_PAINTINGS = System.getProperty("alkaline.debug.paintings") != null;
+    /**
+     * The stacks objects are drawn as, made once: ItemCatalog keeps an item's looks per stack instance, so a stack
+     * built per frame missed that cache every frame and pushed real entries out of it.
+     */
+    private static final ItemStack SNOWBALL_STACK = new ItemStack(332, 1, 0, null);
+    private static final ItemStack EGG_STACK = new ItemStack(344, 1, 0, null);
+    private static final ItemStack ENDER_PEARL_STACK = new ItemStack(368, 1, 0, null);
+    private static final ItemStack ENDER_EYE_STACK = new ItemStack(381, 1, 0, null);
+    private static final ItemStack EXP_BOTTLE_STACK = new ItemStack(384, 1, 0, null);
+    private static final ItemStack FIRE_CHARGE_STACK = new ItemStack(385, 1, 0, null);
+    private static final ItemStack FIREWORK_ROCKET_STACK = new ItemStack(401, 1, 0, null);
+    private static final ItemStack PUMPKIN_STACK = new ItemStack(86, 1, 0, null);
+    /** Block-state stacks by {@code id << 4 | meta} (minecart tiles, falling blocks), filled on first use. */
+    private final ItemStack[] stateStacks = new ItemStack[1 << 16];
+    /** Thrown potions by damage value, made on first use. */
+    private ItemStack[] potionStacks;
     /** The cart tile {@link #displayTile} found: block id, metadata and the offset it sits down in the cart. */
     private int tileId;
     private int tileMeta;
@@ -661,7 +680,7 @@ final class EntityView implements AutoCloseable {
         this.lighting = lighting;
         lightmapColors = lightmap;
         hookOwners.clear();
-        if (System.getProperty("alkaline.debug.objects") != null && System.nanoTime() / 1_000_000_000L % 2 == 0) {
+        if (DEBUG_OBJECTS && System.nanoTime() / 1_000_000_000L % 2 == 0) {
             StringBuilder list = new StringBuilder("entities:");
             for (Entity entity : entities) {
                 list.append(' ').append(entity.category).append(entity.type).append('@')
@@ -674,6 +693,7 @@ final class EntityView implements AutoCloseable {
                 hookOwners.add(entity.objectData);
             }
         }
+        selfId = self == null ? Integer.MIN_VALUE : self.id;
         if (shadows && shadow != null) {
             renderShadows(frame, entities, self, partialTick, viewProjection);
         }
@@ -681,7 +701,6 @@ final class EntityView implements AutoCloseable {
         models.setFog(fog);
         models.setLighting(0.2f, 1.0f, -0.7f, -0.2f, 1.0f, 0.7f, 0.4f);
         models.begin(frame, viewProjection);
-        selfId = self == null ? Integer.MIN_VALUE : self.id;
         for (Entity entity : entities) {
             renderEntity(entity, players, lighting, lightmap, hit, partialTick, cameraX, cameraY, cameraZ);
         }
@@ -745,7 +764,7 @@ final class EntityView implements AutoCloseable {
      */
     private void shadow(VulkanFrame frame, float[] viewProjection, Entity entity, float partialTick) {
         float size = shadowSize(entity);
-        if (size <= 0f || entity.invisible()) {
+        if (size <= 0f || entity.invisible() || culled(entity, partialTick)) {
             return;
         }
         double dx = entity.x - viewerX;
@@ -893,7 +912,7 @@ final class EntityView implements AutoCloseable {
                 continue;
             }
             NameTags.Tag tag = NameTags.of(entity, viewer);
-            if (tag == null) {
+            if (tag == null || culled(entity, partialTick)) {
                 continue;
             }
             if (!begun) {
@@ -992,6 +1011,59 @@ final class EntityView implements AutoCloseable {
     /** The local player's entity id while it is drawn (third person), for RenderPlayer's self exceptions. */
     private int selfId = Integer.MIN_VALUE;
 
+    /** The terrain's visibility walk and frustum this frame, or null to draw every entity in range. */
+    private WorldRenderer culling;
+    /** The entity the local player rides, or -1: vanilla draws it even when culling would drop it. */
+    private int selfVehicle = -1;
+
+    /** The terrain whose visibility walk and frustum cull entities, and the local player's vehicle (-1 for none). */
+    void culling(WorldRenderer world, int vehicle) {
+        culling = world;
+        selfVehicle = vehicle;
+    }
+
+    /**
+     * RenderGlobal.renderEntities with Render.shouldRender: vanilla draws an entity only when the visibility walk
+     * reached its render chunk and its bounding box touches the frustum. Exempt as there: the viewer and the
+     * entity it rides, and entities with ignoreFrustumCheck (fishing hooks, whose line reaches the angler; the
+     * dragon) and weather effects (lightning). The box is widened by a block on every side (held items, armor,
+     * limbs swinging past it, interpolation), and hanging art by its largest size, so nothing pops at the edges.
+     */
+    private boolean culled(Entity entity, float partialTick) {
+        if (culling == null || entity.id == selfId || entity.id == selfVehicle) {
+            return false;
+        }
+        if (entity.category == Entity.Category.OBJECT ? entity.type == EntityTypes.OBJECT_FISHING_HOOK
+                || entity.type == EntityTypes.OBJECT_LIGHTNING
+                : entity.category == Entity.Category.MOB && entity.type == EntityTypes.ENDER_DRAGON) {
+            return false;
+        }
+        double ex = entity.renderX(partialTick);
+        double ey = entity.renderY(partialTick);
+        double ez = entity.renderZ(partialTick);
+        if (!culling.sectionReached(Math.floorDiv((int) Math.floor(ex), 16), Math.floorDiv((int) Math.floor(ey), 16),
+                Math.floorDiv((int) Math.floor(ez), 16))) {
+            return true;
+        }
+        float x = (float) (ex - cameraX);
+        float y = (float) (ey - cameraY);
+        float z = (float) (ez - cameraZ);
+        float half;
+        float below;
+        float above;
+        if (entity.category == Entity.Category.OBJECT && (entity.type == EntityTypes.OBJECT_PAINTING
+                || entity.type == EntityTypes.OBJECT_ITEM_FRAME)) {
+            half = 2.5f; // the largest painting is 4x4 blocks around its center
+            below = 2.5f;
+            above = 2.5f;
+        } else {
+            half = EntityTypes.width(entity) * 0.5f + 1f;
+            below = 1f;
+            above = EntityTypes.height(entity) + 1f;
+        }
+        return !culling.boxInFrustum(x - half, y - below, z - half, x + half, y + above, z + half);
+    }
+
     private void renderEntity(Entity entity, PlayerList players, Lighting lighting, int[] lightmap, HitColor hit,
                               float partialTick, double cameraX, double cameraY, double cameraZ) {
         {
@@ -1003,7 +1075,7 @@ final class EntityView implements AutoCloseable {
             double x = entity.renderX(partialTick) - cameraX;
             double y = entity.renderY(partialTick) - cameraY;
             double z = entity.renderZ(partialTick) - cameraZ;
-            if (x * x + y * y + z * z > 128.0 * 128.0) {
+            if (x * x + y * y + z * z > 128.0 * 128.0 || culled(entity, partialTick)) {
                 return;
             }
             float height = EntityTypes.height(entity);
@@ -1553,6 +1625,14 @@ final class EntityView implements AutoCloseable {
 
     private final boolean[] foalVisible = new boolean[CuboidModel.MAX_PARTS];
 
+    /** Head parts of child models (ModelBiped's head and hat; the first part of quadrupeds; the rabbit's head). */
+    private static final int[] CHILD_BIPED_HEAD = {EntityModels.HEAD, EntityModels.HAT};
+    private static final int[] CHILD_FIRST_PART_HEAD = {0};
+    private static final int[] CHILD_RABBIT_HEAD = {7, 8, 9, 11};
+    private final float[] childSavedRoot = new float[16];
+    private boolean[] childVisible = new boolean[32];
+    private boolean[] childHead = new boolean[32];
+
     /**
      * ModelBiped / ModelQuadruped child rendering: the head drawn larger relative to a half-size body. Returns
      * false for kinds without a child layout (then nothing is drawn rather than an adult-sized child).
@@ -1577,53 +1657,61 @@ final class EntityView implements AutoCloseable {
                 headScale = 0.75f;
                 headLift = 1f;
                 headForward = 0f;
-                headParts = new int[]{EntityModels.HEAD, EntityModels.HAT};
+                headParts = CHILD_BIPED_HEAD;
             }
             case PIG -> {
                 headScale = 1f;
                 headLift = 4f / 16f;
                 headForward = 4f / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             case COW, SHEEP -> {
                 headScale = 1f;
                 headLift = 8f / 16f;
                 headForward = (kind == EntityModels.Kind.COW ? 6f : 4f) / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             case CHICKEN, WOLF -> {
                 headScale = 1f;
                 headLift = 5f / 16f;
                 headForward = 2f / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             case RABBIT -> { // ModelRabbit.render: head, ears and nose lowered, the rest halved
                 headScale = 1f;
                 headLift = 5f / 16f;
                 headForward = 2f / 16f;
-                headParts = new int[]{7, 8, 9, 11};
+                headParts = CHILD_RABBIT_HEAD;
             }
             case OCELOT -> { // ModelOcelot.render
                 headScale = 0.75f;
                 headLift = 10f / 16f;
                 headForward = 4f / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             default -> {
                 return false;
             }
         }
-        float[] saved = root.clone();
-        boolean[] visible = new boolean[pose.model().partCount()];
-        boolean[] head = new boolean[visible.length];
-        for (int index = 0; index < visible.length; index++) {
+        // Scratch arrays reused across calls: this runs for every baby mob, every frame.
+        float[] saved = childSavedRoot;
+        System.arraycopy(root, 0, saved, 0, 16);
+        int parts = pose.model().partCount();
+        if (childVisible.length < parts) {
+            childVisible = new boolean[parts];
+            childHead = new boolean[parts];
+        }
+        boolean[] visible = childVisible;
+        boolean[] head = childHead;
+        for (int index = 0; index < parts; index++) {
             visible[index] = pose.visible(index);
+            head[index] = false;
         }
         for (int part : headParts) {
             head[part] = true;
         }
         // Head first (whatever of it is visible).
-        for (int index = 0; index < visible.length; index++) {
+        for (int index = 0; index < parts; index++) {
             pose.visible(index, visible[index] && head[index]);
         }
         Mat4.scale(root, headScale, headScale, headScale, root);
@@ -1631,14 +1719,14 @@ final class EntityView implements AutoCloseable {
         models.submit(gpu.get(kind), texture, pose, root, tint, overlay, light, glint, glintTime);
         // Then the half-size body.
         System.arraycopy(saved, 0, root, 0, 16);
-        for (int index = 0; index < visible.length; index++) {
+        for (int index = 0; index < parts; index++) {
             pose.visible(index, visible[index] && !head[index]);
         }
         Mat4.scale(root, 0.5f, 0.5f, 0.5f, root);
         Mat4.translate(root, 0f, 1.5f, 0f, root);
         models.submit(gpu.get(kind), texture, pose, root, tint, overlay, light, glint, glintTime);
         System.arraycopy(saved, 0, root, 0, 16);
-        for (int index = 0; index < visible.length; index++) {
+        for (int index = 0; index < parts; index++) {
             pose.visible(index, visible[index]);
         }
         return true;
@@ -1779,7 +1867,7 @@ final class EntityView implements AutoCloseable {
 
     /** LayerSnowmanHead: a pumpkin block on the head, 0.625 scale, turned to face forward. */
     private void renderPumpkinHead(ModelPose pose, int light) {
-        ItemStack pumpkin = new ItemStack(86, 1, 0, null);
+        ItemStack pumpkin = PUMPKIN_STACK;
         GpuItem block = gpuItem(catalog.model(pumpkin, -1, false));
         if (block == null) {
             return;
@@ -1815,7 +1903,7 @@ final class EntityView implements AutoCloseable {
      * orbs, armor stands, fireworks and lightning.
      */
     private void renderObject(Entity entity, float x, float y, float z, int light, float partialTick) {
-        if (System.getProperty("alkaline.debug.objects") != null && entity.ticksExisted % 60 == 1) {
+        if (DEBUG_OBJECTS && entity.ticksExisted % 60 == 1) {
             System.err.println("object " + entity.type + " id " + entity.id + " rel " + x + "," + y + "," + z);
         }
         switch (entity.type) {
@@ -1839,19 +1927,19 @@ final class EntityView implements AutoCloseable {
                 submitItem(dropped, stack, item, light);
             }
             case EntityTypes.OBJECT_ARROW -> arrow(entity, x, y, z, light, partialTick);
-            case EntityTypes.OBJECT_SNOWBALL -> billboard(new ItemStack(332, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_EGG -> billboard(new ItemStack(344, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_ENDER_PEARL -> billboard(new ItemStack(368, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_ENDER_EYE -> billboard(new ItemStack(381, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_EXP_BOTTLE -> billboard(new ItemStack(384, 1, 0, null), x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_SNOWBALL -> billboard(SNOWBALL_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_EGG -> billboard(EGG_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_ENDER_PEARL -> billboard(ENDER_PEARL_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_ENDER_EYE -> billboard(ENDER_EYE_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_EXP_BOTTLE -> billboard(EXP_BOTTLE_STACK, x, y, z, 0.5f, light);
             // The potion's damage value rides in the spawn data (RenderPotion).
-            case EntityTypes.OBJECT_POTION -> billboard(new ItemStack(373, 1, entity.objectData, null), x, y, z, 0.5f,
+            case EntityTypes.OBJECT_POTION -> billboard(potionStack(entity.objectData), x, y, z, 0.5f,
                     light);
-            case EntityTypes.OBJECT_FIREBALL -> billboard(new ItemStack(385, 1, 0, null), x, y, z, 2.0f, 0xFFFFFF);
-            case EntityTypes.OBJECT_SMALL_FIREBALL -> billboard(new ItemStack(385, 1, 0, null), x, y, z, 0.5f,
+            case EntityTypes.OBJECT_FIREBALL -> billboard(FIRE_CHARGE_STACK, x, y, z, 2.0f, 0xFFFFFF);
+            case EntityTypes.OBJECT_SMALL_FIREBALL -> billboard(FIRE_CHARGE_STACK, x, y, z, 0.5f,
                     0xFFFFFF);
             // RenderFireworkRocket is a RenderSnowball of the rocket item.
-            case EntityTypes.OBJECT_FIREWORK -> billboard(new ItemStack(401, 1, 0, null), x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_FIREWORK -> billboard(FIREWORK_ROCKET_STACK, x, y, z, 0.5f, light);
             case EntityTypes.OBJECT_MINECART -> minecart(entity, x, y, z, light, partialTick);
             case EntityTypes.OBJECT_BOAT -> boat(entity, x, y, z, light, partialTick);
             case EntityTypes.OBJECT_TNT -> primedTnt(entity, x, y, z, light, partialTick);
@@ -1991,7 +2079,26 @@ final class EntityView implements AutoCloseable {
 
     /** The stack a block state tints by (grass, leaves), one per state. */
     private ItemStack stateStack(int id, int meta) {
-        return stateStacks.computeIfAbsent(id << 4 | meta, key -> new ItemStack(id, 1, meta, null));
+        int key = (id << 4 | meta) & 0xFFFF;
+        ItemStack stack = stateStacks[key];
+        if (stack == null || stack.id() != id || stack.damage() != meta) {
+            stack = new ItemStack(id, 1, meta, null);
+            stateStacks[key] = stack;
+        }
+        return stack;
+    }
+
+    private ItemStack potionStack(int damage) {
+        int key = damage & 0x7FFF;
+        if (potionStacks == null) {
+            potionStacks = new ItemStack[1 << 15];
+        }
+        ItemStack stack = potionStacks[key];
+        if (stack == null || stack.damage() != damage) {
+            stack = new ItemStack(373, 1, damage, null);
+            potionStacks[key] = stack;
+        }
+        return stack;
     }
 
     /** RenderBoat: lifted a quarter block, turned to the yaw, and rocking after a hit. */
@@ -2077,7 +2184,7 @@ final class EntityView implements AutoCloseable {
      */
     private void painting(Entity entity, float x, float y, float z) {
         Hanging.Art art = Hanging.art(entity.objectData);
-        if (System.getProperty("alkaline.debug.paintings") != null) {
+        if (DEBUG_PAINTINGS) {
             System.err.println("painting " + entity.id + " at " + entity.x + "," + entity.y + "," + entity.z + " yaw "
                     + entity.yaw + " art " + art + " rel " + x + "," + y + "," + z + " tex "
                     + textures.get("painting/paintings_kristoffer_zetterstrand") + " tiles " + paintingTiles.size());

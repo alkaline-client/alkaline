@@ -6,6 +6,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -21,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Compose cannot blur what lies behind it (the Vulkan scene is not part of its canvas), so surfaces declare
  * their shape with [glass] and the GPU composites a frosted backdrop beneath the UI layer.
  */
-data class GlassRegion(
+data class GlassRegion @JvmOverloads constructor(
     val left: Float,
     val top: Float,
     val right: Float,
@@ -31,9 +32,24 @@ data class GlassRegion(
     val tint: Int,
     /** How much of the backdrop shows, 0..1, for surfaces that fade (chat lines). */
     val opacity: Float = 1f,
-    /** HUD elements decide per element whether they blur; menu surfaces follow the Frosted surfaces setting. */
+    /** HUD elements decide per element whether they blur; menu surfaces follow the Glass surfaces setting. */
     val hud: Boolean = false,
+    /** Where the pointer is over a control that flows like liquid, -1..1 per axis from its center (Liquid Glass). */
+    val flowX: Float = 0f,
+    val flowY: Float = 0f,
+    /** How pressed that control is, 0..1. */
+    val press: Float = 0f,
+    /** How hovered it is, 0..1. Panels leave all four at 0 and stay still. */
+    val hover: Float = 0f,
 )
+
+/**
+ * A control's liquid motion under Liquid Glass, already spring-animated by the caller: the pointer's position over
+ * it, -1..1 per axis from its center (0 when away), and how pressed and how hovered it is, 0..1.
+ */
+class GlassMotion(val flowX: State<Float>, val flowY: State<Float>, val press: State<Float>, val hover: State<Float>)
+
+private class GlassStyle(val radius: Float, val tint: Int, val opacity: Float)
 
 /** A named rectangle, in UI pixels, where the renderer should place 3D content under the UI layer. */
 data class SceneAnchor(val left: Float, val top: Float, val right: Float, val bottom: Float) {
@@ -80,6 +96,7 @@ fun Modifier.glass(
     hud: Boolean = false,
     opacity: Float = 1f,
     fades: Boolean = true,
+    motion: GlassMotion? = null,
 ): Modifier = composed {
     val registry = LocalGlassRegistry.current
     if (registry == null || !enabled) return@composed this
@@ -87,13 +104,20 @@ fun Modifier.glass(
     val bounds = remember { arrayOfNulls<Rect>(1) }
     val radius = with(LocalDensity.current) { cornerRadius.toPx() }
     val fade = if (fades) LocalGlassFade.current else null
+    // The effects below outlive recompositions, and the compiler memoizes local function references, so publish
+    // reads what can change (a hovered control's tint) through state rather than capturing it.
+    val current = rememberUpdatedState(GlassStyle(radius, tint, opacity))
     fun publish() {
         val rect = bounds[0]
-        val shown = opacity * (fade?.value ?: 1f)
+        val style = current.value
+        val shown = style.opacity * (fade?.value ?: 1f)
         registry.update(
             key,
             if (rect != null && rect.width > 0f && rect.height > 0f && shown > 0f) {
-                GlassRegion(rect.left, rect.top, rect.right, rect.bottom, radius, tint, shown.coerceAtMost(1f), hud)
+                GlassRegion(rect.left, rect.top, rect.right, rect.bottom, style.radius, style.tint,
+                    shown.coerceAtMost(1f), hud,
+                    motion?.flowX?.value ?: 0f, motion?.flowY?.value ?: 0f, motion?.press?.value ?: 0f,
+                    motion?.hover?.value ?: 0f)
             } else {
                 null
             },
@@ -107,6 +131,13 @@ fun Modifier.glass(
     // A fade animates without recomposing this element; follow it directly.
     if (fade != null) {
         LaunchedEffect(fade) { snapshotFlow { fade.value }.collect { publish() } }
+    }
+    // So does a flowing control's motion.
+    if (motion != null) {
+        LaunchedEffect(motion) {
+            snapshotFlow { listOf(motion.flowX.value, motion.flowY.value, motion.press.value, motion.hover.value) }
+                .collect { publish() }
+        }
     }
     onGloballyPositioned { coordinates ->
         bounds[0] = coordinates.boundsInRoot()

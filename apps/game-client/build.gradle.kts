@@ -36,7 +36,9 @@ dependencies {
 
 application {
     mainClass = "alkaline.clientapp.ClientMain"
-    applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
+    // Compact object headers (JEP 519, a product option since JDK 25): 8-byte instead of 12-byte object headers.
+    // Measured on the title screen: live heap 40.5 -> 37.8 MB (-7%); worlds hold many more small objects.
+    applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED", "-XX:+UseCompactObjectHeaders")
 }
 
 tasks.jar {
@@ -121,6 +123,7 @@ val minecraftLauncherFiles = tasks.register("minecraftLauncherFiles") {
                 "game" to emptyList<String>(),
                 "jvm" to listOf(
                     "--enable-native-access=ALL-UNNAMED",
+                    "-XX:+UseCompactObjectHeaders",
                     "-Dalkaline.minecraftJar=\${library_directory}/../versions/\${version_name}/\${version_name}.jar",
                     "-cp",
                     "\${classpath}",

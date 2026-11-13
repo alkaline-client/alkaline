@@ -4,6 +4,7 @@ import alkaline.game.net.PacketBuffer;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongConsumer;
 
 /**
@@ -34,10 +35,25 @@ public final class ClientWorld {
         final Section[] sections = new Section[SECTIONS];
         /** Biome id per (z << 4 | x); plains until the server sends biomes. */
         volatile byte[] biomes = DEFAULT_BIOMES;
-        /** Cached precipitation heights per (z << 4 | x); null after a change. */
-        volatile short[] precipitation;
-        /** Cached light heights per (z << 4 | x): one above the top block with any opacity; null after a change. */
-        volatile short[] heights;
+        /**
+         * Bumped after every change to the sections' blocks. A height cache is valid only at the version it was
+         * computed from: a reader computing from old sections while the network thread changes them stores a
+         * cache that is already stale, and the version tells the next reader so.
+         */
+        final AtomicInteger blocksVersion = new AtomicInteger();
+        /** Cached precipitation heights per (z << 4 | x). */
+        volatile Heights precipitation;
+        /** Cached light heights per (z << 4 | x): one above the top block with any opacity. */
+        volatile Heights heights;
+
+        /** Call after publishing changed sections. */
+        void blocksChanged() {
+            blocksVersion.incrementAndGet();
+        }
+    }
+
+    /** A per-column height table and the {@link Column#blocksVersion} it was computed from. */
+    private record Heights(int version, short[] values) {
     }
 
     /** 1.8.9's light properties of a block id, for relighting: Block.getLightOpacity (0..255) and getLightValue. */
@@ -259,8 +275,13 @@ public final class ClientWorld {
         if (column == null) {
             return 0;
         }
-        short[] heights = column.precipitation;
-        if (heights == null) {
+        Heights cached = column.precipitation;
+        int version = column.blocksVersion.get();
+        short[] heights;
+        if (cached != null && cached.version() == version) {
+            heights = cached.values();
+        } else {
+            // Read the version before the sections: a change racing this computation bumps it past `version`.
             heights = new short[256];
             for (int cell = 0; cell < 256; cell++) {
                 int localX = cell & 15;
@@ -278,7 +299,7 @@ public final class ClientWorld {
                 }
                 heights[cell] = (short) height;
             }
-            column.precipitation = heights;
+            column.precipitation = new Heights(version, heights);
         }
         return heights[(z & 15) << 4 | x & 15];
     }
@@ -341,7 +362,6 @@ public final class ClientWorld {
     }
 
     private void fillSections(Column column, int mask, char[][] states, byte[][] blockLight, byte[][] sky) {
-        column.precipitation = null;
         int index = 0;
         for (int y = 0; y < SECTIONS; y++) {
             if ((mask >> y & 1) != 0) {
@@ -349,6 +369,7 @@ public final class ClientWorld {
                 index++;
             }
         }
+        column.blocksChanged();
     }
 
     public void unload(int chunkX, int chunkZ) {
@@ -380,8 +401,7 @@ public final class ClientWorld {
             char[] states = section.states.clone();
             states[cell(x, y, z)] = (char) state;
             column.sections[y >> 4] = new Section(states, section.blockLight, section.skyLight);
-            column.precipitation = null;
-            column.heights = null;
+            column.blocksChanged();
         }
         changedAt(x, y, z);
         if (light != null) {
@@ -406,25 +426,27 @@ public final class ClientWorld {
             oldHeights[index] = height(x, z, light.rules());
         }
         synchronized (column) {
-            Section[] copies = new Section[SECTIONS];
+            // Fill the copied state arrays first and wrap them in sections only when publishing: a Section's
+            // arrays must be complete when it is constructed, so a racing reader sees them whole.
+            char[][] copies = new char[SECTIONS][];
+            Section[] originals = new Section[SECTIONS];
             for (int index = 0; index < count; index++) {
                 int y = positions[index] >> 8 & 255;
                 int sectionY = y >> 4;
                 if (copies[sectionY] == null) {
-                    Section section = column.sections[sectionY] == null ? empty() : column.sections[sectionY];
-                    copies[sectionY] = new Section(section.states.clone(), section.blockLight, section.skyLight);
+                    originals[sectionY] = column.sections[sectionY] == null ? empty() : column.sections[sectionY];
+                    copies[sectionY] = originals[sectionY].states.clone();
                 }
                 int x = positions[index] & 15;
                 int z = positions[index] >> 4 & 15;
-                copies[sectionY].states[cell(x, y, z)] = (char) states[index];
+                copies[sectionY][cell(x, y, z)] = (char) states[index];
             }
             for (int y = 0; y < SECTIONS; y++) {
                 if (copies[y] != null) {
-                    column.sections[y] = copies[y];
+                    column.sections[y] = new Section(copies[y], originals[y].blockLight, originals[y].skyLight);
                 }
             }
-            column.precipitation = null;
-            column.heights = null;
+            column.blocksChanged();
         }
         for (int index = 0; index < count; index++) {
             changedAt(chunkX * 16 + (positions[index] & 15), positions[index] >> 8 & 255,
@@ -468,8 +490,12 @@ public final class ClientWorld {
         if (column == null) {
             return 0;
         }
-        short[] heights = column.heights;
-        if (heights == null) {
+        Heights cached = column.heights;
+        int version = column.blocksVersion.get();
+        short[] heights;
+        if (cached != null && cached.version() == version) {
+            heights = cached.values();
+        } else {
             heights = new short[256];
             for (int cell = 0; cell < 256; cell++) {
                 int height = 0;
@@ -485,7 +511,7 @@ public final class ClientWorld {
                 }
                 heights[cell] = (short) height;
             }
-            column.heights = heights;
+            column.heights = new Heights(version, heights);
         }
         return heights[(z & 15) << 4 | x & 15];
     }

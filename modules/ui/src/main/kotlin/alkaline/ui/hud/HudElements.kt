@@ -356,21 +356,7 @@ private fun Chat(frame: HudFrame, options: ConfigSnapshot, preview: Boolean) {
         if (preview) Spacer(Modifier.size(320.dp, 24.dp))
         return
     }
-    val base = Color.White
-    Column(Modifier.widthIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-        for (line in visible.asReversed()) {
-            // GuiNewChat fades a line over its last second.
-            val age = if (preview) 0L else frame.tick - line.ageTicks
-            val alpha = ((fadeTicks - age) / 20f).coerceIn(0f, 1f)
-            Text(
-                formatted(line.text, base),
-                style = MaterialTheme.typography.bodyMedium.copy(shadow = TextShadow),
-                color = base.copy(alpha = alpha),
-                modifier = Modifier.hudGlass(6.dp, alpha).clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.32f * alpha)).padding(horizontal = 8.dp, vertical = 2.dp),
-            )
-        }
-    }
+    RecentChat(visible, if (preview) null else frame.tick, fadeTicks)
 }
 
 /** Vanilla's status bars (GuiIngame.renderPlayerStats) with icons.png: armor, hearts, hunger, air, experience. */

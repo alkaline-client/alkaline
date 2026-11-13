@@ -1,10 +1,10 @@
 # Architecture decision 0001: JVM, direct Vulkan, SDL3, and Compose
 
-Status: accepted for the foundation. Investigated 2026-10-10 America/New_York.
+Status: accepted for the foundation. Investigated 2026-10-10 America/New_York. The 1.8.9-only scope is superseded by [decision 0029](0029-multi-version-1-8-9-and-26-3.md).
 
 ## Decision
 
-Use Java 25 for engine-facing code, LWJGL 3.4.3 for Vulkan and SDL3 bindings, and Kotlin with Compose Multiplatform for the in-game GUI/HUD in the Vulkan renderer module. SDL3 owns the game window, events, and input; Vulkan owns GPU resources and rendering. Do not use SDL_GPU as the renderer. Keep UI structure/data separate from the renderer implementation, with layouts loaded from data so mods can customize supported components without rewriting Compose code. **The `legacy/` repository implements 1.8.9 only; no multiversion abstractions belong here.**
+Use Java 25 for engine-facing code, LWJGL 3.4.3 for Vulkan and SDL3 bindings, and Kotlin with Compose Multiplatform for the in-game GUI/HUD in the Vulkan renderer module. SDL3 owns the game window, events, and input; Vulkan owns GPU resources and rendering. Do not use SDL_GPU as the renderer. Keep UI structure/data separate from the renderer implementation, with layouts loaded from data so mods can customize supported components without rewriting Compose code. Alkaline supports 1.8.9 and 26.3+ natively ([decision 0029](0029-multi-version-1-8-9-and-26-3.md)).
 
 This is an independently designed Alkaline architecture. Other clients are evidence of constraints, not sources of code or structural templates. The requested LWJGL source clone is a pristine reference checkout; Alkaline consumes published artifacts rather than building an upstream fork.
 
@@ -22,7 +22,7 @@ The choice is about integration cost and direct API access, not a claim that Jav
 
 ## The Minecraft migration is real work
 
-Minecraft 1.8.9 assumes LWJGL 2, OpenGL, legacy window/input APIs, and its historical Java environment. Replacing a dependency does not convert that renderer to Vulkan. The initial client module contains only fixed 1.8.9 identity metadata. It does not load Minecraft or provide Forge/mod compatibility. This repository has no version-adapter layer and does not accommodate other Minecraft versions.
+Minecraft 1.8.9 assumes LWJGL 2, OpenGL, legacy window/input APIs, and its historical Java environment. Replacing a dependency does not convert that renderer to Vulkan. The initial client module contains only fixed 1.8.9 identity metadata. It does not load Minecraft or provide Forge/mod compatibility. ~~This repository has no version-adapter layer and does not accommodate other Minecraft versions.~~ Superseded by [decision 0029](0029-multi-version-1-8-9-and-26-3.md): 1.8.9 and 26.3+ are separate protocol families whose releases differ in data, with no generic adapter layer.
 
 Future work must establish a reproducible, legally distributable game acquisition and mapping process, validate execution on Java 25, adapt startup/window/input ownership, and replace rendering at explicit boundaries. Fixed-function state, tessellation, textures, font rendering, chunk uploads, resource reloads, and screenshots all require deliberate handling. Old transformers/mods that assume Java 8, LWJGL 2, or OpenGL are not promised compatibility. Do not ship Mojang binaries, assets, or credentials in this repository.
 

@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-30.
 
+> Amended 2026-11-10: Applies to the legacy family (1.8.9); see [decision 0029](0029-multi-version-1-8-9-and-26-3.md).
+
 No entity had a shadow. They now follow 1.8.9's `Render.doRenderShadowAndFire` and `Render.renderShadow`,
 decompiled from the real client.
 

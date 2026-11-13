@@ -11,6 +11,7 @@ import alkaline.renderer.vulkan.resource.RenderTargetFormat;
 import alkaline.renderer.vulkan.resource.TextureData;
 import alkaline.renderer.vulkan.resource.TextureOptions;
 import alkaline.renderer.vulkan.resource.VertexFormat;
+import alkaline.renderer.vulkan.resource.VulkanComputePipeline;
 import alkaline.renderer.vulkan.resource.VulkanDynamicTexture;
 import alkaline.renderer.vulkan.resource.VulkanFrame;
 import alkaline.renderer.vulkan.resource.VulkanPipeline;
@@ -35,6 +36,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.lwjgl.system.MemoryUtil;
+
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_SHADER_READ_BIT;
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_SHADER_WRITE_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 
 /**
  * GPU terrain renderer for meshed 16^3 sections.
@@ -66,6 +74,10 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class WorldRenderer implements AutoCloseable {
     private static final int PUSH_BYTES = 112;
+    /** occlusion_box: view-projection, origins, visibility, stamp. */
+    private static final int BOX_PUSH_BYTES = 88;
+    /** occlusion_patch: five addresses, five counts. */
+    private static final int PATCH_PUSH_BYTES = 64;
     /** Frame table slots: one per frame in flight, plus one spare. */
     private static final int TABLE_SLOTS = 3;
     private static final int MAX_QUADS_PER_DRAW = 16 * 16 * 16 * 3;
@@ -190,6 +202,28 @@ public final class WorldRenderer implements AutoCloseable {
     private final int[][] batchIndexPage = new int[3][INITIAL_BATCHES];
     private final int[] batches = new int[3];
     private boolean prepared;
+
+    // GPU occlusion culling (decision 0027), off unless setOcclusionCulling turns it on. Phase 1 draws the sections
+    // seen last frame; a box per section, depth-tested against that, stamps the ones that may be seen now; phase 2
+    // draws those not drawn yet. A compute pass patches the indirect records' instance counts before each phase.
+    private final RenderTargetFormat targetFormat;
+    private VulkanPipeline occlusionBoxes;
+    private VulkanComputePipeline occlusionPatch;
+    /** Per grid slot: the last stamp at which a box fragment of the section passed the depth test. */
+    private VulkanStaticBuffer occlusionVisibility;
+    private int occlusionStamp = 1;
+    /** This frame culls: prepare wrote the phase-2 records and flags and patched phase 1. */
+    private boolean occluding;
+    private int solidCommandCount;
+    private long phase2Stream;
+    private long flagStream;
+    private final ByteBuffer boxPush = MemoryUtil.memCalloc(BOX_PUSH_BYTES).order(ByteOrder.nativeOrder());
+    private final ByteBuffer patchPush = MemoryUtil.memCalloc(PATCH_PUSH_BYTES).order(ByteOrder.nativeOrder());
+    /**
+     * Stream bytes uploads and re-sorts leave free for this frame's draw data (origins and draw records), from the
+     * last frame's need with headroom: the draw data is written last, and without it no terrain is drawn at all.
+     */
+    private long drawReserveBytes = 256 << 10;
     private int viewportWidth;
     private int viewportHeight;
     private float[] skyForward = new float[3];
@@ -290,6 +324,11 @@ public final class WorldRenderer implements AutoCloseable {
             this.frameTable = frameTable;
             this.sky = sky;
         }
+
+        /** The first block array (model textures and animation frames); for tests. */
+        TextureData blockArray() {
+            return blocks;
+        }
     }
 
     /** Reads, lays out and mips the block textures named by the palette, and the sky's; any thread. */
@@ -297,8 +336,8 @@ public final class WorldRenderer implements AutoCloseable {
         // Texture i is a layer of the first array (its first frame), spare animation frames following, until the
         // array is full; later textures (connected-texture tiles, registered after every model texture) go to the
         // second array, unanimated. The frame table maps each texture to array << 16 | layer. Layers of an array
-        // share one size, its largest frame (water and lava flow are 32 px); smaller art is scaled up by whole
-        // texels, which samples identically.
+        // share one size (LayerSizing: a common multiple of the art sizes, so smaller art scales up by whole texels
+        // and samples identically, bounded per layer and per array so a server's pack cannot exhaust video memory).
         // Decoding is most of the work and each texture is independent; the list keeps the palette's order.
         List<BlockTexture> loaded = textureNames.parallelStream().map(name -> loadBlockTexture(assets, name)).toList();
         int split = 0;
@@ -315,20 +354,17 @@ public final class WorldRenderer implements AutoCloseable {
         if (loaded.size() - split > ChunkMesh.MAX_LAYERS) {
             throw new IllegalArgumentException("Block textures exceed two arrays of " + ChunkMesh.MAX_LAYERS + " layers.");
         }
-        int layerSize = 16;
-        int tileSize = 16;
+        int[] widths = new int[loaded.size()];
         for (int index = 0; index < loaded.size(); index++) {
-            int width = loaded.get(index).frames().getFirst().width();
-            if (index < split) {
-                layerSize = Math.max(layerSize, width);
-            } else {
-                tileSize = Math.max(tileSize, width);
-            }
+            widths[index] = loaded.get(index).frames().getFirst().width();
         }
+        int layerSize = LayerSizing.layerSize(Arrays.copyOfRange(widths, 0, split), firstLayers);
+        int tileSize = LayerSizing.layerSize(Arrays.copyOfRange(widths, split, widths.length),
+                Math.max(1, loaded.size() - split));
         List<RgbaImage> layers = new ArrayList<>(split);
         for (int index = 0; index < split; index++) {
             BlockTexture texture = loaded.get(index);
-            layers.add(upscale(texture.frames().get(texture.sequence()[0]), layerSize));
+            layers.add(LayerSizing.resample(texture.frames().get(texture.sequence()[0]), layerSize));
         }
         List<Animation> animated = new ArrayList<>();
         for (int index = 0; index < split; index++) {
@@ -336,16 +372,16 @@ public final class WorldRenderer implements AutoCloseable {
             if (texture.frames().size() > 1) {
                 animated.add(new Animation(index, layers.size(), texture.sequence(), texture.ticks()));
                 for (RgbaImage frame : texture.frames()) {
-                    layers.add(upscale(frame, layerSize));
+                    layers.add(LayerSizing.resample(frame, layerSize));
                 }
             }
         }
         List<RgbaImage> tileLayers = new ArrayList<>(Math.max(1, loaded.size() - split));
         for (int index = split; index < loaded.size(); index++) {
-            tileLayers.add(upscale(loaded.get(index).frames().getFirst(), tileSize));
+            tileLayers.add(LayerSizing.resample(loaded.get(index).frames().getFirst(), tileSize));
         }
         if (tileLayers.isEmpty()) {
-            tileLayers.add(upscale(loadBlockTexture(null, "missingno").frames().getFirst(), tileSize));
+            tileLayers.add(LayerSizing.resample(loadBlockTexture(null, "missingno").frames().getFirst(), tileSize));
         }
         int[] frameTable = new int[256 + textureNames.size()];
         for (int texture = 0; texture < textureNames.size(); texture++) {
@@ -374,6 +410,7 @@ public final class WorldRenderer implements AutoCloseable {
     public WorldRenderer(VulkanRenderer renderer, Textures textures, RenderTargetFormat target) {
         this.renderer = Objects.requireNonNull(renderer, "renderer");
         Objects.requireNonNull(textures, "textures");
+        targetFormat = target;
         animations = new Animation[textures.animations.length];
         for (int index = 0; index < animations.length; index++) {
             animations[index] = textures.animations[index].copy();
@@ -408,6 +445,8 @@ public final class WorldRenderer implements AutoCloseable {
             }
             MemoryUtil.memFree(scene);
             MemoryUtil.memFree(lightmapPixels);
+            MemoryUtil.memFree(boxPush);
+            MemoryUtil.memFree(patchPush);
             throw failure;
         }
         skyState.update(6000L, 0f, 0f, 0f, 0.8f, 0f, 0f, 1f, 80.0, 8, Sky.Medium.AIR);
@@ -450,8 +489,11 @@ public final class WorldRenderer implements AutoCloseable {
                     int frameBytes = size * size * 4;
                     List<RgbaImage> frames = new ArrayList<>(count);
                     for (int frame = 0; frame < count; frame++) {
-                        frames.add(new RgbaImage(size, size,
-                                Arrays.copyOfRange(pixels, frame * frameBytes, (frame + 1) * frameBytes)));
+                        RgbaImage square = new RgbaImage(size, size,
+                                Arrays.copyOfRange(pixels, frame * frameBytes, (frame + 1) * frameBytes));
+                        // Oversized art is reduced here, so a pack of huge textures never sits in memory whole.
+                        frames.add(size > LayerSizing.MAX_LAYER_SIZE
+                                ? LayerSizing.resample(square, LayerSizing.MAX_LAYER_SIZE) : square);
                     }
                     int[][] timing = count > 1 ? animationTiming(assets, path + ".mcmeta", count) : null;
                     if (timing == null) {
@@ -474,28 +516,6 @@ public final class WorldRenderer implements AutoCloseable {
             }
         }
         return new BlockTexture(List.of(new RgbaImage(16, 16, pixels)), new int[]{0}, new int[]{1});
-    }
-
-    /** Nearest-neighbor enlargement by a whole factor (no-op at the target size). */
-    private static RgbaImage upscale(RgbaImage image, int size) {
-        if (image.width() == size) {
-            return image;
-        }
-        int factor = size / image.width();
-        byte[] source = image.copyPixels();
-        byte[] target = new byte[size * size * 4];
-        int row = size * 4;
-        for (int y = 0; y < image.height(); y++) {
-            // Widen one source row, then repeat it factor times.
-            int first = y * factor * row;
-            for (int x = 0; x < size; x++) {
-                System.arraycopy(source, (y * image.width() + x / factor) * 4, target, first + x * 4, 4);
-            }
-            for (int copy = 1; copy < factor; copy++) {
-                System.arraycopy(target, first, target, first + copy * row, row);
-            }
-        }
-        return new RgbaImage(size, size, target);
     }
 
     /**
@@ -629,6 +649,9 @@ public final class WorldRenderer implements AutoCloseable {
         gridVersion++;
         for (GpuSection section : sections.values()) {
             occupy(section);
+        }
+        if (occlusionPatch != null) {
+            createOcclusionVisibility();
         }
     }
 
@@ -777,6 +800,9 @@ public final class WorldRenderer implements AutoCloseable {
             PendingUpload upload = uploads.peek();
             int[] words = upload.mesh().words();
             long bytes = (long) words.length * Integer.BYTES;
+            if (frame.streamRemaining() - bytes < drawReserveBytes) {
+                return; // the rest of the region is the draw data's; finish next frame
+            }
             long offset = frame.allocate(bytes, 16);
             if (offset < 0) {
                 return; // stream region exhausted this frame; finish next frame
@@ -821,6 +847,133 @@ public final class WorldRenderer implements AutoCloseable {
             section.rangeStart[range] = mesh.rangeStart(range);
             section.rangeCount[range] = mesh.rangeCount(range);
         }
+    }
+
+    // ---- occlusion culling --------------------------------------------------------------------------------
+
+    /** Whether this device can cull by occlusion: indirect draws, and stores from fragment shaders. */
+    public boolean occlusionCullingSupported() {
+        return indirect && renderer.supportsFragmentStores();
+    }
+
+    public boolean occlusionCulling() {
+        return occlusionPatch != null;
+    }
+
+    /**
+     * Turns GPU occlusion culling on or off, outside a frame. Off by default: whether it pays depends on the GPU and
+     * the scene (it adds a box per drawn section and two small dispatches), so it stays a switch until measured on
+     * target hardware. The image is the same either way; only which hidden sections are drawn changes.
+     *
+     * @return whether culling is now on (false when enabling on a device without support)
+     */
+    public boolean setOcclusionCulling(boolean enabled) {
+        if (enabled == (occlusionPatch != null)) {
+            return enabled;
+        }
+        if (!enabled) {
+            closeOcclusion();
+            return false;
+        }
+        if (!occlusionCullingSupported()) {
+            return false;
+        }
+        try {
+            PipelineSpec.Builder boxes = PipelineSpec.builder("occlusion_box.vert", "occlusion_box.frag")
+                    .depth(true, false).blend(PipelineSpec.Blend.DEPTH_ONLY).cullBackFaces(false)
+                    .pushConstants(BOX_PUSH_BYTES);
+            if (targetFormat != null) {
+                boxes.offscreen(targetFormat, true);
+            }
+            occlusionBoxes = renderer.createPipeline(boxes.build());
+            occlusionPatch = renderer.createComputePipeline("occlusion_patch.comp", PATCH_PUSH_BYTES);
+            createOcclusionVisibility();
+        } catch (RuntimeException | Error failure) {
+            closeOcclusion();
+            throw failure;
+        }
+        return true;
+    }
+
+    /** A visibility word per grid slot. Its first contents are arbitrary, which only costs a frame of extra draws. */
+    private void createOcclusionVisibility() {
+        if (occlusionVisibility != null) {
+            occlusionVisibility.close();
+            occlusionVisibility = null;
+        }
+        if (grid.length > 0) {
+            occlusionVisibility = renderer.createAddressableDeviceBuffer((long) grid.length * Integer.BYTES);
+        }
+    }
+
+    private void closeOcclusion() {
+        occluding = false;
+        if (occlusionVisibility != null) {
+            occlusionVisibility.close();
+            occlusionVisibility = null;
+        }
+        if (occlusionPatch != null) {
+            occlusionPatch.close();
+            occlusionPatch = null;
+        }
+        if (occlusionBoxes != null) {
+            occlusionBoxes.close();
+            occlusionBoxes = null;
+        }
+    }
+
+    /** Phase 1's records: drawn when seen last frame or forced. Before any pass, after the draw data. */
+    private void patchFirstPhase(VulkanFrame frame) {
+        occlusionStamp++;
+        frame.keepAlive(occlusionVisibility);
+        // Last frame's box and patch writes are complete before this reads the stamps.
+        frame.barrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        dispatchPatch(frame, 0, Math.max(visibleCount, solidCommandCount));
+        frame.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                        | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+
+    /**
+     * After phase 1 in the pass: stamps the sections whose boxes pass the depth test, patches phase 2 and the
+     * translucent records outside the pass, and draws phase 2. Returns nothing to count: phase 2 issues the same
+     * records as phase 1, with the other instance counts.
+     */
+    private void drawSecondPhase(VulkanFrame frame) {
+        frame.bindPipeline(occlusionBoxes);
+        for (int index = 0; index < 16; index++) {
+            boxPush.putFloat(index * 4, viewProjection[index]);
+        }
+        boxPush.putLong(64, scene.getLong(96)).putLong(72, occlusionVisibility.deviceAddress())
+                .putInt(80, occlusionStamp).putInt(84, 0);
+        boxPush.clear();
+        frame.pushConstants(boxPush);
+        frame.draw(36, visibleCount, 0, 0);
+        frame.suspendPass();
+        frame.barrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        dispatchPatch(frame, 1, commandCount);
+        frame.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        frame.resumePass();
+        frame.setViewport(0, 0, viewportWidth, viewportHeight, true);
+        drawPass(frame, opaque, 0, phase2Stream);
+        drawPass(frame, cutout, 1, phase2Stream);
+    }
+
+    private void dispatchPatch(VulkanFrame frame, int mode, int threads) {
+        patchPush.putLong(0, frame.streamAddress(commandStream)).putLong(8, frame.streamAddress(phase2Stream))
+                .putLong(16, scene.getLong(96)).putLong(24, occlusionVisibility.deviceAddress())
+                .putLong(32, frame.streamAddress(flagStream))
+                .putInt(40, solidCommandCount).putInt(44, commandCount).putInt(48, visibleCount)
+                .putInt(52, occlusionStamp).putInt(56, mode).putInt(60, 0);
+        patchPush.clear();
+        frame.bindComputePipeline(occlusionPatch);
+        frame.pushComputeConstants(patchPush);
+        frame.dispatch((threads + 63) / 64);
     }
 
     // ---- per-frame preparation ----------------------------------------------------------------------------
@@ -871,6 +1024,9 @@ public final class WorldRenderer implements AutoCloseable {
         }
         sortTranslucent(frame, cameraX, cameraY, cameraZ);
         prepared = writeDrawData(frame, cameraX, cameraY, cameraZ);
+        if (prepared && occluding) {
+            patchFirstPhase(frame);
+        }
         if (!uploading) {
             prepareNanos += System.nanoTime() - startNanos;
             prepareCount++;
@@ -945,6 +1101,7 @@ public final class WorldRenderer implements AutoCloseable {
         int cy = Math.floorDiv((int) Math.floor(cameraY), 16);
         int cz = Math.floorDiv((int) Math.floor(cameraZ), 16);
         int start = occupied(cx, Math.max(minSectionY, Math.min(maxSectionY, cy)), cz);
+        walkFellBack = start < 0;
         if (start < 0) {
             // Outside the loaded area: no walk is possible, so fall back to frustum culling alone.
             for (GpuSection section : sections.values()) {
@@ -1010,6 +1167,41 @@ public final class WorldRenderer implements AutoCloseable {
         reachedCount = tail;
     }
 
+    /** Whether the last walk could not start (camera outside the loaded grid) and fell back to the frustum alone. */
+    private boolean walkFellBack = true;
+
+    /**
+     * Whether the last visibility walk reached section (x, y, z), for culling what lives in it: vanilla draws only
+     * the entities of the render chunks its own walk reached (RenderGlobal.renderEntities). y is clamped to the
+     * grid, as Chunk.getEntityLists clamps it. A section outside the grid, or any section when the walk fell back
+     * to frustum culling, counts as reached. Sections the walk marked but rejected by the frustum also count, so
+     * pair this with {@link #boxInFrustum}.
+     */
+    public boolean sectionReached(int x, int y, int z) {
+        if (walkFellBack || maxSectionY < minSectionY) {
+            return true;
+        }
+        int slot = occupied(x, Math.max(minSectionY, Math.min(maxSectionY, y)), z);
+        return slot < 0 || slotMark[slot] >>> 6 == stamp;
+    }
+
+    /**
+     * Whether a camera-relative box touches the view frustum of the last {@link #prepare} (the eye transform
+     * included). Tests the box corner farthest along each plane's normal.
+     */
+    public boolean boxInFrustum(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
+        for (int plane = 0; plane < 6; plane++) {
+            float a = planes[plane * 4];
+            float b = planes[plane * 4 + 1];
+            float c = planes[plane * 4 + 2];
+            if (a * (a >= 0f ? maxX : minX) + b * (b >= 0f ? maxY : minY) + c * (c >= 0f ? maxZ : minZ)
+                    + planes[plane * 4 + 3] < 0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Faces a section can be left through, given the faces it was entered through (6 bits each). */
     private static int exits(long visibility, int incoming) {
         int exits = 0;
@@ -1059,7 +1251,7 @@ public final class WorldRenderer implements AutoCloseable {
                 break;
             }
             long bytes = (long) count * INDEX_BYTES_PER_QUAD;
-            long offset = frame.allocate(bytes, 16);
+            long offset = frame.streamRemaining() - bytes < drawReserveBytes ? -1 : frame.allocate(bytes, 16);
             if (offset < 0) {
                 indexPool.free(allocation);
                 break;
@@ -1088,12 +1280,14 @@ public final class WorldRenderer implements AutoCloseable {
         Arrays.fill(batches, 0);
         lastDraws = 0;
         lastQuads = 0;
+        occluding = false;
         if (visibleCount == 0) {
             return true;
         }
+        boolean occlude = occlusionPatch != null && occlusionVisibility != null;
         long origins = frame.allocate((long) visibleCount * 16, 16);
-        // Upper bound: each section's directional runs plus splits of oversized runs.
         if (origins < 0) {
+            growDrawReserve(frame);
             return false;
         }
         ByteBuffer stream = frame.stream();
@@ -1101,10 +1295,20 @@ public final class WorldRenderer implements AutoCloseable {
             GpuSection section = visible[index];
             section.drawSlot = index;
             int position = (int) origins + index * 16;
-            stream.putFloat(position, (float) (section.x * 16.0 - cameraX))
-                    .putFloat(position + 4, (float) (section.y * 16.0 - cameraY))
-                    .putFloat(position + 8, (float) (section.z * 16.0 - cameraZ))
-                    .putFloat(position + 12, 0f);
+            float minX = (float) (section.x * 16.0 - cameraX);
+            float minY = (float) (section.y * 16.0 - cameraY);
+            float minZ = (float) (section.z * 16.0 - cameraZ);
+            stream.putFloat(position, minX).putFloat(position + 4, minY).putFloat(position + 8, minZ);
+            if (occlude) {
+                // w (unused by the terrain shaders): the grid slot, and bit 31 when the camera is within two blocks
+                // of the section, inside the box grown by one, whose faces the near plane would cut away.
+                int slot = slot(section.x, section.y, section.z);
+                boolean forced = slot < 0 || minX < 2f && minX > -18f && minY < 2f && minY > -18f
+                        && minZ < 2f && minZ > -18f;
+                stream.putInt(position + 12, Math.max(slot, 0) | (forced ? Integer.MIN_VALUE : 0));
+            } else {
+                stream.putFloat(position + 12, 0f);
+            }
         }
         scene.putLong(96, frame.streamAddress(origins));
         // Upper bound: each section's directional runs plus splits of oversized runs, in two passes, plus one
@@ -1114,29 +1318,87 @@ public final class WorldRenderer implements AutoCloseable {
             commands = new int[Integer.highestOneBit(capacity) << 1];
         }
         commandCount = 0;
+        bucketByPage();
         writeSolidPass(0, MaterialPass.OPAQUE, cameraX, cameraY, cameraZ);
         writeSolidPass(1, MaterialPass.CUTOUT, cameraX, cameraY, cameraZ);
+        solidCommandCount = commandCount;
         writeTranslucentPass();
         commandStream = 0;
         if (indirect && commandCount > 0) {
             commandStream = frame.allocate((long) commandCount * COMMAND_BYTES, 16);
             if (commandStream < 0) {
+                growDrawReserve(frame);
                 return false;
             }
             frame.streamInts().put((int) (commandStream / Integer.BYTES), commands, 0, commandCount * 5);
+            if (occlude) {
+                // Phase 2 draws a copy of the solid records; the flags remember which sections phase 1 drew.
+                phase2Stream = frame.allocate(Math.max(solidCommandCount, 1) * (long) COMMAND_BYTES, 16);
+                flagStream = phase2Stream < 0 ? -1 : frame.allocate((long) visibleCount * Integer.BYTES, 16);
+                if (flagStream < 0) {
+                    growDrawReserve(frame);
+                    return false;
+                }
+                frame.streamInts().put((int) (phase2Stream / Integer.BYTES), commands, 0, solidCommandCount * 5);
+                occluding = true;
+            }
         }
+        long occlusionBytes = occluding ? (long) solidCommandCount * COMMAND_BYTES + visibleCount * 4L : 0;
+        drawReserveBytes = (visibleCount * 16L + (long) commandCount * COMMAND_BYTES + occlusionBytes) * 3 / 2
+                + (64 << 10);
         return true;
     }
+
+    /** The draw data did not fit after all (the visible set grew): leave more next frame, up to half the region. */
+    private void growDrawReserve(VulkanFrame frame) {
+        int recordCopies = occlusionPatch != null ? 2 : 1;
+        drawReserveBytes = Math.min(frame.streamCapacity() / 2, Math.max(drawReserveBytes * 2,
+                visibleCount * 20L + (long) visibleCount * 25 * COMMAND_BYTES * recordCopies));
+    }
+
+    /**
+     * Orders the visible sections by geometry page, stably (a counting sort), into {@link #pageOrder}: the solid
+     * passes batch by page, and walking each page's own sections replaces a scan of every visible section per
+     * page and pass.
+     */
+    private void bucketByPage() {
+        int pages = pool.pageCount();
+        if (pageStart.length < pages + 1) {
+            pageStart = new int[pages + 1];
+        }
+        if (pageOrder.length < visibleCount) {
+            pageOrder = new int[Integer.highestOneBit(visibleCount) << 1];
+        }
+        Arrays.fill(pageStart, 0, pages + 1, 0);
+        for (int index = 0; index < visibleCount; index++) {
+            GeometryPool.Allocation allocation = visible[index].allocation;
+            if (allocation != null) {
+                pageStart[allocation.page() + 1]++;
+            }
+        }
+        for (int page = 0; page < pages; page++) {
+            pageStart[page + 1] += pageStart[page];
+        }
+        for (int index = 0; index < visibleCount; index++) {
+            GeometryPool.Allocation allocation = visible[index].allocation;
+            if (allocation != null) {
+                pageOrder[pageStart[allocation.page()]++] = index;
+            }
+        }
+        // The fill advanced each start to the next page's; shift back so page p spans [start[p], start[p + 1]).
+        System.arraycopy(pageStart, 0, pageStart, 1, pages);
+        pageStart[0] = 0;
+    }
+
+    private int[] pageStart = new int[8];
+    private int[] pageOrder = new int[256];
 
     private void writeSolidPass(int pass, MaterialPass material, double cameraX, double cameraY, double cameraZ) {
         int base = ChunkMesh.range(material, 0);
         for (int page = 0; page < pool.pageCount(); page++) {
             int batchStart = commandCount;
-            for (int index = 0; index < visibleCount; index++) {
-                GpuSection section = visible[index];
-                if (section.allocation == null || section.allocation.page() != page) {
-                    continue;
-                }
+            for (int at = pageStart[page]; at < pageStart[page + 1]; at++) {
+                GpuSection section = visible[pageOrder[at]];
                 float minX = (float) (section.x * 16.0 - cameraX);
                 float minY = (float) (section.y * 16.0 - cameraY);
                 float minZ = (float) (section.z * 16.0 - cameraZ);
@@ -1299,8 +1561,11 @@ public final class WorldRenderer implements AutoCloseable {
                 .putFloat(88, exponential ? state.fogDensity : 0f).putFloat(92, 0f);
         scene.clear();
         int draws = 0;
-        draws += drawPass(frame, opaque, 0);
-        draws += drawPass(frame, cutout, 1);
+        draws += drawPass(frame, opaque, 0, commandStream);
+        draws += drawPass(frame, cutout, 1, commandStream);
+        if (occluding) {
+            drawSecondPhase(frame);
+        }
         lastDraws = draws;
         translucentReady = true;
         frame.setViewport(0, 0, viewportWidth, viewportHeight, true);
@@ -1311,7 +1576,7 @@ public final class WorldRenderer implements AutoCloseable {
         if (!translucentReady) {
             return;
         }
-        lastDraws += drawPass(frame, translucent, 2);
+        lastDraws += drawPass(frame, translucent, 2, commandStream);
     }
 
     /**
@@ -1355,7 +1620,8 @@ public final class WorldRenderer implements AutoCloseable {
         return value <= 0.04045f ? value / 12.92f : (float) Math.pow((value + 0.055f) / 1.055f, 2.4f);
     }
 
-    private int drawPass(VulkanFrame frame, VulkanPipeline pipeline, int pass) {
+    /** @param records the stream offset of the records the batch offsets index (the main ones, or phase 2's copy) */
+    private int drawPass(VulkanFrame frame, VulkanPipeline pipeline, int pass, long records) {
         if (batches[pass] == 0) {
             return 0;
         }
@@ -1377,7 +1643,7 @@ public final class WorldRenderer implements AutoCloseable {
             }
             draws += counts[batch];
             if (indirect) {
-                frame.drawIndexedIndirect(commandStream + (long) offsets[batch] * COMMAND_BYTES, counts[batch],
+                frame.drawIndexedIndirect(records + (long) offsets[batch] * COMMAND_BYTES, counts[batch],
                         COMMAND_BYTES);
             } else {
                 for (int command = offsets[batch]; command < offsets[batch] + counts[batch]; command++) {
@@ -1493,6 +1759,7 @@ public final class WorldRenderer implements AutoCloseable {
 
     @Override
     public void close() {
+        closeOcclusion();
         pool.close();
         indexPool.close();
         tableBuffer.close();
@@ -1506,5 +1773,7 @@ public final class WorldRenderer implements AutoCloseable {
         lightmapTexture.close();
         MemoryUtil.memFree(scene);
         MemoryUtil.memFree(lightmapPixels);
+        MemoryUtil.memFree(boxPush);
+        MemoryUtil.memFree(patchPush);
     }
 }

@@ -310,14 +310,14 @@ public final class ItemCatalog {
 
         /** Enchanted books keep theirs in StoredEnchantments. */
         private int stored(int id) {
-            alkaline.game.data.nbt.NBTTagCompound tag = stack.tag();
+            alkaline.game.data.nbt.NbtCompound tag = stack.tag();
             if (tag == null) {
                 return 0;
             }
-            alkaline.game.data.nbt.NBTTagList list = tag.getTagList("StoredEnchantments", 10);
-            for (int index = 0; index < list.tagCount(); index++) {
-                if (list.getCompoundTagAt(index).getShort("id") == id) {
-                    return list.getCompoundTagAt(index).getShort("lvl");
+            alkaline.game.data.nbt.NbtList list = tag.getList("StoredEnchantments", 10);
+            for (int index = 0; index < list.size(); index++) {
+                if (list.getCompound(index).getShort("id") == id) {
+                    return list.getCompound(index).getShort("lvl");
                 }
             }
             return 0;
@@ -325,15 +325,15 @@ public final class ItemCatalog {
 
         @Override
         public int[] enchantments() {
-            alkaline.game.data.nbt.NBTTagCompound tag = stack.tag();
+            alkaline.game.data.nbt.NbtCompound tag = stack.tag();
             if (tag == null) {
                 return new int[0];
             }
-            alkaline.game.data.nbt.NBTTagList list = tag.getTagList(tag.hasKey("ench", 9) ? "ench"
+            alkaline.game.data.nbt.NbtList list = tag.getList(tag.contains("ench", 9) ? "ench"
                     : "StoredEnchantments", 10);
-            int[] found = new int[list.tagCount()];
+            int[] found = new int[list.size()];
             for (int index = 0; index < found.length; index++) {
-                found[index] = list.getCompoundTagAt(index).getShort("id");
+                found[index] = list.getCompound(index).getShort("id");
             }
             return found;
         }
@@ -343,18 +343,18 @@ public final class ItemCatalog {
             return stack.tag() != null && walk(stack.tag(), path, 0, test);
         }
 
-        private static boolean walk(alkaline.game.data.nbt.NBTBase tag, String[] path, int depth,
+        private static boolean walk(alkaline.game.data.nbt.Nbt tag, String[] path, int depth,
                                     java.util.function.Predicate<String> test) {
             if (depth == path.length) {
                 return test.test(text(tag));
             }
             String key = path[depth];
-            if (tag instanceof alkaline.game.data.nbt.NBTTagCompound compound) {
-                return compound.hasKey(key) && walk(compound.getTag(key), path, depth + 1, test);
+            if (tag instanceof alkaline.game.data.nbt.NbtCompound compound) {
+                return compound.contains(key) && walk(compound.get(key), path, depth + 1, test);
             }
-            if (tag instanceof alkaline.game.data.nbt.NBTTagList list) {
+            if (tag instanceof alkaline.game.data.nbt.NbtList list) {
                 if (key.equals("*")) {
-                    for (int index = 0; index < list.tagCount(); index++) {
+                    for (int index = 0; index < list.size(); index++) {
                         if (walk(list.get(index), path, depth + 1, test)) {
                             return true;
                         }
@@ -363,7 +363,7 @@ public final class ItemCatalog {
                 }
                 try {
                     int index = Integer.parseInt(key);
-                    return index >= 0 && index < list.tagCount() && walk(list.get(index), path, depth + 1, test);
+                    return index >= 0 && index < list.size() && walk(list.get(index), path, depth + 1, test);
                 } catch (NumberFormatException notIndex) {
                     return false;
                 }
@@ -371,15 +371,15 @@ public final class ItemCatalog {
             return false;
         }
 
-        private static String text(alkaline.game.data.nbt.NBTBase tag) {
-            if (tag instanceof alkaline.game.data.nbt.NBTTagString string) {
-                return string.getString();
+        private static String text(alkaline.game.data.nbt.Nbt tag) {
+            if (tag instanceof alkaline.game.data.nbt.NbtString string) {
+                return string.value();
             }
-            if (tag instanceof alkaline.game.data.nbt.NBTTagFloat || tag instanceof alkaline.game.data.nbt.NBTTagDouble) {
-                return String.valueOf(((alkaline.game.data.nbt.NBTBase.NBTPrimitive) tag).getDouble());
+            if (tag instanceof alkaline.game.data.nbt.NbtNumber.OfFloat || tag instanceof alkaline.game.data.nbt.NbtNumber.OfDouble) {
+                return String.valueOf(((alkaline.game.data.nbt.NbtNumber) tag).doubleValue());
             }
-            if (tag instanceof alkaline.game.data.nbt.NBTBase.NBTPrimitive number) {
-                return String.valueOf(number.getLong());
+            if (tag instanceof alkaline.game.data.nbt.NbtNumber number) {
+                return String.valueOf(number.longValue());
             }
             return tag.toString();
         }

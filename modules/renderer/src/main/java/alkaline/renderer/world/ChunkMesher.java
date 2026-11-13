@@ -44,6 +44,8 @@ public final class ChunkMesher {
     private static final int SX = 1;
     private static final int SY = PADDED;
     private static final int SZ = PADDED * PADDED;
+    /** Above and the four horizontal neighbors, the cells neighbor-brightness blocks (slabs, stairs) take light from. */
+    private static final int[] NEIGHBOR_BRIGHTNESS_OFFSETS = {SY, SX, -SX, SZ, -SZ};
     private static final int[] STRIDE = {SX, SY, SZ};
     /** In-plane axes per normal axis: X faces span (z, y), Y faces (x, z), Z faces (x, y). */
     private static final int[] U_AXIS = {2, 0, 0};
@@ -289,7 +291,7 @@ public final class ChunkMesher {
                             && z < PADDED - 1) {
                         sky = 0;
                         block = 0;
-                        for (int offset : new int[]{SY, SX, -SX, SZ, -SZ}) {
+                        for (int offset : NEIGHBOR_BRIGHTNESS_OFFSETS) {
                             int neighbor = light[index + offset] & 0xFF;
                             sky = Math.max(sky, neighbor >> 4);
                             block = Math.max(block, neighbor & 15);

@@ -1,11 +1,15 @@
 package alkaline.ui.menu
 
+import alkaline.renderer.vulkan.ui.GlassMotion
 import alkaline.renderer.vulkan.ui.glass
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +34,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -41,7 +47,10 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
@@ -51,14 +60,27 @@ import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.ImageInfo
 
 /**
- * The Frosted surfaces setting. Without the blur, a surface lying straight on the menu background has nothing
+ * The Glass surfaces setting. Without the blur, a surface lying straight on the menu background has nothing
  * behind it but the raw scene, so it carries its own legibility: see [backdropAlpha].
  */
 internal val LocalFrosted = staticCompositionLocalOf { true }
 
-/** [alpha] for a surface on the menu background: translucent over frosted glass, nearly solid without it. */
+/** Whether glass is the Liquid style ([ClientSettings.GlassStyle]): a lens rather than frost. */
+internal val LocalLiquidGlass = staticCompositionLocalOf { false }
+
+/**
+ * [alpha] for a surface on the menu background: translucent over frosted glass, nearly solid without it. Over
+ * Liquid Glass the surface keeps under half its opacity: the lens is the material, and a dense fill on top would
+ * hide its bending rim (the glass shader adds its own frost and saturation for legibility).
+ */
 @Composable
-internal fun backdropAlpha(alpha: Float): Float = if (LocalFrosted.current) alpha else maxOf(alpha, 0.94f)
+internal fun backdropAlpha(alpha: Float): Float = when {
+    !LocalFrosted.current -> maxOf(alpha, 0.94f)
+    LocalLiquidGlass.current -> alpha * LIQUID_SURFACE_ALPHA
+    else -> alpha
+}
+
+private const val LIQUID_SURFACE_ALPHA = 0.45f
 
 /**
  * Container and content colors for a secondary control: calm at rest, the primary container while hovered, so
@@ -99,20 +121,31 @@ internal fun HoverAction(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val (container, content) = hoverColors(hovered)
+    val liquid = LocalLiquidGlass.current && LocalFrosted.current
+    // Liquid Glass is never filled with color: hovered glass lights up from within instead (see liquidMotion).
+    val (container, content) = hoverColors(hovered && !liquid)
     val state = if (morph != null) LocalMorph.current else null
     val flying = morph != null && state?.flying(morph) == true
+    val motion = liquidMotion(interaction, hovered)
     FilledTonalButton(
         onClick = onClick,
         shapes = if (morph == null) ButtonDefaults.shapesFor(height)
             else RoundedCornerShape(height / 2).let { ButtonShapes(it, it) },
         contentPadding = ButtonDefaults.contentPaddingFor(height),
         interactionSource = interaction,
-        colors = ButtonDefaults.filledTonalButtonColors(containerColor = container.value, contentColor = content.value),
+        // Over Liquid Glass the surface is the glass's tint, so it flows with the glass; the label stays put.
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = if (liquid) Color.Transparent else container.value, contentColor = content.value,
+        ),
         modifier = (if (morph == null || state == null) modifier else modifier.morphSource(state, morph, container.value)
             // While the container flies the whole button gives way, its state layer included.
             .graphicsLayer { alpha = if (state.flying(morph)) 0f else 1f })
-            .height(height).glass(height / 2, enabled = !flying),
+            .height(height)
+            .then(if (liquid) motion.tracking else Modifier)
+            .glass(
+                height / 2, enabled = !flying, tint = if (liquid) container.value.toArgb() else 0,
+                motion = if (liquid) motion.glass else null,
+            ),
     ) {
         Row(
             if (morph == null) Modifier else Modifier.morphContent(state, morph),
@@ -128,6 +161,43 @@ internal fun HoverAction(
 }
 
 /** Builds a bitmap from straight-alpha ARGB pixels (world icons, player faces). */
+/** A control's liquid motion: the pointer tracker to put on it and the springs its glass follows. */
+internal class LiquidMotion(val tracking: Modifier, val glass: GlassMotion)
+
+/**
+ * Liquid Glass controls flow: they lean toward the pointer, light up while hovered, and swell when pressed, on
+ * underdamped springs so the glass overshoots and settles like a liquid. The pointer is observed without
+ * consuming it.
+ */
+@Composable
+internal fun liquidMotion(interaction: MutableInteractionSource, hovered: Boolean): LiquidMotion {
+    val pressed by interaction.collectIsPressedAsState()
+    var pointerX by remember { mutableStateOf(0f) }
+    var pointerY by remember { mutableStateOf(0f) }
+    val lean = spring<Float>(dampingRatio = 0.38f, stiffness = 260f)
+    val flowX = animateFloatAsState(if (hovered) pointerX else 0f, lean, label = "liquid-flow-x")
+    val flowY = animateFloatAsState(if (hovered) pointerY else 0f, lean, label = "liquid-flow-y")
+    val press = animateFloatAsState(if (pressed) 1f else 0f, spring(dampingRatio = 0.42f, stiffness = 420f),
+        label = "liquid-press")
+    val hover = animateFloatAsState(if (hovered) 1f else 0f, tween(180), label = "liquid-hover")
+    val tracking = remember {
+        Modifier.pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val position = event.changes.firstOrNull()?.position ?: continue
+                    if (size.width > 0 && size.height > 0) {
+                        pointerX = (position.x / size.width * 2f - 1f).coerceIn(-1f, 1f)
+                        pointerY = (position.y / size.height * 2f - 1f).coerceIn(-1f, 1f)
+                    }
+                }
+            }
+        }
+    }
+    val glass = remember(flowX, flowY, press, hover) { GlassMotion(flowX, flowY, press, hover) }
+    return LiquidMotion(tracking, glass)
+}
+
 internal fun argbBitmap(pixels: IntArray, width: Int, height: Int): ImageBitmap {
     val bytes = ByteArray(width * height * 4)
     for (index in 0 until width * height) {

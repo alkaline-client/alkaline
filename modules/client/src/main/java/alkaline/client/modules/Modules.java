@@ -90,6 +90,9 @@ public final class Modules {
             "chat.lines", CHAT.title(), "Lines", "Recent messages shown at once.", 10, 3, 20));
     public static final Setting.IntSetting CHAT_FADE_SECONDS = option(CHAT, Setting.integer(
             "chat.fade_seconds", CHAT.title(), "Fade after", "Seconds a message stays. Vanilla uses 10.", 10, 3, 60));
+    public static final Setting.BooleanSetting CHAT_STACK = option(CHAT, Setting.bool(
+            "chat.stack", CHAT.title(), "Stack repeats", "A message sent again right away counts up instead of repeating.",
+            true));
     public static final Module STATUS = hud("status", "Health & hunger",
             "Health, armor, hunger, air and experience above the hotbar.", true, HudAnchor.BOTTOM, 0, -50);
     public static final Module HOTBAR = hud("hotbar", "Hotbar", "Your nine hotbar slots.", true,

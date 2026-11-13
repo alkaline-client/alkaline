@@ -1,12 +1,10 @@
 package alkaline.game.entity;
 
 import alkaline.game.net.ServerSession;
-import java.util.ArrayList;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
 
 /**
  * The entities around the player, by id, applied from {@link ServerSession} events and ticked at 20 Hz on the
@@ -14,9 +12,10 @@ import java.util.Map;
  * flags) is kept as {@link #self()}.
  */
 public final class EntityTracker {
-    private final Map<Integer, Entity> entities = new HashMap<>();
+    /** By id, without boxing: every move, look and velocity packet looks an entity up here. */
+    private final Int2ObjectOpenHashMap<Entity> entities = new Int2ObjectOpenHashMap<>();
     private final Collection<Entity> view = Collections.unmodifiableCollection(entities.values());
-    private final List<Integer> removed = new ArrayList<>();
+    private final IntArrayList removed = new IntArrayList();
     private final Metadata self = new Metadata();
     private int selfId = Integer.MIN_VALUE;
     /** Told of every Entity Status for a tracked entity (client-side animations such as the rabbit's hop). */
@@ -239,8 +238,8 @@ public final class EntityTracker {
                 removed.add(entity.id);
             }
         }
-        for (int id : removed) {
-            entities.remove(id);
+        for (int index = 0; index < removed.size(); index++) {
+            entities.remove(removed.getInt(index));
         }
     }
 }

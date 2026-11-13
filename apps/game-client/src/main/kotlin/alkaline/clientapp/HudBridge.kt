@@ -31,18 +31,31 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
 
     private var chatOwner: PlaySession? = null
     private var chatVersion = -1
+    private var chatStacked = false
     private var chatCache = emptyList<HudChat>()
 
-    /** Every kept chat line, rebuilt only when one arrives: the open chat scrolls through all of them. */
-    private fun chatLines(play: PlaySession): List<HudChat> {
-        if (play !== chatOwner || play.chatVersion() != chatVersion) {
+    /**
+     * Every kept chat line, rebuilt only when one arrives: the open chat scrolls through all of them. With [stack],
+     * a run of identical lines is one line that counts them, keeping the newest one's arrival.
+     */
+    private fun chatLines(play: PlaySession, stack: Boolean): List<HudChat> {
+        if (play !== chatOwner || play.chatVersion() != chatVersion || stack != chatStacked) {
             chatOwner = play
             chatVersion = play.chatVersion()
-            chatCache = play.chat().map { line ->
-                HudChat(line.text(), line.tick(), line.serial(), line.actions().map {
+            chatStacked = stack
+            val lines = ArrayList<HudChat>(play.chat().size)
+            var previous: PlaySession.ChatLine? = null
+            for (line in play.chat()) { // newest first
+                if (stack && previous != null && line.text() == previous.text() && line.actions() == previous.actions()) {
+                    lines[lines.lastIndex] = lines.last().copy(repeats = lines.last().repeats + 1)
+                    continue
+                }
+                previous = line
+                lines += HudChat(line.text(), line.tick(), line.serial(), line.actions().map {
                     HudChatAction(it.start(), it.end(), it.click(), it.value(), it.hover(), it.insertion())
                 })
             }
+            chatCache = lines
         }
         return chatCache
     }
@@ -50,6 +63,7 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
     fun frame(
         play: PlaySession, settings: ConfigSnapshot, fps: Int, server: String, leftCps: Int, rightCps: Int,
         keys: Int, showPlayers: Boolean, chat: ChatText, movementStatus: String = "", targetKeepMillis: Long = 5000L,
+        stackChat: Boolean = true,
     ): HudFrame {
         val now = System.currentTimeMillis()
         val combat = play.combat()
@@ -98,7 +112,7 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
             },
             sidebarTitle = sidebar?.title(),
             sidebar = sidebar?.lines()?.map { HudScore(it.text(), it.score()) } ?: emptyList(),
-            chat = chatLines(play),
+            chat = chatLines(play, stackChat),
             title = play.title(),
             subtitle = play.subtitle(),
             titleAlpha = play.titleAlpha(0f),

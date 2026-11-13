@@ -82,6 +82,11 @@ public final class VulkanFrame {
     /** Whether this frame drew a scene into the swapchain image, which the main pass then loads. */
     private boolean sceneRecorded;
     private VulkanPipeline pipeline;
+    /** The pass {@link #suspendPass} ended, to be continued by {@link #resumePass}; null when none is. */
+    private Pass suspended;
+    private VulkanComputePipeline computePipeline;
+    /** Reused by {@link #barrier}. */
+    private final org.lwjgl.vulkan.VkMemoryBarrier.Buffer memoryBarrier;
 
     VulkanFrame(VulkanRenderer renderer, VulkanStreamBuffer stream) {
         this.renderer = renderer;
@@ -119,6 +124,8 @@ public final class VulkanFrame {
                     .dstAccessMask(org.lwjgl.vulkan.VK10.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT
                             | org.lwjgl.vulkan.VK10.VK_ACCESS_INDEX_READ_BIT
                             | org.lwjgl.vulkan.VK10.VK_ACCESS_SHADER_READ_BIT);
+            memoryBarrier = org.lwjgl.vulkan.VkMemoryBarrier.calloc(1)
+                    .sType(org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_MEMORY_BARRIER);
         } catch (RuntimeException | Error failure) {
             if (handle != null) memFree(handle);
             if (offset != null) memFree(offset);
@@ -197,6 +204,12 @@ public final class VulkanFrame {
     public long streamAddress(long offset) {
         requireOpen();
         return stream.deviceAddress(offset);
+    }
+
+    /** Bytes still free in this frame's stream region (an upper bound: allocations add alignment padding). */
+    public long streamRemaining() {
+        requireOpen();
+        return stream.remaining();
     }
 
     /** Bytes available to each frame slot. */
@@ -319,7 +332,7 @@ public final class VulkanFrame {
                                float alpha) {
         requireOpen();
         Objects.requireNonNull(renderTarget, "renderTarget");
-        if (pass != Pass.NONE) {
+        if (pass != Pass.NONE || suspended != null) {
             throw new IllegalStateException("End the current pass before beginning another.");
         }
         if (mainPassRecorded) {
@@ -439,7 +452,7 @@ public final class VulkanFrame {
     public void beginSwapchainScene(RenderTargetFormat format, float red, float green, float blue, float alpha) {
         requireOpen();
         Objects.requireNonNull(format, "format");
-        if (pass != Pass.NONE || mainPassRecorded || sceneRecorded) {
+        if (pass != Pass.NONE || suspended != null || mainPassRecorded || sceneRecorded) {
             throw new IllegalStateException("A swapchain scene begins once per frame, before the main pass.");
         }
         if (!renderer.swapchainScene(format)) {
@@ -461,7 +474,7 @@ public final class VulkanFrame {
      */
     public void beginMainPass(float red, float green, float blue, float alpha) {
         requireOpen();
-        if (pass != Pass.NONE || mainPassRecorded) {
+        if (pass != Pass.NONE || suspended != null || mainPassRecorded) {
             throw new IllegalStateException("The main pass can begin once, outside other passes.");
         }
         flushTransfers();
@@ -496,7 +509,7 @@ public final class VulkanFrame {
             throw new IllegalStateException("Already in a gamma-space segment.");
         }
         boolean swapchain = pass != Pass.TARGET;
-        int format = swapchain ? renderer.mainColorFormat() : target.format().vulkanFormat();
+        int format = swapchain ? renderer.mainColorFormat() : target.vulkanFormat();
         if (GammaSpace.unormAlias(format) == 0) {
             gammaSpace = true;
             gammaSwitched = false;
@@ -544,6 +557,113 @@ public final class VulkanFrame {
             }
             vkCmdBeginRendering(command, targetRendering);
         }
+    }
+
+    /**
+     * Ends the current pass, keeping its attachments, so that commands which must run outside a pass (compute
+     * dispatches and their barriers) can be recorded mid-scene; {@link #resumePass} continues it, loading color and
+     * depth. Not inside a gamma-space segment. Bound graphics state must be bound again after resuming.
+     */
+    public void suspendPass() {
+        requirePass();
+        if (gammaSpace) {
+            throw new IllegalStateException("End the gamma-space segment before suspending the pass.");
+        }
+        vkCmdEndRendering(command);
+        suspended = pass;
+        pass = Pass.NONE;
+        pipeline = null;
+    }
+
+    /** Continues the pass {@link #suspendPass} ended, on the same attachments, loading both. */
+    public void resumePass() {
+        requireOpen();
+        if (suspended == null || pass != Pass.NONE) {
+            throw new IllegalStateException("No suspended pass to resume.");
+        }
+        flushTransfers();
+        org.lwjgl.vulkan.VK10.vkCmdPipelineBarrier(command,
+                org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                        | org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                        | org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                        | org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                0, attachmentBarrier, null, null);
+        pass = suspended;
+        suspended = null;
+        if (pass != Pass.TARGET) {
+            renderer.resumeMainRendering(command, renderer.mainColorView());
+        } else {
+            targetAttachment.get(0).imageView(target.image().view()).loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
+            if (target.hasDepth()) {
+                targetDepthAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
+            }
+            vkCmdBeginRendering(command, targetRendering);
+        }
+        pipeline = null;
+    }
+
+    // ---- compute ------------------------------------------------------------------------------------------
+
+    private void requireOutsidePass() {
+        requireOpen();
+        if (pass != Pass.NONE) {
+            throw new IllegalStateException("Compute work is recorded outside passes (suspend the pass first).");
+        }
+    }
+
+    public void bindComputePipeline(VulkanComputePipeline value) {
+        requireOutsidePass();
+        Objects.requireNonNull(value, "pipeline");
+        requireOwned(value.belongsTo(renderer));
+        vkCmdBindPipeline(command, org.lwjgl.vulkan.VK10.VK_PIPELINE_BIND_POINT_COMPUTE, value.handle());
+        computePipeline = value;
+    }
+
+    /** Pushes the remaining bytes of a native-order buffer at offset zero for the bound compute pipeline. */
+    public void pushComputeConstants(ByteBuffer data) {
+        requireOutsidePass();
+        if (computePipeline == null) {
+            throw new IllegalStateException("Bind a compute pipeline first.");
+        }
+        if (data.remaining() == 0 || data.remaining() % 4 != 0 || data.remaining() > computePipeline.pushConstantBytes()) {
+            throw new IllegalArgumentException("Push constant data exceeds the pipeline's declared range.");
+        }
+        vkCmdPushConstants(command, computePipeline.layout(), org.lwjgl.vulkan.VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                data);
+    }
+
+    /** Runs {@code groups} workgroups of the bound compute pipeline (none when zero). */
+    public void dispatch(int groups) {
+        requireOutsidePass();
+        if (computePipeline == null) {
+            throw new IllegalStateException("Bind a compute pipeline first.");
+        }
+        if (groups > 0) {
+            org.lwjgl.vulkan.VK10.vkCmdDispatch(command, groups, 1, 1);
+        }
+    }
+
+    /**
+     * A global memory barrier outside passes: everything in {@code sourceStages} with {@code sourceAccess} before it
+     * is complete and visible to {@code destinationAccess} in {@code destinationStages} after it (VK10 flags).
+     */
+    public void barrier(int sourceStages, int sourceAccess, int destinationStages, int destinationAccess) {
+        requireOutsidePass();
+        memoryBarrier.srcAccessMask(sourceAccess).dstAccessMask(destinationAccess);
+        org.lwjgl.vulkan.VK10.vkCmdPipelineBarrier(command, sourceStages, destinationStages, 0, memoryBarrier, null,
+                null);
+    }
+
+    /**
+     * Keeps a buffer alive until this frame's work completes when shaders reach it only through its device address,
+     * so no bind or copy tracks it.
+     */
+    public void keepAlive(VulkanStaticBuffer buffer) {
+        requireOpen();
+        Objects.requireNonNull(buffer, "buffer");
+        requireOwned(buffer.belongsTo(renderer));
+        renderer.track(buffer, index);
     }
 
     // ---- state --------------------------------------------------------------------------------------------
@@ -701,6 +821,8 @@ public final class VulkanFrame {
         sceneRecorded = false;
         sceneFormat = null;
         pass = Pass.NONE;
+        suspended = null;
+        computePipeline = null;
         target = null;
         pipeline = null;
         transfersPending = false;
@@ -709,6 +831,9 @@ public final class VulkanFrame {
 
     /** Ends any open offscreen pass and reports whether the main pass was recorded. */
     boolean finishPasses() {
+        if (suspended != null) {
+            throw new IllegalStateException("A suspended pass was never resumed.");
+        }
         if (pass == Pass.TARGET || pass == Pass.SCENE) {
             endRendering();
         }
@@ -747,6 +872,7 @@ public final class VulkanFrame {
         transferBarrier.free();
         layerCopies.free();
         layerBarrier.free();
+        memoryBarrier.free();
     }
 
     private void bindVertexHandle(int binding, long handle, long offset) {

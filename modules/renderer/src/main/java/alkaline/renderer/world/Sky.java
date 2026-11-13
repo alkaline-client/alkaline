@@ -364,7 +364,7 @@ public final class Sky {
         return hsvToRgb(0.62222224F - t * 0.05F, 0.5F + t * 0.1F, 1.0F);
     }
 
-    /** MathHelper.func_181758_c (HSV to RGB, as 0xRRGGBB). */
+    /** HSV to RGB, as 0xRRGGBB, the way the game converts it (sector by sector, truncating to bytes). */
     static int hsvToRgb(float hue, float saturation, float value) {
         int sector = (int) (hue * 6.0F) % 6;
         float fraction = hue * 6.0F - sector;

@@ -4,8 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 import alkaline.game.inventory.ItemStack;
 import org.junit.jupiter.api.Test;
 
@@ -77,13 +77,13 @@ class DiggingTest {
 
     @Test
     void efficiencyAddsItsSquarePlusOne() {
-        NBTTagList list = new NBTTagList();
-        NBTTagCompound efficiency = new NBTTagCompound();
-        efficiency.setShort("id", (short) 32);
-        efficiency.setShort("lvl", (short) 5);
-        list.appendTag(efficiency);
-        NBTTagCompound tag = new NBTTagCompound();
-        tag.setTag("ench", list);
+        NbtList list = new NbtList();
+        NbtCompound efficiency = new NbtCompound();
+        efficiency.putShort("id", (short) 32);
+        efficiency.putShort("lvl", (short) 5);
+        list.add(efficiency);
+        NbtCompound tag = new NbtCompound();
+        tag.put("ench", list);
         ItemStack enchanted = new ItemStack(DIAMOND_PICKAXE, 1, 0, tag);
         assertEquals(8f + 26f, Digging.breakSpeed(enchanted, STONE, -1, -1, false, true));
         assertEquals(2, ticks(enchanted, STONE));

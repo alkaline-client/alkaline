@@ -10,18 +10,17 @@ import java.util.TreeMap;
 
 /**
  * Device-local storage in fixed-size pages, sub-allocated in whole units (a terrain quad's vertices, or a
- * translucent quad's six indices) with first-fit and coalescing frees. Freed ranges are reused only after
- * every frame that might still read them has completed, so replacing a section never stalls the GPU. Pages
+ * translucent quad's six indices) with first-fit and coalescing frees. Freed ranges are reused only after the GPU
+ * has finished every frame submission that might still read them (the renderer's fences, not a frame count:
+ * frames that are prepared but never submitted do not count), so replacing a section never stalls the GPU. Pages
  * are added on demand (outside frames) and never moved.
  */
 final class GeometryPool implements AutoCloseable {
-    /** Frames that may still be in flight after a free; matches the renderer's frame slots plus one. */
-    private static final int FREE_DELAY_FRAMES = 3;
-
     record Allocation(int page, int firstQuad, int quads) {
     }
 
-    private record PendingFree(long frame, Allocation allocation) {
+    /** The range is reusable once frame submission {@code submission} (the last that may read it) has finished. */
+    private record PendingFree(long submission, Allocation allocation) {
     }
 
     private final VulkanRenderer renderer;
@@ -30,7 +29,6 @@ final class GeometryPool implements AutoCloseable {
     private final List<VulkanStaticBuffer> pages = new ArrayList<>();
     private final List<TreeMap<Integer, Integer>> free = new ArrayList<>();
     private final ArrayDeque<PendingFree> pending = new ArrayDeque<>();
-    private long frame;
     private long usedQuads;
 
     GeometryPool(VulkanRenderer renderer, int unitBytes, long pageBytes) {
@@ -59,10 +57,10 @@ final class GeometryPool implements AutoCloseable {
         return (long) pages.size() * pageUnits * unitBytes;
     }
 
-    /** Advances the frame clock and recycles ranges no frame can still read; call once per frame, outside it. */
+    /** Recycles ranges no submitted frame can still read; call once per frame, outside it. */
     void beginFrame() {
-        frame++;
-        while (!pending.isEmpty() && frame - pending.peek().frame() >= FREE_DELAY_FRAMES) {
+        long completed = renderer.completedFrames();
+        while (!pending.isEmpty() && pending.peek().submission() <= completed) {
             release(pending.poll().allocation());
         }
     }
@@ -116,8 +114,9 @@ final class GeometryPool implements AutoCloseable {
         return false;
     }
 
+    /** Frees a range once every frame up to the next submission (which may still use it) has finished. */
     void free(Allocation allocation) {
-        pending.add(new PendingFree(frame, allocation));
+        pending.add(new PendingFree(renderer.nextFrameSubmission(), allocation));
     }
 
     private Allocation takeFrom(int page, int quads) {

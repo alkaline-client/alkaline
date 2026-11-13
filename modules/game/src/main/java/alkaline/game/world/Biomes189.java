@@ -1,6 +1,6 @@
 package alkaline.game.world;
 
-import alkaline.game.worldgen.NoiseGeneratorPerlin;
+import alkaline.game.worldgen.SimplexOctaves;
 import java.util.Arrays;
 import java.util.Random;
 
@@ -16,7 +16,7 @@ public final class Biomes189 {
     /** BiomeGenBase.rainfall: the humidity that indexes the vanilla colormaps and custom sky colors. */
     private static final float[] RAINFALL = new float[256];
     /** BiomeGenBase.temperatureNoise: varies temperature above y = 64. */
-    private static final NoiseGeneratorPerlin TEMPERATURE_NOISE = new NoiseGeneratorPerlin(new Random(1234L), 1);
+    private static final SimplexOctaves TEMPERATURE_NOISE = new SimplexOctaves(new Random(1234L), 1);
 
     static {
         Arrays.fill(TEMPERATURE, 0.8F);
@@ -105,7 +105,7 @@ public final class Biomes189 {
     public static float temperature(int biome, int x, int y, int z) {
         float base = TEMPERATURE[biome & 255];
         if (y > 64) {
-            float noise = (float) (TEMPERATURE_NOISE.func_151601_a(x / 8.0D, z / 8.0D) * 4.0D);
+            float noise = (float) (TEMPERATURE_NOISE.sample(x / 8.0D, z / 8.0D) * 4.0D);
             return base - (noise + y - 64.0F) * 0.05F / 30.0F;
         }
         return base;

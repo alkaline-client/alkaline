@@ -5,6 +5,7 @@ import alkaline.client.modules.Modules
 import alkaline.config.ConfigSnapshot
 import alkaline.config.ConfigStore
 import alkaline.ui.theme.AlkalineIcons
+import alkaline.ui.theme.ModuleIcons
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -279,7 +280,7 @@ private fun FilterButtons(selected: ModuleFilter, onSelect: (ModuleFilter) -> Un
     }
 }
 
-/** One module: its initial, switch and options button over its name and a two-line description. */
+/** One module: its icon, switch and options button over its name and a two-line description. */
 @Composable
 private fun ModuleCard(module: Module, enabled: Boolean, onToggle: (Boolean) -> Unit, onOpen: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -297,15 +298,25 @@ private fun ModuleCard(module: Module, enabled: Boolean, onToggle: (Boolean) -> 
     ) {
         Column(Modifier.padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val badge by animateColorAsState(
+                    if (enabled) scheme.primary else scheme.surfaceContainerHighest, label = "module-badge",
+                )
                 Box(
-                    Modifier.size(36.dp).clip(CircleShape)
-                        .background(if (enabled) scheme.primary else scheme.surfaceContainerHighest),
+                    Modifier.size(36.dp).clip(CircleShape).background(badge),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        module.title().take(1).uppercase(), style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold, color = if (enabled) scheme.onPrimary else scheme.onSurfaceVariant,
+                    val tint by animateColorAsState(
+                        if (enabled) scheme.onPrimary else scheme.onSurfaceVariant, label = "module-icon",
                     )
+                    val glyph = ModuleIcons.of(module)
+                    if (glyph != null) {
+                        Icon(glyph, null, Modifier.size(20.dp), tint = tint)
+                    } else {
+                        Text(
+                            module.title().take(1).uppercase(), style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold, color = tint,
+                        )
+                    }
                 }
                 Spacer(Modifier.weight(1f))
                 IconButton(onClick = onOpen, modifier = Modifier.size(36.dp)) {

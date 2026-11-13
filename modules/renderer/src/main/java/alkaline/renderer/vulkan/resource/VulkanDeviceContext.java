@@ -96,6 +96,7 @@ final class VulkanDeviceContext implements AutoCloseable {
     private boolean presentWait;
     private boolean hostImageCopy;
     private boolean depthClamp;
+    private boolean fragmentStores;
 
     private final boolean validation;
 
@@ -123,6 +124,9 @@ final class VulkanDeviceContext implements AutoCloseable {
 
     /** Whether the depthClamp feature is enabled (pipelines may clamp depth instead of clipping it). */
     boolean depthClamp() { return depthClamp; }
+
+    /** Whether fragment shaders may write storage buffers (fragmentStoresAndAtomics was available and enabled). */
+    boolean fragmentStores() { return fragmentStores; }
 
     /** Whether Vulkan 1.4 host image copy is enabled for sampled textures ({@link #supportsHostImageCopy}). */
     boolean hostImageCopy() { return hostImageCopy; }
@@ -313,6 +317,8 @@ final class VulkanDeviceContext implements AutoCloseable {
                     presentWait = supportsPresentWait(candidate, candidateStack);
                     // Optional: the sky draws at exactly the far plane, after the terrain (WorldRenderer).
                     depthClamp = features.features().depthClamp();
+                    // Optional: section occlusion culling marks visible boxes from a fragment shader (WorldRenderer).
+                    fragmentStores = features.features().fragmentStoresAndAtomics();
                     // Optional, Vulkan 1.4 only: textures written from the CPU without a queue round trip.
                     hostImageCopy = supportsHostImageCopy(candidate, properties.apiVersion(), candidateStack);
                     graphicsFamily = queues.graphics();
@@ -556,7 +562,8 @@ final class VulkanDeviceContext implements AutoCloseable {
             org.lwjgl.vulkan.VkPhysicalDeviceFeatures core = org.lwjgl.vulkan.VkPhysicalDeviceFeatures.calloc(stack)
                     .multiDrawIndirect(multiDrawIndirect)
                     .drawIndirectFirstInstance(multiDrawIndirect)
-                    .depthClamp(depthClamp);
+                    .depthClamp(depthClamp)
+                    .fragmentStoresAndAtomics(fragmentStores);
             VkDeviceCreateInfo create = VkDeviceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO).pNext(enabled12.address())
                     .pQueueCreateInfos(queues).ppEnabledExtensionNames(extensions).pEnabledFeatures(core);

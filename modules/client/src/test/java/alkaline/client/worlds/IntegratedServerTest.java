@@ -1,10 +1,12 @@
 package alkaline.client.worlds;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import alkaline.game.data.nbt.CompressedStreamTools;
-import alkaline.game.data.nbt.NBTTagCompound;
+import alkaline.game.data.nbt.NbtIo;
+import alkaline.game.data.nbt.NbtCompound;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -19,15 +21,15 @@ class IntegratedServerTest {
     @TempDir
     Path temp;
 
-    private static NBTTagCompound read(Path file) throws IOException {
+    private static NbtCompound read(Path file) throws IOException {
         try (InputStream input = Files.newInputStream(file)) {
-            return CompressedStreamTools.readCompressed(input);
+            return NbtIo.readCompressed(input);
         }
     }
 
-    private static void write(NBTTagCompound tag, Path file) throws IOException {
+    private static void write(NbtCompound tag, Path file) throws IOException {
         try (OutputStream output = Files.newOutputStream(file)) {
-            CompressedStreamTools.writeCompressed(tag, output);
+            NbtIo.writeCompressed(tag, output);
         }
     }
 
@@ -35,19 +37,27 @@ class IntegratedServerTest {
     void aVanillaSaveRoundTripsThroughTheDedicatedServer() throws IOException {
         Path save = temp.resolve("saves").resolve("Old Save");
         Files.createDirectories(save);
-        NBTTagCompound player = new NBTTagCompound();
-        player.setFloat("Health", 17f);
-        NBTTagCompound data = new NBTTagCompound();
-        data.setString("LevelName", "My World");
-        data.setInteger("GameType", 1);
-        data.setByte("Difficulty", (byte) 3);
-        data.setBoolean("allowCommands", true);
-        data.setTag("Player", player);
-        NBTTagCompound level = new NBTTagCompound();
-        level.setTag("Data", data);
+        NbtCompound player = new NbtCompound();
+        player.putFloat("Health", 17f);
+        NbtCompound data = new NbtCompound();
+        data.putString("LevelName", "My World");
+        data.putInt("GameType", 1);
+        data.putByte("Difficulty", (byte) 3);
+        data.putBoolean("allowCommands", true);
+        data.put("Player", player);
+        NbtCompound level = new NbtCompound();
+        level.put("Data", data);
         write(level, save.resolve("level.dat"));
 
         Path home = temp.resolve("server");
+        // Review finding S7: nothing starts until the player agreed to the EULA in Alkaline's notice.
+        assertThrows(IOException.class, () -> IntegratedServer.Launch.prepare(home,
+                new IntegratedServer.World(save, "My World"), "Steve", 8));
+        Files.createDirectories(home);
+        Files.writeString(home.resolve("eula.txt"), "# Accepted by Alkaline for its local singleplayer server\neula=true\n");
+        assertFalse(IntegratedServer.eulaAccepted(home), "an older automatic acceptance is not the player's");
+        IntegratedServer.acceptEula(home);
+        assertTrue(IntegratedServer.eulaAccepted(home));
         IntegratedServer.Launch launch = IntegratedServer.Launch.prepare(home,
                 new IntegratedServer.World(save, "My World"), "Steve", 8);
 
@@ -68,17 +78,17 @@ class IntegratedServerTest {
         assertTrue(Files.readString(home.resolve("eula.txt")).contains("eula=true"));
 
         // The server renames the world to its level name and saves the player under its UUID.
-        NBTTagCompound saved = read(save.resolve("level.dat"));
-        saved.getCompoundTag("Data").setString("LevelName", "Old Save");
+        NbtCompound saved = read(save.resolve("level.dat"));
+        saved.getCompound("Data").putString("LevelName", "Old Save");
         write(saved, save.resolve("level.dat"));
-        NBTTagCompound played = new NBTTagCompound();
-        played.setFloat("Health", 9f);
+        NbtCompound played = new NbtCompound();
+        played.putFloat("Health", 9f);
         write(played, save.resolve("playerdata").resolve(uuid + ".dat"));
 
         launch.finish();
-        NBTTagCompound restored = read(save.resolve("level.dat")).getCompoundTag("Data");
+        NbtCompound restored = read(save.resolve("level.dat")).getCompound("Data");
         assertEquals("My World", restored.getString("LevelName"));
-        assertEquals(9f, restored.getCompoundTag("Player").getFloat("Health"));
+        assertEquals(9f, restored.getCompound("Player").getFloat("Health"));
         // Preparing again reuses the links.
         IntegratedServer.Launch.prepare(home, new IntegratedServer.World(save, "My World"), "Steve", 8);
     }

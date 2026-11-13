@@ -1,7 +1,7 @@
 package alkaline.game.inventory;
 
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -150,20 +150,20 @@ public final class Anvil {
 
     /** ItemStack.getRepairCost: the previous work on an item. */
     private static int repairCost(ItemStack stack) {
-        NBTTagCompound tag = stack.tag();
-        return tag != null && tag.hasKey("RepairCost", 3) ? tag.getInteger("RepairCost") : 0;
+        NbtCompound tag = stack.tag();
+        return tag != null && tag.contains("RepairCost", 3) ? tag.getInt("RepairCost") : 0;
     }
 
     /** EnchantmentHelper.getEnchantments: id to level, from ench (or an enchanted book's StoredEnchantments). */
     static Map<Integer, Integer> enchantments(ItemStack stack) {
         Map<Integer, Integer> result = new LinkedHashMap<>();
-        NBTTagCompound tag = stack.tag();
+        NbtCompound tag = stack.tag();
         if (tag == null) {
             return result;
         }
-        NBTTagList list = tag.getTagList(stack.id() == 403 ? "StoredEnchantments" : "ench", 10);
-        for (int index = 0; index < list.tagCount(); index++) {
-            NBTTagCompound entry = list.getCompoundTagAt(index);
+        NbtList list = tag.getList(stack.id() == 403 ? "StoredEnchantments" : "ench", 10);
+        for (int index = 0; index < list.size(); index++) {
+            NbtCompound entry = list.getCompound(index);
             result.put((int) entry.getShort("id"), (int) entry.getShort("lvl"));
         }
         return result;

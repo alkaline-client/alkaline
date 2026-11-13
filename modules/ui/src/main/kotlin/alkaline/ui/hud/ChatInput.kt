@@ -257,7 +257,7 @@ class ChatInput(private val host: Host) {
         anchor = caret
     }
 
-    /** Where the word before the caret starts (GuiTextField.func_146197_a(-1, caret, false)). */
+    /** Where the word before the caret starts (as vanilla's text field moves back one word). */
     private fun wordStart(): Int {
         var start = caret
         while (start > 0 && text[start - 1] != ' ') start--

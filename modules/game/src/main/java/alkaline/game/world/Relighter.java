@@ -1,7 +1,8 @@
 package alkaline.game.world;
 
-import java.util.HashMap;
-import java.util.Map;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
 /**
  * The client's relighting after a block change, as vanilla's World.checkLightFor does it: when a block's opacity or
@@ -22,8 +23,11 @@ final class Relighter {
     private final ClientWorld world;
     private final ClientWorld.LightRules rules;
     private final int[] queue = new int[CAPACITY];
-    /** Section copies with light written this batch, by section key; their arrays are private until published. */
-    private final Map<Long, ClientWorld.Section> copies = new HashMap<>();
+    /**
+     * Section copies with light written this batch, by section key; their arrays are private until published.
+     * Looked up for every cell the flood fill touches, so the keys stay unboxed.
+     */
+    private final Long2ObjectOpenHashMap<ClientWorld.Section> copies = new Long2ObjectOpenHashMap<>();
 
     Relighter(ClientWorld world, ClientWorld.LightRules rules) {
         this.world = world;
@@ -56,8 +60,8 @@ final class Relighter {
 
     /** Publishes every section copy written since the last call and queues the sections for re-meshing. */
     void publish() {
-        for (Map.Entry<Long, ClientWorld.Section> entry : copies.entrySet()) {
-            long key = entry.getKey();
+        for (Long2ObjectMap.Entry<ClientWorld.Section> entry : Long2ObjectMaps.fastIterable(copies)) {
+            long key = entry.getLongKey();
             world.publishLight(ClientWorld.sectionKeyX(key), ClientWorld.sectionKeyY(key),
                     ClientWorld.sectionKeyZ(key), entry.getValue());
         }

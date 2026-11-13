@@ -67,6 +67,11 @@ final class VulkanStreamBuffer implements AutoCloseable {
         return start;
     }
 
+    /** Bytes left in the current frame's region (before alignment padding). */
+    long remaining() {
+        return regionEnd - cursor;
+    }
+
     long regionBytes() {
         return regionBytes;
     }

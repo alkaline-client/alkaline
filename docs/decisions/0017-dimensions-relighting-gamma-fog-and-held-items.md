@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-30.
 
+> Amended 2026-11-10: Applies to the legacy family (1.8.9); see [decision 0029](0029-multi-version-1-8-9-and-26-3.md).
+
 Each change was checked against vanilla 1.8.9 itself: the real client (Java 8, LWJGL 2) and Alkaline joined fresh
 worlds on the local 1.8.9 server, ran the same scripted commands, and their screenshots of the same viewpoint were
 compared by region.

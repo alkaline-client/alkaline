@@ -24,13 +24,16 @@ public final class VulkanRenderTarget extends VulkanSampledImage implements Auto
     private final int width;
     private final int height;
     private final RenderTargetFormat format;
+    /** The format the image was created with (the renderer may store RGBA8 sRGB as BGRA). */
+    private final int vulkanFormat;
     private final VulkanImage depth;
     private int layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     VulkanRenderTarget(VulkanRenderer owner, VkPhysicalDevice physicalDevice, VkDevice device,
                        VulkanTextureDescriptors descriptors, long descriptorSetLayout,
-                       int width, int height, RenderTargetFormat format, boolean linear, boolean repeat,
-                       int depthFormat) {
+                       int width, int height, RenderTargetFormat format, int vulkanFormat, boolean linear,
+                       boolean repeat, int depthFormat) {
+        this.vulkanFormat = vulkanFormat;
         this.owner = Objects.requireNonNull(owner, "owner");
         this.device = Objects.requireNonNull(device, "device");
         this.descriptors = Objects.requireNonNull(descriptors, "descriptors");
@@ -49,7 +52,7 @@ public final class VulkanRenderTarget extends VulkanSampledImage implements Auto
                         org.lwjgl.vulkan.VK10.VK_IMAGE_ASPECT_DEPTH_BIT, false);
             }
             // Targets with depth hold scenes; their sRGB images also get a UNORM alias for gamma-space passes.
-            createdImage = VulkanImage.create(physicalDevice, device, width, height, 1, 1, format.vulkanFormat(),
+            createdImage = VulkanImage.create(physicalDevice, device, width, height, 1, 1, vulkanFormat,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                     false, depthFormat != 0);
             createdSampler = VulkanImage.createSampler(device, linear, repeat);
@@ -143,5 +146,10 @@ public final class VulkanRenderTarget extends VulkanSampledImage implements Auto
         if (depth != null) {
             depth.destroy(device);
         }
+    }
+
+    /** The Vulkan format of the color image. */
+    int vulkanFormat() {
+        return vulkanFormat;
     }
 }

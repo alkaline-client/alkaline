@@ -51,6 +51,11 @@ import static org.lwjgl.sdl.SDLEvents.SDL_PollEvent;
 /** Owns the client's main loop: SDL events, the 20 Hz tick clock, and frame recording. */
 final class ClientApp implements AutoCloseable {
     private static final long TICK_NANOS = 50_000_000L;
+    /** Ticks owed after a stall beyond which the rest are dropped (vanilla's Timer runs at most ten a frame). */
+    private static final int MAX_TICK_BACKLOG = 10;
+    /** Main loop interval, smoothed over about eight frames; sizes how many owed ticks one frame may run. */
+    private long smoothedLoopNanos;
+    private long lastLoopNanos;
     /** Upper bound on the pre-input GPU wait, so events keep flowing if the GPU or compositor stalls. */
     private static final long SLOT_WAIT_NANOS = 50_000_000L;
 
@@ -266,6 +271,20 @@ final class ClientApp implements AutoCloseable {
             }
 
             @Override
+            public boolean eulaAccepted() {
+                return services.worldServer().eulaAccepted();
+            }
+
+            @Override
+            public void acceptEula() {
+                try {
+                    services.worldServer().acceptEula();
+                } catch (java.io.IOException failure) {
+                    System.err.println("Saving the EULA agreement failed: " + failure.getMessage());
+                }
+            }
+
+            @Override
             public void resumeGame() {
             }
 
@@ -415,7 +434,7 @@ final class ClientApp implements AutoCloseable {
         });
         audio.logging(options.stats());
         renderer.gpuProfiling(options.stats());
-        gpuBlur = renderer.gpuSection("blur");
+        gpuBlur = renderer.gpuSection("prepare");
         gpuBackdrop = renderer.gpuSection("backdrop");
         gpuUi = renderer.gpuSection("ui");
         textInput(true);
@@ -599,6 +618,7 @@ final class ClientApp implements AutoCloseable {
         };
     }
 
+
     void run() {
         pluginGame.renderThread(Thread.currentThread());
         long previousTick = System.nanoTime();
@@ -627,13 +647,31 @@ final class ClientApp implements AutoCloseable {
                     handleEvent(event);
                 }
                 long now = System.nanoTime();
+                if (lastLoopNanos != 0L) {
+                    smoothedLoopNanos += (now - lastLoopNanos - smoothedLoopNanos) / 8;
+                }
+                lastLoopNanos = now;
+                // Ticks run on this thread, so ten catch-up ticks after a hitch make the next frame long too. Run
+                // the ticks a frame normally needs plus one: a steady low frame rate still runs every tick at once,
+                // and the backlog after a single stall is spread over the next few frames.
+                int allowed = (int) Math.min(MAX_TICK_BACKLOG,
+                        (smoothedLoopNanos + TICK_NANOS - 1) / TICK_NANOS + 1);
+                if (play != null && !worldShown) {
+                    // Joining stalls this thread several times (building the view, its first frame, streaming in),
+                    // and the loading screen is up meanwhile, so the player cannot act. Catching those frames up
+                    // would send movement packets in bursts, which Grim's Timer checks flag: it allows a client no
+                    // more movement than the time its transaction replies prove, plus 120 ms. Until the world is
+                    // shown, run at most one tick per frame and drop the rest. Sending fewer packets never trips
+                    // Timer, and NegativeTimer only counts time lost while moving.
+                    previousTick = Math.max(previousTick, now - TICK_NANOS);
+                }
                 int ticks = 0;
-                while (now - previousTick >= TICK_NANOS && ticks < 10) {
+                while (now - previousTick >= TICK_NANOS && ticks < allowed) {
                     tick();
                     previousTick += TICK_NANOS;
                     ticks++;
                 }
-                if (now - previousTick >= TICK_NANOS) {
+                if (now - previousTick >= MAX_TICK_BACKLOG * TICK_NANOS) {
                     previousTick = now; // drop backlog after a long stall instead of spiralling
                 }
                 float partialTick = Math.min(1f, (now - previousTick) / (float) TICK_NANOS);
@@ -823,9 +861,11 @@ final class ClientApp implements AutoCloseable {
             keys |= PlaySession.held(settings.get(ClientSettings.KEY_USE), heldKeys, heldButtons) ? alkaline.ui.hud.HudFrame.KEY_USE : 0;
         }
         boolean players = input && PlaySession.held(settings.get(ClientSettings.KEY_PLAYER_LIST), heldKeys, heldButtons);
+        ConfigSnapshot profile = profiles.store().snapshot();
         alkaline.ui.hud.HudFrame frame = hudBridge.frame(play, settings, fps.fps(), joinedAddress, cps(leftClicks, now),
                 cps(rightClicks, now), keys, players, chatText, play.movementStatus(settings, heldKeys, heldButtons),
-                profiles.store().snapshot().get(alkaline.client.modules.Modules.TARGET_SECONDS) * 1000L);
+                profile.get(alkaline.client.modules.Modules.TARGET_SECONDS) * 1000L,
+                profile.get(alkaline.client.modules.Modules.CHAT_STACK));
         if (!frame.equals(publishedHud)) {
             publishedHud = frame;
             ui.post(() -> {
@@ -876,6 +916,7 @@ final class ClientApp implements AutoCloseable {
         java.util.concurrent.CompletableFuture<PreparedWorld> textures = java.util.concurrent.CompletableFuture
                 .supplyAsync(() -> PreparedWorld.prepare(joinAssets, joinPalette),
                         runnable -> Thread.ofVirtual().name("alkaline-world-textures").start(runnable));
+        alkaline.game.replay.ReplayWriter replay = null;
         try {
             alkaline.client.servers.ServerAddress address = alkaline.client.servers.ServerAddress.parse(typed);
             alkaline.client.servers.ServerAddress target = address.resolve();
@@ -884,16 +925,20 @@ final class ClientApp implements AutoCloseable {
             // An offline account (a name from the launcher, no token) joins offline-mode servers only.
             alkaline.game.net.Login.SessionJoin join = account == null || account.accessToken().isEmpty() ? null
                     : hash -> new alkaline.client.account.SessionService().join(account, hash);
+            replay = startReplay(typed, username);
             alkaline.game.net.ServerSession session = alkaline.game.net.ServerSession.connect(target.host(),
-                    target.port(), address.host(), username, join);
+                    target.port(), address.host(), username, join, replay);
             session.lightRules(LIGHT_RULES);
             PreparedWorld prepared = textures.join();
             if (attempt != joinAttempt.get()) {
                 session.close();
+                closeReplay(replay);
                 return;
             }
-            mainThreadTasks.add(() -> startGame(session, attempt, prepared));
+            alkaline.game.replay.ReplayWriter recording = replay;
+            mainThreadTasks.add(() -> startGame(session, attempt, prepared, recording));
         } catch (java.io.IOException | RuntimeException failure) {
+            closeReplay(replay);
             services.worldServer().stopAsync();
             if (attempt == joinAttempt.get()) {
                 String reason = failure instanceof alkaline.game.net.Login.RefusedException refused
@@ -920,10 +965,45 @@ final class ClientApp implements AutoCloseable {
                 }
             };
 
-    private void startGame(alkaline.game.net.ServerSession session, int attempt, PreparedWorld prepared) {
+    /**
+     * Replay recording, opt in for now with {@code -Dalkaline.replay.dir=<folder>}: each join records to its own
+     * {@code .akr} file there (see ReplayFormat). Null when off or when the file cannot be created.
+     */
+    private static alkaline.game.replay.ReplayWriter startReplay(String server, String player) {
+        String folder = System.getProperty("alkaline.replay.dir");
+        if (folder == null || folder.isBlank()) {
+            return null;
+        }
+        try {
+            java.nio.file.Path directory = java.nio.file.Path.of(folder);
+            java.nio.file.Files.createDirectories(directory);
+            String stamp = java.time.LocalDateTime.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
+            String safe = server.replaceAll("[^A-Za-z0-9._-]", "_");
+            return new alkaline.game.replay.ReplayWriter(directory.resolve(stamp + "_" + safe + ".akr"),
+                    System.nanoTime(), System.currentTimeMillis(), server, player);
+        } catch (java.io.IOException | RuntimeException failure) {
+            System.err.println("Alkaline: replay recording is off: " + failure.getMessage());
+            return null;
+        }
+    }
+
+    private static void closeReplay(alkaline.game.replay.ReplayWriter replay) {
+        if (replay != null) {
+            try {
+                replay.close();
+            } catch (java.io.IOException failure) {
+                System.err.println("Alkaline: the replay could not be finished: " + failure.getMessage());
+            }
+        }
+    }
+
+    private void startGame(alkaline.game.net.ServerSession session, int attempt, PreparedWorld prepared,
+                           alkaline.game.replay.ReplayWriter replay) {
         BlockPalette palette = this.palette;
         if (attempt != joinAttempt.get() || palette == null) {
             session.close();
+            closeReplay(replay);
             services.worldServer().stopAsync();
             if (palette == null) {
                 ui.post(() -> {
@@ -935,6 +1015,7 @@ final class ClientApp implements AutoCloseable {
         }
         PlaySession created = new PlaySession(session, chatText != null ? chatText : ChatText.load(assets),
                 reason -> mainThreadTasks.add(() -> endGame(reason)));
+        created.replay(replay);
         created.sounds(new GameSounds(audio));
         try {
             GameView view = batched(() -> new GameView(renderer, assets, palette, worldTextures(prepared), created,
@@ -1113,6 +1194,7 @@ final class ClientApp implements AutoCloseable {
         return play != null && menuBackground != null && compositor.handingOff();
     }
 
+
     private boolean renderFrame(float partialTick) {
         captureMouse(play != null && menu.gameHasInput());
         advanceLoading();
@@ -1152,6 +1234,7 @@ final class ClientApp implements AutoCloseable {
         // Until the first UI frame (the opaque loading screen) is on screen, show only the clear color, so the
         // background never flashes in before the loading screen.
         compositor.clearColor(themeSurface(settings.get(ClientSettings.INTERFACE_THEME)));
+        compositor.liquidGlass(settings.get(ClientSettings.GLASS_STYLE) == ClientSettings.GlassStyle.LIQUID);
         compositor.prepare(frame, compositor.uiPresented() ? background : null, partialTick,
                 settings.get(ClientSettings.MENU_GLASS));
         // The theme surface, so the first frames match the loading screen.
@@ -1329,7 +1412,7 @@ final class ClientApp implements AutoCloseable {
         }
     }
 
-    /** The player chose; a saved server remembers it (ServerList.func_147414_b). Render thread. */
+    /** The player chose; a saved server remembers it (as vanilla saves the server list entry it came from). Render thread. */
     private void serverPackAnswered(PlaySession session, alkaline.client.servers.ServerEntry entry, boolean use,
             String url, String hash) {
         if (entry != null) {

@@ -17,7 +17,8 @@ import org.lwjgl.system.MemoryUtil;
  * Layers a menu frame: background scene, frosted glass under declared UI surfaces, caller-drawn 3D content,
  * then the Compose layer.
  *
- * <p>Frosted glass uses a four-level dual-filter (Kawase) blur of the scene. Each level halves resolution, so
+ * <p>Glass is frosted, or Liquid Glass ({@link #liquidGlass}), which lenses the same blur chain's first and last
+ * levels through a squircle bezel. Frosted glass uses a four-level dual-filter (Kawase) blur of the scene. Each level halves resolution, so
  * the whole chain touches about a third of the screen's pixels once, versus a CPU Skia blur that would have to
  * read the GPU scene back every frame.
  *
@@ -27,8 +28,11 @@ import org.lwjgl.system.MemoryUtil;
  * when the regions move), and frames in between frost with the last result.
  */
 public final class MenuCompositor implements AutoCloseable {
-    private static final int GLASS_INSTANCE_BYTES = 28;
+    private static final int GLASS_INSTANCE_BYTES = 44;
     private static final int RECT_BYTES = 16;
+    private static final int GLASS_PUSH_BYTES = 20;
+    /** How far Liquid Glass's shadow reaches outside a region, in UI pixels. */
+    private static final float LIQUID_SHADOW_REACH = 12f;
     private static final int DOWN_LEVELS = 4;
     private static final int UP_LEVELS = 2;
     private static final int PASSES = DOWN_LEVELS + UP_LEVELS;
@@ -48,6 +52,8 @@ public final class MenuCompositor implements AutoCloseable {
     private final VulkanPipeline down;
     private final VulkanPipeline up;
     private final VulkanPipeline glass;
+    /** Liquid Glass (glass_liquid.frag): a lensing bezel, rim highlights and an adaptive shadow. */
+    private final VulkanPipeline liquidGlass;
     private final VulkanPipeline ui;
     private final VulkanPipeline fade;
     private final ByteBuffer push = MemoryUtil.memCalloc(PipelineSpec.MAX_PUSH_CONSTANT_BYTES);
@@ -66,10 +72,11 @@ public final class MenuCompositor implements AutoCloseable {
     private int[] uiContent;
     private VulkanDynamicTexture uiTexture;
     private ComposeLayerHost.Frame pendingUi;
-    /** The current UI frame's glass regions, and those drawn (HUD ones only without Frosted surfaces). */
+    /** The current UI frame's glass regions, and those drawn (HUD ones only without Glass surfaces). */
     private List<GlassRegion> allRegions = List.of();
     private List<GlassRegion> glassRegions = List.of();
     private boolean menuGlass = true;
+    private boolean liquid;
     /** Padding per blur pass, in scene pixels: how far the later passes and the glass sample around a region. */
     private final float[] pads = new float[PASSES];
     private final float[] rects = new float[MAX_RECTS * 4];
@@ -84,24 +91,28 @@ public final class MenuCompositor implements AutoCloseable {
     private boolean glassReady;
     /** Whether this frame's background went straight into the swapchain image, so no backdrop copy is drawn. */
     private boolean swapchainScene;
+    /**
+     * Whether this frame has no background and nothing samples the scene (the loading screen): the main pass's
+     * clear, in the same theme color, stands in for clearing and copying a scene target.
+     */
+    private boolean sceneSkipped;
     private long swapchainScenes;
     private final float[] clear = {0.0044f, 0.0075f, 0.0070f};
+    /** GPU timing sections (diagnostics, with --stats): the background scene, then the blur chain alone. */
+    private final int gpuBackground;
+    private final int gpuBlurChain;
 
     public MenuCompositor(VulkanRenderer renderer, ComposeLayerHost host) {
         this.renderer = Objects.requireNonNull(renderer, "renderer");
         this.host = Objects.requireNonNull(host, "host");
+        gpuBackground = renderer.gpuSection("background");
+        gpuBlurChain = renderer.gpuSection("blur chain");
         blit = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "blit.frag")
                 .sampledImage(true).build());
         down = blurPipeline(renderer, "blur_down.frag");
         up = blurPipeline(renderer, "blur_up.frag");
-        glass = renderer.createPipeline(PipelineSpec.builder("glass.vert", "glass.frag")
-                .binding(0, GLASS_INSTANCE_BYTES, true)
-                .attribute(0, 0, VertexFormat.FLOAT4, 0)
-                .attribute(1, 0, VertexFormat.FLOAT1, 16)
-                .attribute(2, 0, VertexFormat.UNORM8X4, 20)
-                .attribute(3, 0, VertexFormat.FLOAT1, 24)
-                .topology(PipelineSpec.Topology.TRIANGLE_STRIP)
-                .blend(PipelineSpec.Blend.ALPHA).sampledImage(true).pushConstants(16).build());
+        glass = renderer.createPipeline(glassSpec("glass.frag").sampledImage(true).build());
+        liquidGlass = renderer.createPipeline(glassSpec("glass_liquid.frag").sampledImages(2).build());
         ui = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "ui.frag")
                 .blend(PipelineSpec.Blend.PREMULTIPLIED).sampledImage(true).pushConstants(4).build());
         fade = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "fade.frag")
@@ -140,6 +151,28 @@ public final class MenuCompositor implements AutoCloseable {
     public void cancelHandOff() {
         outgoing = null;
         closeHandOffTargets();
+    }
+
+    /** One instanced rounded rectangle per glass region (glass.vert), with the given material. */
+    private static PipelineSpec.Builder glassSpec(String fragment) {
+        return PipelineSpec.builder("glass.vert", fragment)
+                .binding(0, GLASS_INSTANCE_BYTES, true)
+                .attribute(0, 0, VertexFormat.FLOAT4, 0)
+                .attribute(1, 0, VertexFormat.FLOAT1, 16)
+                .attribute(2, 0, VertexFormat.UNORM8X4, 20)
+                .attribute(3, 0, VertexFormat.FLOAT1, 24)
+                .attribute(4, 0, VertexFormat.FLOAT2, 28)
+                .attribute(5, 0, VertexFormat.FLOAT2, 36)
+                .topology(PipelineSpec.Topology.TRIANGLE_STRIP)
+                .blend(PipelineSpec.Blend.ALPHA).pushConstants(GLASS_PUSH_BYTES);
+    }
+
+    /**
+     * The glass material from the next frame: Liquid Glass (a lens) or frosted glass. Liquid reads the first blur
+     * level as well as the last, both of which the blur chain already keeps; it costs no extra pass.
+     */
+    public void liquidGlass(boolean liquid) {
+        this.liquid = liquid;
     }
 
     private static VulkanPipeline blurPipeline(VulkanRenderer renderer, String fragment) {
@@ -212,7 +245,7 @@ public final class MenuCompositor implements AutoCloseable {
 
     /**
      * Records the background, blur chain, and UI upload; call before {@link VulkanFrame#beginMainPass}.
-     * {@code menuGlass} is the Frosted surfaces setting: without it only HUD elements that ask for blur get it.
+     * {@code menuGlass} is the Glass surfaces setting: without it only HUD elements that ask for blur get it.
      */
     public void prepare(VulkanFrame frame, MenuBackground background, float partialTick, boolean menuGlass) {
         if (pendingUi != null) {
@@ -229,6 +262,7 @@ public final class MenuCompositor implements AutoCloseable {
             setRegions(allRegions, menuGlass);
         }
         swapchainScene = false;
+        sceneSkipped = false;
         backdrop = scene;
         if (scene == null) {
             return;
@@ -247,13 +281,17 @@ public final class MenuCompositor implements AutoCloseable {
             swapchainScenes++;
         } else if (background != null) {
             background.render(frame, scene, partialTick);
+        } else if (!glassReady) {
+            sceneSkipped = true;
         } else {
             // The theme surface: matches the loading screen and the main-pass clear.
             frame.beginRendering(scene, true, clear[0], clear[1], clear[2], 1f);
             frame.endRendering();
         }
+        renderer.gpuMark(frame, gpuBackground);
         if (blurDue) {
             blur(frame);
+            renderer.gpuMark(frame, gpuBlurChain);
             // Keep the cadence (frames rarely land on the interval) but never bank time across a pause.
             lastBlurNanos = blurValid ? Math.max(lastBlurNanos + blurIntervalNanos, now - blurIntervalNanos) : now;
             blurValid = true;
@@ -416,12 +454,12 @@ public final class MenuCompositor implements AutoCloseable {
         return count;
     }
 
-    /** Draws the scene and frosted glass; call first in the main pass. */
+    /** Draws the scene and frosted glass; call first in the main pass, which must clear to {@link #clearColor}. */
     public void drawBackdrop(VulkanFrame frame) {
         if (scene == null) {
             return;
         }
-        if (!swapchainScene) {
+        if (!swapchainScene && !sceneSkipped) {
             frame.bindPipeline(blit);
             frame.bindImage(backdrop);
             frame.draw(3, 1, 0, 0);
@@ -446,15 +484,29 @@ public final class MenuCompositor implements AutoCloseable {
             int argb = region.getTint();
             stream.putInt(position + 20, (argb & 0xFF00FF00) | ((argb >>> 16) & 0xFF) | ((argb & 0xFF) << 16));
             stream.putFloat(position + 24, region.getOpacity());
+            // Only Liquid Glass flows; frosted glass stays the resting shape.
+            stream.putFloat(position + 28, liquid ? region.getFlowX() : 0f);
+            stream.putFloat(position + 32, liquid ? region.getFlowY() : 0f);
+            stream.putFloat(position + 36, liquid ? region.getPress() : 0f);
+            stream.putFloat(position + 40, liquid ? region.getHover() : 0f);
         }
+        float scaleX = frame.width() / (float) uiTexture.width();
+        float scaleY = frame.height() / (float) uiTexture.height();
         push.clear();
         push.putFloat(0, frame.width());
         push.putFloat(4, frame.height());
-        push.putFloat(8, frame.width() / (float) uiTexture.width());
-        push.putFloat(12, frame.height() / (float) uiTexture.height());
-        push.limit(16);
-        frame.bindPipeline(glass);
-        frame.bindImage(upTargets[UP_LEVELS - 1]);
+        push.putFloat(8, scaleX);
+        push.putFloat(12, scaleY);
+        push.putFloat(16, liquid ? LIQUID_SHADOW_REACH * Math.min(scaleX, scaleY) : 1f);
+        push.limit(GLASS_PUSH_BYTES);
+        if (liquid) {
+            frame.bindPipeline(liquidGlass);
+            frame.bindImage(0, upTargets[UP_LEVELS - 1]);
+            frame.bindImage(1, downTargets[0]);
+        } else {
+            frame.bindPipeline(glass);
+            frame.bindImage(upTargets[UP_LEVELS - 1]);
+        }
         frame.pushConstants(push);
         frame.bindStreamVertices(0, offset);
         frame.draw(4, regions.size(), 0, 0);
@@ -675,6 +727,7 @@ public final class MenuCompositor implements AutoCloseable {
         }
         ui.close();
         fade.close();
+        liquidGlass.close();
         glass.close();
         up.close();
         down.close();

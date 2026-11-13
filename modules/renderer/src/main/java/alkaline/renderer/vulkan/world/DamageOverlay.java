@@ -13,8 +13,7 @@ import alkaline.renderer.world.BlockSource;
 import alkaline.renderer.world.ChunkMesh;
 import alkaline.renderer.world.ChunkMesher;
 import java.nio.ByteBuffer;
-import java.util.HashMap;
-import java.util.Map;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.Objects;
 
 /**
@@ -41,7 +40,7 @@ public final class DamageOverlay implements AutoCloseable {
     private final ChunkMesher mesher = new ChunkMesher();
     private final char[] ids = new char[BlockSource.VOLUME];
     private final byte[] light = new byte[BlockSource.VOLUME];
-    private final Map<Long, Cached> cache = new HashMap<>();
+    private final Long2ObjectOpenHashMap<Cached> cache = new Long2ObjectOpenHashMap<>();
     private int frameStamp;
     private Cached[] drawn = new Cached[8];
 

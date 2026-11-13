@@ -36,16 +36,32 @@ public final class DiagnosticsMain {
             } else if (args.length >= 2 && "--connect".equals(args[0])) {
                 status = ConnectTest.run(args[1], args.length > 2 ? args[2] : "Alkaline",
                         args.length > 3 ? Integer.parseInt(args[3]) : 6);
+            } else if (args.length >= 2 && "--connect-modern".equals(args[0])) {
+                status = ModernConnectTest.run(args[1], args.length > 2 ? args[2] : "Alkaline",
+                        args.length > 3 ? Integer.parseInt(args[3]) : 6, args.length > 4 ? args[4] : "26.3");
+            } else if (args.length >= 2 && "--move-check".equals(args[0])) {
+                status = ModernMoveCheck.run(args[1], args.length > 2 ? args[2] : "Alkaline",
+                        args.length > 3 ? args[3] : "26.3", args.length > 4 ? args[4] : null);
+            } else if (args.length >= 3 && "--item-check".equals(args[0])) {
+                try {
+                    status = ModernItemCheck.run(args[1], java.nio.file.Path.of(args[2]),
+                            args.length > 3 ? args[3] : "Alkaline", "26.3");
+                } catch (java.io.IOException failure) {
+                    System.err.println("Item check failed: " + failure.getMessage());
+                    status = 1;
+                }
             } else if (args.length >= 1 && "--block-gallery".equals(args[0])) {
                 int view = args.length > 1 ? Integer.parseInt(args[1]) : 0;
                 java.nio.file.Path shot = args.length > 3 && "--screenshot".equals(args[2])
                         ? java.nio.file.Path.of(args[3]) : null;
                 status = BlockGallery.run(view, shot);
+            } else if (args.length == 1 && "--occlusion-check".equals(args[0])) {
+                status = OcclusionCheck.run();
             } else if (args.length >= 2 && "--held-item".equals(args[0])) {
                 status = runHeldItem(args);
             } else {
                 System.err.println("Usage: ./gradlew :apps:diagnostics:run [--args=--frame-smoke|--frame-preview"
-                        + "|\"--click-test [seconds]\"|\"--click-fix [status|install|remove]\"|\"--block-gallery [view] [--screenshot <png>]\"|\"--connect <host:port> [name]\"|\"--held-item <item> [--vanilla-mesh] [--glint] [--swing <0..1>] [--zoom <factor>] [--screenshot <png>]\"]");
+                        + "|\"--click-test [seconds]\"|\"--click-fix [status|install|remove]\"|\"--block-gallery [view] [--screenshot <png>]\"|--occlusion-check|\"--connect <host:port> [name]\"|\"--connect-modern <host:port> [name] [seconds] [version]\"|\"--move-check <host:port> [name] [version] [station]\"|\"--item-check <host:port> <components report dir> [name]\"|\"--held-item <item> [--vanilla-mesh] [--glint] [--swing <0..1>] [--zoom <factor>] [--screenshot <png>]\"]");
                 status = 2;
             }
         } catch (RuntimeException | LinkageError failure) {

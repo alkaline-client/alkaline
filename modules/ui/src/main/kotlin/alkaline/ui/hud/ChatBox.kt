@@ -2,6 +2,9 @@ package alkaline.ui.hud
 
 import alkaline.ui.menu.Tooltip
 import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.key
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -65,14 +68,20 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
 import kotlin.math.roundToInt
 
-private val ChatWidth = 420.dp
-private val ChatShape = RoundedCornerShape(16.dp)
+internal val ChatWidth = 420.dp
+internal val ChatShape = RoundedCornerShape(16.dp)
+private val ChatPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+private val ChatScrim = Color.Black.copy(alpha = 0.42f)
 
 /** Remaining characters are shown once a line gets this close to [ChatInput.MAX_LENGTH], where vanilla cuts silently. */
 private const val COUNT_FROM = 20
@@ -115,18 +124,17 @@ internal fun ChatBox(frame: HudFrame, chat: ChatInput) {
     LaunchedEffect(frame.chat.firstOrNull()?.serial) {
         if (scrollback.firstVisibleItemIndex <= 1) scrollback.scrollToItem(0)
     }
+    // Only the surface fades in; the lines stay where the closed chat showed them, so the chat reads as opening.
     val appear = remember { Animatable(0f) }
-    LaunchedEffect(Unit) { appear.animateTo(1f, tween(160, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(Unit) { appear.animateTo(1f, tween(140, easing = FastOutSlowInEasing)) }
     val hover = remember { ChatHover() }
     var origin by remember { mutableStateOf(Offset.Zero) }
     Box(
-        Modifier.width(ChatWidth).onGloballyPositioned { origin = it.positionInRoot() }.graphicsLayer {
-            alpha = appear.value
-            translationY = (1f - appear.value) * 8.dp.toPx()
-        },
+        Modifier.width(ChatWidth).onGloballyPositioned { origin = it.positionInRoot() },
     ) {
         Column(
-            Modifier.fillMaxWidth().hudGlass(16.dp).clip(ChatShape).background(Color.Black.copy(alpha = 0.42f))
+            Modifier.fillMaxWidth().hudGlass(16.dp, appear.value).clip(ChatShape)
+                .background(ChatScrim.copy(alpha = ChatScrim.alpha * (0.8f + 0.2f * appear.value)))
                 .padding(vertical = 8.dp),
         ) {
             if (frame.chat.isNotEmpty()) {
@@ -155,6 +163,64 @@ internal fun ChatBox(frame: HudFrame, chat: ChatInput) {
                         placeable.place(at.x.roundToInt() + gap, at.y.roundToInt() - placeable.height - gap / 2)
                     }
                 },
+            )
+        }
+    }
+}
+
+/**
+ * The chat while it is closed: the recent lines on one quiet surface with the open chat's width limit, padding,
+ * shape and type, so opening the chat reads as this surface growing rather than another element replacing it.
+ * The surface follows its newest line's fade and resizes smoothly as lines arrive and leave; a new line rises into
+ * place. [tick] is null in the HUD editor, where nothing fades.
+ */
+@Composable
+internal fun RecentChat(visible: List<HudChat>, tick: Long?, fadeTicks: Long) {
+    // GuiNewChat fades a line over its last second.
+    fun alphaOf(line: HudChat) = if (tick == null) 1f else ((fadeTicks - (tick - line.ageTicks)) / 20f).coerceIn(0f, 1f)
+    val surface = visible.maxOf(::alphaOf)
+    val style = MaterialTheme.typography.bodyMedium.copy(shadow = TextShadow, color = Color.White)
+    Column(
+        Modifier.widthIn(max = ChatWidth).hudGlass(16.dp, surface).clip(ChatShape)
+            .background(ChatScrim.copy(alpha = ChatScrim.alpha * 0.8f * surface))
+            .animateContentSize(tween(180, easing = FastOutSlowInEasing))
+            .padding(ChatPadding),
+    ) {
+        for (line in visible.asReversed()) {
+            key(line.serial) {
+                val rise = remember { Animatable(if (tick == null) 1f else 0f) }
+                LaunchedEffect(Unit) { rise.animateTo(1f, tween(220, easing = FastOutSlowInEasing)) }
+                ChatLineText(
+                    line, style,
+                    Modifier.padding(vertical = 1.dp).graphicsLayer {
+                        alpha = alphaOf(line) * rise.value
+                        translationY = (1f - rise.value) * 6.dp.toPx()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** A line's text, and when it stands for repeats, a quiet count after it. */
+@Composable
+private fun ChatLineText(
+    line: HudChat,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+    text: AnnotatedString = remember(line.text) { formatted(line.text, Color.White) },
+    onTextLayout: (TextLayoutResult) -> Unit = {},
+    textModifier: Modifier = Modifier,
+) {
+    Row(modifier, verticalAlignment = Alignment.Top) {
+        Text(text, style = style, onTextLayout = onTextLayout, modifier = Modifier.weight(1f, fill = false).then(textModifier))
+        if (line.repeats > 1) {
+            Text(
+                "×${line.repeats}",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.padding(start = 6.dp, top = 2.dp).clip(RoundedCornerShape(6.dp))
+                    .background(Color.White.copy(alpha = 0.14f)).padding(horizontal = 5.dp, vertical = 1.dp),
             )
         }
     }
@@ -191,12 +257,13 @@ private fun ChatMessage(line: HudChat, style: TextStyle, chat: ChatInput, hover:
         }
     }
     DisposableEffect(line.serial) { onDispose { hover.clear(line.serial) } }
-    Text(
-        text,
-        style = style,
+    ChatLineText(
+        line, style,
+        Modifier.fillMaxWidth().padding(vertical = 1.dp),
+        text = text,
         onTextLayout = { layout = it },
-        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp).onGloballyPositioned { coordinates = it }
-            .then(pointer),
+        // On the text itself, so pointer positions match its layout.
+        textModifier = Modifier.onGloballyPositioned { coordinates = it }.then(pointer),
     )
 }
 
@@ -248,18 +315,24 @@ private fun Suggestions(chat: ChatInput) {
     }
 }
 
+/**
+ * The line being typed, in its own inset field at the foot of the chat: a command's name takes the accent color so
+ * it reads apart from its arguments, and the characters left show near the 100-character limit.
+ */
 @Composable
 private fun ChatField(chat: ChatInput, style: TextStyle) {
     val scheme = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val command = remember(scheme.primary) { CommandHighlight(scheme.primary) }
     Row(
-        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp),
+        Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 6.dp).clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.08f)).padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
             if (chat.text.isEmpty()) {
-                Text("Message or /command", style = style, color = Color.White.copy(alpha = 0.45f))
+                Text("Message or /command", style = style.copy(shadow = null), color = Color.White.copy(alpha = 0.45f))
             }
             BasicTextField(
                 value = TextFieldValue(chat.text, TextRange(chat.anchor, chat.caret)),
@@ -267,6 +340,7 @@ private fun ChatField(chat: ChatInput, style: TextStyle) {
                 singleLine = true,
                 textStyle = style,
                 cursorBrush = SolidColor(scheme.primary),
+                visualTransformation = command,
                 modifier = Modifier.fillMaxWidth().focusRequester(focus).onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     when (event.key) {
@@ -292,6 +366,22 @@ private fun ChatField(chat: ChatInput, style: TextStyle) {
             )
         }
     }
+}
+
+/** Colors a leading "/command" (up to the first space); characters keep their places, so no offset mapping. */
+private class CommandHighlight(private val accent: Color) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        if (!text.startsWith('/')) return TransformedText(text, OffsetMapping.Identity)
+        val end = text.indexOf(' ').let { if (it < 0) text.length else it }
+        val styled = buildAnnotatedString {
+            append(text)
+            addStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold), 0, end)
+        }
+        return TransformedText(styled, OffsetMapping.Identity)
+    }
+
+    override fun equals(other: Any?) = other is CommandHighlight && other.accent == accent
+    override fun hashCode() = accent.hashCode()
 }
 
 /**

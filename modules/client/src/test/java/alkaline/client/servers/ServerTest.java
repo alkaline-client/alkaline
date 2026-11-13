@@ -6,9 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import alkaline.game.data.nbt.CompressedStreamTools;
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtIo;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -70,15 +70,15 @@ class ServerTest {
 
     @Test
     void importsVanillaServersOnceThenPersistsItsOwnList(@TempDir Path directory) throws IOException {
-        NBTTagCompound root = new NBTTagCompound();
-        NBTTagList list = new NBTTagList();
-        NBTTagCompound server = new NBTTagCompound();
-        server.setString("name", "Practice");
-        server.setString("ip", "practice.example.net");
-        list.appendTag(server);
-        root.setTag("servers", list);
+        NbtCompound root = new NbtCompound();
+        NbtList list = new NbtList();
+        NbtCompound server = new NbtCompound();
+        server.putString("name", "Practice");
+        server.putString("ip", "practice.example.net");
+        list.add(server);
+        root.put("servers", list);
         Path vanilla = directory.resolve("servers.dat");
-        CompressedStreamTools.write(root, vanilla.toFile());
+        NbtIo.writeFile(root, vanilla);
 
         Path file = directory.resolve("alkaline").resolve("servers.json");
         try (ServerList servers = new ServerList(file, vanilla)) {
@@ -96,21 +96,21 @@ class ServerTest {
 
     @Test
     void resourcePackChoicesImportFromVanillaAndPersist(@TempDir Path directory) throws IOException {
-        NBTTagCompound root = new NBTTagCompound();
-        NBTTagList list = new NBTTagList();
+        NbtCompound root = new NbtCompound();
+        NbtList list = new NbtList();
         String[] names = {"Ask", "Use", "Never"};
         for (int index = 0; index < names.length; index++) {
-            NBTTagCompound server = new NBTTagCompound();
-            server.setString("name", names[index]);
-            server.setString("ip", names[index].toLowerCase() + ".example.net");
+            NbtCompound server = new NbtCompound();
+            server.putString("name", names[index]);
+            server.putString("ip", names[index].toLowerCase() + ".example.net");
             if (index > 0) {
-                server.setBoolean("acceptTextures", index == 1);
+                server.putBoolean("acceptTextures", index == 1);
             }
-            list.appendTag(server);
+            list.add(server);
         }
-        root.setTag("servers", list);
+        root.put("servers", list);
         Path vanilla = directory.resolve("servers.dat");
-        CompressedStreamTools.write(root, vanilla.toFile());
+        NbtIo.writeFile(root, vanilla);
         Path file = directory.resolve("servers.json");
         try (ServerList servers = new ServerList(file, vanilla)) {
             assertEquals(List.of(ServerEntry.Packs.PROMPT, ServerEntry.Packs.ENABLED, ServerEntry.Packs.DISABLED),

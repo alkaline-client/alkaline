@@ -1,12 +1,12 @@
 package alkaline.game.inventory;
 
-import alkaline.game.data.nbt.NBTTagCompound;
+import alkaline.game.data.nbt.NbtCompound;
 
 /**
  * An item as the protocol sends it: the 1.8.9 numeric id (blocks below 256, items from 256), stack size,
  * damage or variant, and the optional tag (enchantments, display name, leather color).
  */
-public record ItemStack(int id, int count, int damage, NBTTagCompound tag) {
+public record ItemStack(int id, int count, int damage, NbtCompound tag) {
     /** The same item with another stack size. */
     public ItemStack withCount(int newCount) {
         return newCount == count ? this : new ItemStack(id, newCount, damage, tag);
@@ -40,24 +40,24 @@ public record ItemStack(int id, int count, int damage, NBTTagCompound tag) {
                 return damage > 0;
             }
             case 373 -> {
-                if (tag != null && tag.hasKey("CustomPotionEffects", 9)) {
-                    return tag.getTagList("CustomPotionEffects", 10).tagCount() > 0;
+                if (tag != null && tag.contains("CustomPotionEffects", 9)) {
+                    return tag.getList("CustomPotionEffects", 10).size() > 0;
                 }
                 return (0x7F7E >> (damage & 15) & 1) != 0;
             }
             default -> {
             }
         }
-        return tag != null && tag.hasKey("ench", 9) && tag.getTagList("ench", 10).tagCount() > 0;
+        return tag != null && tag.contains("ench", 9) && tag.getList("ench", 10).size() > 0;
     }
 
     /** The dye color of leather armor ({@code display.color}), or -1 for the default leather brown. */
     public int leatherColor() {
-        if (tag == null || !tag.hasKey("display", 10)) {
+        if (tag == null || !tag.contains("display", 10)) {
             return -1;
         }
-        NBTTagCompound display = tag.getCompoundTag("display");
-        return display.hasKey("color", 3) ? display.getInteger("color") & 0xFFFFFF : -1;
+        NbtCompound display = tag.getCompound("display");
+        return display.contains("color", 3) ? display.getInt("color") & 0xFFFFFF : -1;
     }
 
     /** EnchantmentHelper.getEnchantmentLevel: the level of enchantment {@code id} on this stack, 0 without it. */
@@ -65,9 +65,9 @@ public record ItemStack(int id, int count, int damage, NBTTagCompound tag) {
         if (tag == null) {
             return 0;
         }
-        alkaline.game.data.nbt.NBTTagList list = tag.getTagList("ench", 10);
-        for (int index = 0; index < list.tagCount(); index++) {
-            NBTTagCompound entry = list.getCompoundTagAt(index);
+        alkaline.game.data.nbt.NbtList list = tag.getList("ench", 10);
+        for (int index = 0; index < list.size(); index++) {
+            NbtCompound entry = list.getCompound(index);
             if (entry.getShort("id") == id) {
                 return entry.getShort("lvl");
             }
@@ -77,10 +77,10 @@ public record ItemStack(int id, int count, int damage, NBTTagCompound tag) {
 
     /** The custom name ({@code display.Name}), or null. */
     public String customName() {
-        if (tag == null || !tag.hasKey("display", 10)) {
+        if (tag == null || !tag.contains("display", 10)) {
             return null;
         }
-        NBTTagCompound display = tag.getCompoundTag("display");
-        return display.hasKey("Name", 8) ? display.getString("Name") : null;
+        NbtCompound display = tag.getCompound("display");
+        return display.contains("Name", 8) ? display.getString("Name") : null;
     }
 }

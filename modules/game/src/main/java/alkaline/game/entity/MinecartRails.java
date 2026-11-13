@@ -3,7 +3,7 @@ package alkaline.game.entity;
 import alkaline.game.player.CollisionShapes;
 
 /**
- * Where a minecart sits on its rail: EntityMinecart.func_70489_a (getPos) and func_70495_a (getPosOffset), which the
+ * Where a minecart sits on its rail, and where it would be a little way along it, as vanilla computes them; the
  * renderer uses to ride the rail's slope and turn the cart along the track instead of its own heading.
  */
 public final class MinecartRails {

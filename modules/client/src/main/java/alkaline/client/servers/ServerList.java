@@ -1,9 +1,9 @@
 package alkaline.client.servers;
 
 import alkaline.config.Json;
-import alkaline.game.data.nbt.CompressedStreamTools;
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtIo;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -204,17 +204,17 @@ public final class ServerList implements AutoCloseable {
             return result;
         }
         try {
-            NBTTagCompound root = CompressedStreamTools.read(vanillaServers.toFile());
+            NbtCompound root = NbtIo.readFile(vanillaServers);
             if (root == null) {
                 return result;
             }
-            NBTTagList list = root.getTagList("servers", 10);
-            for (int index = 0; index < list.tagCount() && result.size() < MAX_SERVERS; index++) {
-                NBTTagCompound server = list.getCompoundTagAt(index);
+            NbtList list = root.getList("servers", 10);
+            for (int index = 0; index < list.size() && result.size() < MAX_SERVERS; index++) {
+                NbtCompound server = list.getCompound(index);
                 String address = server.getString("ip");
                 if (!address.isBlank()) {
-                    // ServerData.getNBTCompound: acceptTextures is absent while the player has not chosen.
-                    ServerEntry.Packs packs = !server.hasKey("acceptTextures") ? ServerEntry.Packs.PROMPT
+                    // Vanilla leaves acceptTextures out while the player has not chosen.
+                    ServerEntry.Packs packs = !server.contains("acceptTextures") ? ServerEntry.Packs.PROMPT
                             : server.getBoolean("acceptTextures") ? ServerEntry.Packs.ENABLED : ServerEntry.Packs.DISABLED;
                     result.add(new ServerEntry(server.getString("name"), address, packs));
                 }

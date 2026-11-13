@@ -56,6 +56,11 @@ import java.util.function.Supplier;
  * entities, particles, rain and snow, translucent terrain, clouds above, then the hand after a depth clear.
  */
 final class GameView implements MenuBackground {
+    /**
+     * GPU occlusion culling of terrain sections (decision 0027): {@code -Dalkaline.occlusionCulling=true}. Off by
+     * default until it is measured to pay on target hardware; ignored where the device lacks support.
+     */
+    private static final boolean OCCLUSION_CULLING = Boolean.getBoolean("alkaline.occlusionCulling");
     static final String ID = "game";
     /** Chunk.getPrecipitationHeight's stop: a material that blocks movement, or a liquid. */
     private static final IntPredicate STOPS_PRECIPITATION = id ->
@@ -193,6 +198,7 @@ final class GameView implements MenuBackground {
                 .offscreen(SCENE_FORMAT).sampledImage(true).build());
         try {
             world = new WorldRenderer(renderer, textures, SCENE_FORMAT);
+            world.setOcclusionCulling(OCCLUSION_CULLING);
         } catch (RuntimeException | Error failure) {
             blit.close();
             throw failure;
@@ -620,6 +626,7 @@ final class GameView implements MenuBackground {
                 streamer.close();
                 world.close();
                 world = new WorldRenderer(renderer, assets, palette.textures(), SCENE_FORMAT);
+                world.setOcclusionCulling(OCCLUSION_CULLING);
             }
             streamer = new SectionStreamer(new Source(current), palette, world);
             weather = new Weather(current);
@@ -798,6 +805,7 @@ final class GameView implements MenuBackground {
         viewer.refresh();
         entities.shadows(values.get(ClientSettings.WORLD_ENTITY_SHADOWS), sky.dimension,
                 Sky.skylightSubtracted(worldTime, rain, thunder), feetX, feetY, feetZ);
+        entities.culling(world, play.vehicle());
         entities.render(frame, play.entities().all(), play.players(), entityLight, lightmap,
                 fog, hitColor, partialTick, eyeX, eyeY, eyeZ, world.viewProjection(), cameraYaw, cameraPitch,
                 perspective > 0 ? selfModel : null);

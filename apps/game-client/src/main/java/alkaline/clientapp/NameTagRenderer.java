@@ -13,8 +13,6 @@ import alkaline.renderer.vulkan.resource.VulkanTexture;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayDeque;
-import java.util.HashMap;
-import java.util.Map;
 
 /**
  * Render.renderLivingLabel: a name tag as a camera-facing sheet of text on a translucent black plate, in the vanilla
@@ -34,10 +32,11 @@ final class NameTagRenderer implements AutoCloseable {
     private final VulkanRenderer renderer;
     private final AssetSource assets;
     private final QuadRenderer quads;
-    private final Map<Integer, VulkanTexture> pageTextures = new HashMap<>();
-    private final Map<Integer, RgbaImage> pageImages = new HashMap<>();
+    /** Unicode pages by high byte, null until loaded: arrays, so a glyph's page lookup does not box its number. */
+    private final VulkanTexture[] pageTextures = new VulkanTexture[256];
+    private final RgbaImage[] pageImages = new RgbaImage[256];
     private final ArrayDeque<Integer> pending = new ArrayDeque<>();
-    private final java.util.Set<Integer> failed = new java.util.HashSet<>();
+    private final boolean[] failed = new boolean[256];
     private VulkanTexture ascii;
     private VulkanTexture white;
     private VanillaFont font;
@@ -53,8 +52,6 @@ final class NameTagRenderer implements AutoCloseable {
     private float downX;
     private float downY;
     private float downZ;
-    private float yaw;
-    private float pitch;
 
     /** The glyph page and color being drawn (one texture per draw), and the underline and strike bars to follow. */
     private int page;
@@ -112,19 +109,19 @@ final class NameTagRenderer implements AutoCloseable {
                 TextureOptions nearest = new TextureOptions(ImageSampling.NEAREST, false, false, 1);
                 ascii = renderer.createTexture(atlas, nearest);
                 white = renderer.createTexture(new RgbaImage(1, 1, new byte[]{-1, -1, -1, -1}), nearest);
-                font = new VanillaFont(atlas, bytes("assets/minecraft/font/glyph_sizes.bin"), pageImages::get);
+                font = new VanillaFont(atlas, bytes("assets/minecraft/font/glyph_sizes.bin"), page -> pageImages[page]);
             }
         }
         for (int count = 0; count < UNICODE_PAGES_PER_FRAME && !pending.isEmpty(); count++) {
             int number = pending.poll();
             RgbaImage image = image(String.format("assets/minecraft/textures/font/unicode_page_%02x.png", number));
             if (image == null || image.width() != 256 || image.height() != 256) {
-                failed.add(number);
+                failed[number] = true;
                 continue;
             }
-            pageImages.put(number, image);
-            pageTextures.put(number, renderer.createTexture(image,
-                    new TextureOptions(ImageSampling.NEAREST, false, false, 1)));
+            pageImages[number] = image;
+            pageTextures[number] = renderer.createTexture(image,
+                    new TextureOptions(ImageSampling.NEAREST, false, false, 1));
         }
     }
 
@@ -167,8 +164,19 @@ final class NameTagRenderer implements AutoCloseable {
      * @param pitch the camera's pitch in degrees (playerViewX)
      */
     void begin(VulkanFrame frame, float[] viewProjection, float yaw, float pitch) {
-        this.yaw = yaw;
-        this.pitch = pitch;
+        // One pixel to the right of, and below, every label as seen from the camera: the same for the whole frame.
+        double yawRadians = Math.toRadians(yaw);
+        double pitchRadians = Math.toRadians(pitch);
+        float sinYaw = (float) Math.sin(yawRadians);
+        float cosYaw = (float) Math.cos(yawRadians);
+        float sinPitch = (float) Math.sin(pitchRadians);
+        float cosPitch = (float) Math.cos(pitchRadians);
+        rightX = -cosYaw * SCALE;
+        rightY = 0f;
+        rightZ = -sinYaw * SCALE;
+        downX = sinYaw * sinPitch * SCALE;
+        downY = -cosPitch * SCALE;
+        downZ = -cosYaw * sinPitch * SCALE;
         quads.begin(frame, viewProjection);
     }
 
@@ -183,19 +191,6 @@ final class NameTagRenderer implements AutoCloseable {
         if (font == null || text.isEmpty()) {
             return;
         }
-        double yawRadians = Math.toRadians(yaw);
-        double pitchRadians = Math.toRadians(pitch);
-        float sinYaw = (float) Math.sin(yawRadians);
-        float cosYaw = (float) Math.cos(yawRadians);
-        float sinPitch = (float) Math.sin(pitchRadians);
-        float cosPitch = (float) Math.cos(pitchRadians);
-        // One pixel to the right of, and below, the label as seen from the camera.
-        rightX = -cosYaw * SCALE;
-        rightY = 0f;
-        rightZ = -sinYaw * SCALE;
-        downX = sinYaw * sinPitch * SCALE;
-        downY = -cosPitch * SCALE;
-        downZ = -cosYaw * sinPitch * SCALE;
         originX = x;
         originY = y;
         originZ = z;
@@ -225,7 +220,7 @@ final class NameTagRenderer implements AutoCloseable {
         java.util.Arrays.fill(seen, false);
         int next = VanillaFont.ASCII_PAGE;
         while (next != Integer.MAX_VALUE) {
-            VulkanTexture texture = next == VanillaFont.ASCII_PAGE ? ascii : pageTextures.get(next);
+            VulkanTexture texture = next == VanillaFont.ASCII_PAGE ? ascii : pageTextures[next];
             page = next;
             barCount = 0;
             if (texture != null) {
@@ -264,7 +259,7 @@ final class NameTagRenderer implements AutoCloseable {
     }
 
     private void request(int number) {
-        if (!failed.contains(number) && !pending.contains(number)) {
+        if (!failed[number] && !pending.contains(number)) {
             pending.add(number);
         }
     }
@@ -287,8 +282,10 @@ final class NameTagRenderer implements AutoCloseable {
 
     @Override
     public void close() {
-        for (VulkanTexture texture : pageTextures.values()) {
-            texture.close();
+        for (VulkanTexture texture : pageTextures) {
+            if (texture != null) {
+                texture.close();
+            }
         }
         if (ascii != null) {
             ascii.close();

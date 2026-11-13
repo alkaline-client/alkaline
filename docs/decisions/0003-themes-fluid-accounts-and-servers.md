@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-16.
 
+> Amended 2026-11-10: Server pings are protocol 47 only here; [decision 0029](0029-multi-version-1-8-9-and-26-3.md) makes the ping pick the version from the server's protocol.
+
 ## Decision summary
 
 1. **Themes.** `ClientSettings.Theme` names a scheme generator and a brightness. Today there are two, *Monet

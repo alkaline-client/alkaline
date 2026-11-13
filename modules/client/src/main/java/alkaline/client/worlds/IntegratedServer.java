@@ -1,7 +1,8 @@
 package alkaline.client.worlds;
 
-import alkaline.game.data.nbt.CompressedStreamTools;
-import alkaline.game.data.nbt.NBTTagCompound;
+import alkaline.client.account.AccountManager;
+import alkaline.game.data.nbt.NbtIo;
+import alkaline.game.data.nbt.NbtCompound;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -189,8 +190,8 @@ public final class IntegratedServer implements AutoCloseable {
         // Paperclip downloads Mojang's server jar, patches it into cache/, then runs it; -v makes the server
         // print its version and exit.
         status.accept("Preparing the server");
-        writeEula(home);
-        Process paperclip = new ProcessBuilder(java(), "-jar", paper.toString(), "-v")
+        requireEula(home);
+        Process paperclip = process(List.of(java(), "-jar", paper.toString(), "-v"))
                 .directory(home.toFile()).redirectErrorStream(true).start();
         ArrayDeque<String> log = new ArrayDeque<>();
         try (BufferedReader output = paperclip.inputReader(StandardCharsets.UTF_8)) {
@@ -249,7 +250,14 @@ public final class IntegratedServer implements AutoCloseable {
                 "-jar", jar.toString(), "--nojline",
                 "--world-container", launch.container.toString(), "--level-name", launch.levelName,
                 "--host", "127.0.0.1", "--port", Integer.toString(launch.port));
-        return new ProcessBuilder(command).directory(home.toFile()).redirectErrorStream(true).start();
+        return process(command).directory(home.toFile()).redirectErrorStream(true).start();
+    }
+
+    /** A child process that does not inherit the launcher's Minecraft access token (the server never needs it). */
+    private static ProcessBuilder process(List<String> command) {
+        ProcessBuilder builder = new ProcessBuilder(command);
+        builder.environment().remove(AccountManager.TOKEN_VARIABLE);
+        return builder;
     }
 
     private static String java() {
@@ -354,9 +362,43 @@ public final class IntegratedServer implements AutoCloseable {
 
     // ---- the world -------------------------------------------------------------------------------------------
 
-    static void writeEula(Path home) throws IOException {
-        Files.writeString(home.resolve("eula.txt"),
-                "# Accepted by Alkaline for its local singleplayer server (https://aka.ms/MinecraftEULA)\neula=true\n");
+    /** Mojang's End User License Agreement, which the local server runs under. */
+    public static final String EULA_URL = "https://aka.ms/MinecraftEULA";
+    /**
+     * Marks an eula.txt the player agreed to in Alkaline's own notice. Files written by earlier versions, which
+     * accepted the EULA without asking, lack it, so those players see the notice once too.
+     */
+    private static final String EULA_MARKER = "# Agreed to by the player in Alkaline (" + EULA_URL + ")";
+
+    /** Whether the player has agreed to Minecraft's EULA for the local server; reads a small file. */
+    public boolean eulaAccepted() {
+        return eulaAccepted(home);
+    }
+
+    /** Records the player's agreement to Minecraft's EULA, after Alkaline showed it to them. */
+    public void acceptEula() throws IOException {
+        acceptEula(home);
+    }
+
+    static boolean eulaAccepted(Path home) {
+        try {
+            List<String> lines = Files.readAllLines(home.resolve("eula.txt"), StandardCharsets.UTF_8);
+            return lines.contains(EULA_MARKER) && lines.contains("eula=true");
+        } catch (IOException missing) {
+            return false;
+        }
+    }
+
+    static void acceptEula(Path home) throws IOException {
+        Files.createDirectories(home);
+        Files.writeString(home.resolve("eula.txt"), EULA_MARKER + "\neula=true\n");
+    }
+
+    /** The server refuses to start without eula=true; Alkaline writes it only once the player agreed. */
+    private static void requireEula(Path home) throws IOException {
+        if (!eulaAccepted(home)) {
+            throw new IOException("Agree to the Minecraft EULA (" + EULA_URL + ") to play singleplayer.");
+        }
     }
 
     /** One start's files: the link container, the server settings and the singleplayer player. */
@@ -380,14 +422,14 @@ public final class IntegratedServer implements AutoCloseable {
 
         static Launch prepare(Path home, World world, String player, int viewDistance) throws IOException {
             Files.createDirectories(world.folder());
-            NBTTagCompound level = readLevel(world.folder());
-            NBTTagCompound data = level == null ? new NBTTagCompound() : level.getCompoundTag("Data");
+            NbtCompound level = readLevel(world.folder());
+            NbtCompound data = level == null ? new NbtCompound() : level.getCompound("Data");
             UUID uuid = offlineUuid(player);
 
-            if (data.hasKey("Player", 10)) {
+            if (data.contains("Player", 10)) {
                 Path playerData = world.folder().resolve("playerdata");
                 Files.createDirectories(playerData);
-                writeNbt(data.getCompoundTag("Player"), playerData.resolve(uuid + ".dat"));
+                writeNbt(data.getCompound("Player"), playerData.resolve(uuid + ".dat"));
             }
 
             Path container = home.resolve("worlds").resolve(Integer.toHexString(
@@ -400,7 +442,7 @@ public final class IntegratedServer implements AutoCloseable {
             try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
                 port = probe.getLocalPort();
             }
-            writeEula(home);
+            requireEula(home);
             writeSettings(home, world, data, level != null, viewDistance, port);
             // Cheats make the player an operator; a new world starts without them, as vanilla's does.
             boolean cheats = data.getBoolean("allowCommands");
@@ -413,25 +455,25 @@ public final class IntegratedServer implements AutoCloseable {
 
         /** Puts the player and the display name back into level.dat once the server has saved and exited. */
         void finish() throws IOException {
-            NBTTagCompound level = readLevel(world.folder());
+            NbtCompound level = readLevel(world.folder());
             if (level == null) {
                 return;
             }
-            NBTTagCompound data = level.getCompoundTag("Data");
+            NbtCompound data = level.getCompound("Data");
             if (restoreName != null) {
-                data.setString("LevelName", restoreName);
+                data.putString("LevelName", restoreName);
             }
             Path playerFile = world.folder().resolve("playerdata").resolve(player + ".dat");
             if (Files.isRegularFile(playerFile)) {
                 try (InputStream input = Files.newInputStream(playerFile)) {
-                    data.setTag("Player", CompressedStreamTools.readCompressed(input));
+                    data.put("Player", NbtIo.readCompressed(input));
                 }
             }
-            level.setTag("Data", data);
+            level.put("Data", data);
             writeNbt(level, world.folder().resolve("level.dat"));
         }
 
-        private static void writeSettings(Path home, World world, NBTTagCompound data, boolean exists,
+        private static void writeSettings(Path home, World world, NbtCompound data, boolean exists,
                                           int viewDistance, int port) throws IOException {
             Properties server = new Properties();
             server.setProperty("online-mode", "false");
@@ -445,8 +487,8 @@ public final class IntegratedServer implements AutoCloseable {
             server.setProperty("network-compression-threshold", "-1");
             server.setProperty("view-distance", Integer.toString(Math.clamp(viewDistance, 3, 15)));
             // The dedicated server forces these on the world, so they come from level.dat.
-            server.setProperty("gamemode", Integer.toString(exists ? data.getInteger("GameType") : 0));
-            server.setProperty("difficulty", Integer.toString(exists && data.hasKey("Difficulty") ? data.getByte("Difficulty") : 2));
+            server.setProperty("gamemode", Integer.toString(exists ? data.getInt("GameType") : 0));
+            server.setProperty("difficulty", Integer.toString(exists && data.contains("Difficulty") ? data.getByte("Difficulty") : 2));
             server.setProperty("hardcore", Boolean.toString(exists && data.getBoolean("hardcore")));
             server.setProperty("spawn-protection", "0");
             server.setProperty("allow-flight", "true");
@@ -514,10 +556,17 @@ public final class IntegratedServer implements AutoCloseable {
             if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
                 throw denied;
             }
-            // Symbolic links need Developer Mode on Windows; directory junctions do not.
+            // Symbolic links need Developer Mode on Windows; directory junctions do not, but only cmd's mklink
+            // makes them. The paths (a downloaded map's folder name among them) never appear on cmd's command
+            // line, where & | ^ would separate commands and %VAR% would expand: they arrive as variables that cmd
+            // expands once, inside double quotes (which a Windows path cannot contain), so nothing in them is
+            // parsed. /d skips AutoRun commands; /v:off keeps ! literal even if delayed expansion is enabled.
             try {
-                Process junction = new ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(), absolute.toString())
-                        .redirectErrorStream(true).start();
+                ProcessBuilder builder = process(List.of("cmd", "/d", "/v:off", "/c", "mklink", "/J",
+                        "\"%ALKALINE_LINK%\"", "\"%ALKALINE_TARGET%\""));
+                builder.environment().put("ALKALINE_LINK", link.toAbsolutePath().toString());
+                builder.environment().put("ALKALINE_TARGET", absolute.toString());
+                Process junction = builder.redirectErrorStream(true).start();
                 if (junction.waitFor() != 0 || !Files.isDirectory(link)) {
                     throw new IOException("Cannot link " + link + " to " + absolute + ": "
                             + new String(junction.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
@@ -534,21 +583,21 @@ public final class IntegratedServer implements AutoCloseable {
         return UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
     }
 
-    private static NBTTagCompound readLevel(Path folder) throws IOException {
+    private static NbtCompound readLevel(Path folder) throws IOException {
         Path file = folder.resolve("level.dat");
         if (!Files.isRegularFile(file)) {
             return null;
         }
         try (InputStream input = Files.newInputStream(file)) {
-            return CompressedStreamTools.readCompressed(input);
+            return NbtIo.readCompressed(input);
         }
     }
 
     /** Writes compressed NBT the way vanilla's save handler does: a new file, the old one kept as _old. */
-    private static void writeNbt(NBTTagCompound tag, Path file) throws IOException {
+    private static void writeNbt(NbtCompound tag, Path file) throws IOException {
         Path fresh = file.resolveSibling(file.getFileName() + "_new");
         try (OutputStream output = Files.newOutputStream(fresh)) {
-            CompressedStreamTools.writeCompressed(tag, output);
+            NbtIo.writeCompressed(tag, output);
         }
         if (Files.exists(file)) {
             Files.copy(file, file.resolveSibling(file.getFileName() + "_old"), StandardCopyOption.REPLACE_EXISTING);

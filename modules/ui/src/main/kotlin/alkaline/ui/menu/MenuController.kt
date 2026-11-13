@@ -93,6 +93,12 @@ interface MenuActions {
      */
     fun playWorld(folder: java.nio.file.Path, name: String) {}
 
+    /** Whether the player has agreed to Minecraft's EULA, which the local singleplayer server runs under. */
+    fun eulaAccepted(): Boolean = true
+
+    /** Records the player's agreement to Minecraft's EULA; asked once, before the first singleplayer world. */
+    fun acceptEula() {}
+
     /** Returns from the pause card to the game (recaptures the mouse). */
     fun resumeGame() {}
 
@@ -480,13 +486,36 @@ class MenuController @JvmOverloads constructor(
         actions.join(address)
     }
 
+    /** A singleplayer world waiting on the player's answer to the EULA notice, or null. */
+    class PendingWorld(val folder: java.nio.file.Path, val name: String)
+
+    var eulaPending by mutableStateOf<PendingWorld?>(null)
+        private set
+
     fun playWorld(folder: java.nio.file.Path, name: String) {
+        if (!actions.eulaAccepted()) {
+            // The local server runs under Mojang's EULA: ask once, before the first world opens.
+            eulaPending = PendingWorld(folder, name)
+            return
+        }
         playAddress = name
         playError = null
         singleplayer = true
         connectStatus = null
         play = PlayPhase.CONNECTING
         actions.playWorld(folder, name)
+    }
+
+    /** The player answered the EULA notice: agreeing records it and opens the waiting world. */
+    fun answerEula(agree: Boolean) {
+        val pending = eulaPending ?: return
+        eulaPending = null
+        if (agree) {
+            actions.acceptEula()
+            if (actions.eulaAccepted()) {
+                playWorld(pending.folder, pending.name)
+            }
+        }
     }
 
     /**

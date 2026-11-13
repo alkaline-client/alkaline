@@ -78,6 +78,24 @@ class ScoreboardTest {
     }
 
     @Test
+    void tagTextsAreBuiltOncePerChange() {
+        Scoreboard board = new Scoreboard();
+        board.apply(team("red", "§c", "", "always", "Ann"));
+        board.apply(new ServerSession.ScoreboardObjective("hp", 0, "Health"));
+        board.apply(new ServerSession.DisplayScoreboard(2, "hp"));
+        board.apply(new ServerSession.UpdateScore("Ann", 0, "hp", 7));
+        // Asked every frame: the same string, not a new one.
+        org.junit.jupiter.api.Assertions.assertSame(board.format("Ann"), board.format("Ann"));
+        org.junit.jupiter.api.Assertions.assertSame(board.belowName("Ann"), board.belowName("Ann"));
+        board.apply(new ServerSession.UpdateScore("Ann", 0, "hp", 3));
+        assertEquals("3 Health", board.belowName("Ann"));
+        board.apply(new ServerSession.Team("red", 2, "red", "§9", "", -1, List.of(), 0, "always"));
+        assertEquals("§9Ann", board.format("Ann"));
+        board.clear();
+        assertEquals("Ann", board.format("Ann"));
+    }
+
+    @Test
     void theTabListSortsSpectatorsLastThenTeamThenCaseSensitiveName() {
         Scoreboard board = new Scoreboard();
         board.apply(team("b", "", "", "always", "Zed"));

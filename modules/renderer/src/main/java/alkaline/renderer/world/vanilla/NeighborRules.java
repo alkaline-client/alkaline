@@ -275,8 +275,8 @@ public final class NeighborRules {
     }
 
     /**
-     * Vanilla's func_176307_f (ahead, outer) and func_176305_g (behind, inner): 1 or 2 when the neighbor stair
-     * faces across, 0 otherwise.
+     * Whether a stair turns a corner because of the stair ahead of it (outer corner) or behind it (inner corner):
+     * 1 or 2 when that neighbor faces across, 0 otherwise.
      */
     private static int cornerTurn(char[] states, int index, int state, int facing, int other, boolean outer) {
         boolean top = (state & 4) != 0;

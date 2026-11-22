@@ -144,6 +144,8 @@ public final class WorldRenderer implements AutoCloseable {
     private final Map<Long, GpuSection> sections = new HashMap<>();
     private final ArrayDeque<PendingUpload> uploads = new ArrayDeque<>();
     private final ArrayDeque<ChunkMesh> waiting = new ArrayDeque<>();
+    /** The last mesh submitted per section still in {@link #waiting}; older ones are skipped when reached. */
+    private final java.util.HashMap<Long, ChunkMesh> newestWaiting = new java.util.HashMap<>();
     /** Meshes submitted per section and not yet installed, so a caller can tell when a section is current. */
     private final java.util.HashMap<Long, Integer> unplaced = new java.util.HashMap<>();
     private final ByteBuffer scene = MemoryUtil.memCalloc(PUSH_BYTES).order(ByteOrder.nativeOrder());
@@ -700,7 +702,9 @@ public final class WorldRenderer implements AutoCloseable {
     /** Queues a mesh to replace its section; geometry becomes visible after the upload is recorded. */
     public void submit(ChunkMesh mesh) {
         waiting.add(Objects.requireNonNull(mesh, "mesh"));
-        unplaced.merge(key(mesh.sectionX(), mesh.sectionY(), mesh.sectionZ()), 1, Integer::sum);
+        long key = key(mesh.sectionX(), mesh.sectionY(), mesh.sectionZ());
+        unplaced.merge(key, 1, Integer::sum);
+        newestWaiting.put(key, mesh);
     }
 
     /** Whether the section has a mesh on the GPU and none newer waiting to replace it. Render thread. */
@@ -771,6 +775,16 @@ public final class WorldRenderer implements AutoCloseable {
                 break;
             }
             waiting.poll();
+            long key = key(mesh.sectionX(), mesh.sectionY(), mesh.sectionZ());
+            boolean newest = newestWaiting.get(key) == mesh;
+            if (newest) {
+                newestWaiting.remove(key);
+            }
+            if (!newest || !sections.containsKey(key)) {
+                // Superseded by a newer mesh still waiting, or its section left: neither reserves nor copies.
+                placed(mesh);
+                continue;
+            }
             if (mesh.isEmpty()) {
                 install(mesh, null);
                 continue;

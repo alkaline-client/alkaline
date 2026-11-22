@@ -102,6 +102,20 @@ class ModernSessionTest {
         assertEquals("bye", gone.reason());
         assertTrue(seen.contains(new ModernSession.ChunkLoaded(0, 0)));
         assertTrue(seen.contains(new ModernSession.BlockChanged(2, 3, 4, 11)));
+        ModernSession.Equipment equipment = seen.stream().filter(ModernSession.Equipment.class::isInstance)
+                .map(ModernSession.Equipment.class::cast).findFirst().orElseThrow(() -> new AssertionError(seen.toString()));
+        assertEquals(9, equipment.entityId());
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new int[] {5, 0}, equipment.slots());
+        assertTrue(seen.contains(new ModernSession.Swing(9, 1, 2, 6)));
+        assertTrue(seen.contains(new ModernSession.Animate(9, 1)));
+        assertTrue(seen.contains(new ModernSession.HurtAnimation(9, 45f)));
+        assertTrue(seen.contains(new ModernSession.EntityEvent(9, 3)));
+        ModernSession.Damage damage = seen.stream().filter(ModernSession.Damage.class::isInstance)
+                .map(ModernSession.Damage.class::cast).findFirst().orElseThrow();
+        assertEquals(3, damage.damageType());
+        assertEquals(7, damage.causeId());
+        assertEquals(-1, damage.directId());
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new double[] {1, 2, 3}, damage.position());
     }
 
     private static boolean lastIs(List<ModernSession.Event> seen, Class<?> type) {
@@ -196,6 +210,17 @@ class ModernSessionTest {
         extra.add(new NbtString("world"));
         text.put("extra", extra);
         send(connection, "play", "system_chat", new PacketBuffer().writeUnnamedNbt(text).writeBoolean(false));
+        // Combat visuals of entity 9: two cleared slots (head with the continue bit, then main hand), a swing,
+        // a critical hit, a hurt tilt, a damage event from entity 7 with a position, and a death.
+        send(connection, "play", "set_equipment", new PacketBuffer().writeVarInt(9).writeByte(5 | 0x80).writeVarInt(0)
+                .writeByte(0).writeVarInt(0));
+        send(connection, "play", "swing_animation", new PacketBuffer().writeVarInt(9).writeVarInt(1).writeVarInt(2)
+                .writeVarInt(6));
+        send(connection, "play", "animate", new PacketBuffer().writeVarInt(9).writeByte(1));
+        send(connection, "play", "hurt_animation", new PacketBuffer().writeVarInt(9).writeFloat(45f));
+        send(connection, "play", "damage_event", new PacketBuffer().writeVarInt(9).writeVarInt(3).writeVarInt(8)
+                .writeVarInt(0).writeBoolean(true).writeDouble(1).writeDouble(2).writeDouble(3));
+        send(connection, "play", "entity_event", new PacketBuffer().writeInt(9).writeByte(3));
         send(connection, "play", "keep_alive", new PacketBuffer().writeLong(7));
         assertEquals(7, expect(connection, "play", "keep_alive").readLong());
         send(connection, "play", "disconnect", new PacketBuffer().writeUnnamedNbt(new NbtString("bye")));

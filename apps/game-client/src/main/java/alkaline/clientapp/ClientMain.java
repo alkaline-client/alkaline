@@ -40,7 +40,8 @@ public final class ClientMain {
                      SdlWindow.WindowSystem.valueOf(config.snapshot().get(ClientSettings.WINDOW_SYSTEM).name()));
              VulkanRenderer renderer = new VulkanRenderer(window,
                      ClientApp.presentMode(config.snapshot().get(ClientSettings.VIDEO_VSYNC), window.xwayland()),
-                     config.snapshot().get(ClientSettings.DEVELOPER_VALIDATION));
+                     config.snapshot().get(ClientSettings.DEVELOPER_VALIDATION),
+                     options.settingsFile().toAbsolutePath().resolveSibling("pipeline-cache.bin"));
              ClientApp app = new ClientApp(window, renderer, options, config)) {
             System.out.println("Alkaline 1.8.9 client on " + window.videoDriver() + " / SDL " + window.runtimeVersion()
                     + (renderer.hostImageCopy() ? "; textures upload by Vulkan 1.4 host image copy" : ""));

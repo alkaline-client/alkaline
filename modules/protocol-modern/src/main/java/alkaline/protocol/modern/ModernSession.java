@@ -1,6 +1,7 @@
 package alkaline.protocol.modern;
 
 import alkaline.game.data.nbt.Nbt;
+import alkaline.game.data.nbt.NbtCompound;
 import alkaline.game.net.Connection;
 import alkaline.game.net.Login;
 import alkaline.game.net.PacketBuffer;
@@ -122,6 +123,200 @@ public final class ModernSession implements AutoCloseable {
     public record PlayerChat(UUID sender, String senderName, String text, boolean signed) implements Event {
     }
 
+    /**
+     * ClientboundSetEquipmentPacket: items now in an entity's equipment slots, by EquipmentSlot id (0 main hand,
+     * 1 off hand, 2 feet, 3 legs, 4 chest, 5 head, 6 body, 7 saddle); an empty stack clears the slot.
+     */
+    public record Equipment(int entityId, int[] slots, ModernItemStack[] stacks) implements Event {
+    }
+
+    /** ClientboundSwingAnimationPacket: an entity swings a hand (0 main, 1 off) with a swing type and duration. */
+    public record Swing(int entityId, int hand, int type, int durationTicks) implements Event {
+    }
+
+    /** ClientboundAnimatePacket: 0 wake up, 1 critical hit, 2 magic critical hit (particles at the entity). */
+    public record Animate(int entityId, int action) implements Event {
+    }
+
+    /** ClientboundEntityEventPacket: Entity.handleEntityEvent's id (death 3, totem 35, and others). */
+    public record EntityEvent(int entityId, int event) implements Event {
+    }
+
+    /** ClientboundHurtAnimationPacket: the entity flashes and tilts as hit from {@code yaw}. */
+    public record HurtAnimation(int entityId, float yaw) implements Event {
+    }
+
+    /**
+     * ClientboundDamageEventPacket: the entity took damage of a damage_type registry id, caused by entity
+     * {@code causeId} through {@code directId} (-1 for none), from {@code position} (null when not sent).
+     */
+    public record Damage(int entityId, int damageType, int causeId, int directId, double[] position)
+            implements Event {
+    }
+
+    /** Another entity appeared; {@link #entities()} tracks it from now on. */
+    public record EntityAdded(int entityId, int type) implements Event {
+    }
+
+    /** Entities left the client's view; {@link #entities()} no longer has them. */
+    public record EntitiesRemoved(int[] entityIds) implements Event {
+    }
+
+    // ---- HUD state (ModernHud reads these; ModernPlayerList, ModernScoreboard and ModernBossBars hold them) -------
+
+    /**
+     * Player Info Update (26.3 {@code ClientboundPlayerInfoUpdatePacket}): {@code actions} has bit
+     * {@link ModernPlayerList#ADD_PLAYER} and the others by Action id; each entry carries the fields of those
+     * actions only. Apply with {@link ModernPlayerList#apply}.
+     */
+    public record PlayerInfo(int actions, java.util.List<PlayerInfoEntry> entries) implements Event {
+    }
+
+    /**
+     * One player's fields from a Player Info Update. {@code name} and {@code properties} come with add player,
+     * game mode 0..3, {@code displayName} null for the profile name.
+     */
+    public record PlayerInfoEntry(UUID uuid, String name, java.util.List<ModernLogin.Property> properties,
+                                  int gameMode, boolean listed, int latency, Nbt displayName, int listOrder,
+                                  boolean showHat) {
+    }
+
+    /** Player Info Remove: these players left the tab list. */
+    public record PlayerInfoRemoved(java.util.List<UUID> uuids) implements Event {
+    }
+
+    /**
+     * Set Objective: {@code method} 0 add, 1 remove, 2 change. A removal has an empty name, integer render type
+     * and no format; {@code format} null when the objective uses the slot's default.
+     */
+    public record Objective(String name, int method, Nbt displayName, boolean hearts,
+                            ModernScoreboard.NumberFormat format) implements Event {
+    }
+
+    /** Set Score: {@code display} replaces the owner's name and {@code format} the objective's, when not null. */
+    public record Score(String owner, String objective, int value, Nbt display, ModernScoreboard.NumberFormat format)
+            implements Event {
+    }
+
+    /** Reset Score: the owner's score in one objective, or in every objective when {@code objective} is null. */
+    public record ScoreReset(String owner, String objective) implements Event {
+    }
+
+    /**
+     * Set Display Objective: {@code slot} is 26.3 {@code DisplaySlot} (0 list, 1 sidebar, 2 below name, 3..18
+     * the team colour sidebars), {@code objective} null to clear it.
+     */
+    public record DisplayObjective(int slot, String objective) implements Event {
+    }
+
+    /**
+     * Set Player Team: {@code method} 0 add, 1 remove, 2 change, 3 join, 4 leave. {@code parameters} come with
+     * add and change, {@code players} with add, join and leave.
+     */
+    public record Team(String name, int method, TeamParameters parameters, java.util.List<String> players)
+            implements Event {
+    }
+
+    /**
+     * A team's look: name tag visibility and collision rule by 26.3 id (0 always, 1 never, 2 other teams, 3 own
+     * team), {@code color} a legacy colour index 0..15 or -1, {@code options} 1 friendly fire, 2 see invisible
+     * team mates.
+     */
+    public record TeamParameters(Nbt displayName, Nbt prefix, Nbt suffix, int nameTagVisibility, int collisionRule,
+                                 int color, int options) {
+    }
+
+    /** Set Title Text. */
+    public record Title(Nbt text) implements Event {
+    }
+
+    /** Set Subtitle Text. */
+    public record Subtitle(Nbt text) implements Event {
+    }
+
+    /** Set Titles Animation: fade in, stay and fade out, in ticks. */
+    public record TitleTimes(int fadeIn, int stay, int fadeOut) implements Event {
+    }
+
+    /** Clear Titles: hide the title; {@code resetTimes} also restores the default times. */
+    public record ClearTitles(boolean resetTimes) implements Event {
+    }
+
+    /** Set Action Bar Text: the line above the hotbar. */
+    public record ActionBar(Nbt text) implements Event {
+    }
+
+    /** Tab List: the header and footer around the player list; {@link ModernPlayerList#apply} keeps them. */
+    public record TabListText(Nbt header, Nbt footer) implements Event {
+    }
+
+    /** Set Experience: the bar's fill 0..1, the level and the total points. */
+    public record Experience(float progress, int level, int total) implements Event {
+    }
+
+    /** Cooldown: an item cooldown group ({@code minecraft:ender_pearl}...) for {@code ticks}, 0 to end it. */
+    public record Cooldown(String group, int ticks) implements Event {
+    }
+
+    /**
+     * Boss Event: {@code operation} 0 add, 1 remove, 2 progress, 3 name, 4 style, 5 properties; fields the
+     * operation does not carry are null, NaN or -1. Colour 0 pink .. 6 white, overlay 0 progress, 1..4 notched
+     * 6, 10, 12, 20; flags 1 darken screen, 2 boss music, 4 world fog. Apply with {@link ModernBossBars#apply}.
+     */
+    public record BossBar(UUID id, int operation, Nbt name, float progress, int color, int overlay, int flags)
+            implements Event {
+    }
+
+    // ---- sounds and particles (ModernEffects reads these) ----------------------------------------------------
+
+    /**
+     * Sound (26.3 {@code ClientboundSoundPacket}) at a point: {@code sound} a sound_event name without the
+     * {@code minecraft:} namespace, {@code range} a fixed hearing range or NaN for the volume's; {@code source}
+     * 26.3 {@code SoundSource} (0 master, 1 music, 2 records, 3 weather, 4 blocks, 5 hostile, 6 neutral, 7 players,
+     * 8 ambient, 9 voice, 10 ui); {@code seed} picks the variant.
+     */
+    public record Sound(String sound, float range, int source, double x, double y, double z, float volume,
+                        float pitch, long seed) implements Event {
+    }
+
+    /** Sound Entity: as {@link Sound}, following an entity. */
+    public record EntitySound(String sound, float range, int source, int entityId, float volume, float pitch,
+                              long seed) implements Event {
+    }
+
+    /** Stop Sound: {@code source} -1 for every source, {@code sound} null for every sound. */
+    public record StopSound(int source, String sound) implements Event {
+    }
+
+    /**
+     * Level Particles: {@code count} particles of a particle_type name, spread around the point by a gaussian of
+     * the spreads; {@code count} 0 sends one particle moving by the speeds. {@code randomization} 26.3
+     * {@code RandomizationType}: 0 default, 1 alternative, 2 alternative with speed.
+     */
+    public record Particles(String particle, ModernEffects.ParticleOptions options, boolean overrideLimiter,
+                            boolean alwaysShow, double x, double y, double z, float spreadX, float spreadY,
+                            float spreadZ, float speedX, float speedY, float speedZ, int count, int randomization)
+            implements Event {
+    }
+
+    /**
+     * Level Event (26.3 {@code LevelEvent} ids: 1000-range sounds, 2000-range particles such as 2001 block break
+     * with the state id as {@code data}); {@code global} plays it for every player whatever the distance.
+     */
+    public record LevelEvent(int type, int x, int y, int z, int data, boolean global) implements Event {
+    }
+
+    /** Block Event: a block's action (note block, piston, chest lid, bell...) by block name, type and data. */
+    public record BlockEvent(int x, int y, int z, int type, int data, String block) implements Event {
+    }
+
+    /**
+     * Block Entity Data changed a block entity in {@link #world()} (a sign's text, a banner's patterns, a
+     * skull's owner); {@code type} is its block_entity_type name. Rebuild what draws it.
+     */
+    public record BlockEntityChanged(int x, int y, int z, String type) implements Event {
+    }
+
     /** Update Attributes for the local player; hand to {@link ModernAttributes#apply}. */
     public record Attributes(java.util.List<ModernAttributes.Snapshot> snapshots) implements Event {
     }
@@ -181,6 +376,10 @@ public final class ModernSession implements AutoCloseable {
         }
     }
 
+    /** Block Entity Data, applied as it drains and reported as {@link BlockEntityChanged} when it took. */
+    private record BlockEntityUpdate(ChunkColumn.BlockEntity update) implements Event {
+    }
+
     /** A ping, answered with a pong when the game thread drains it (see {@link #drainEvents}). */
     private record Ping(int id) implements Event {
     }
@@ -203,7 +402,11 @@ public final class ModernSession implements AutoCloseable {
     private final ModernWorld world;
     private long pongs;
     private final ModernInventory inventory = new ModernInventory();
+    private final ModernEntities entities;
     private final ItemCodec items;
+    private final ModernEffects effects;
+    private final ModernHud hud;
+    private final Registries.Registry blockEntityTypes;
     private final ModernChat chat;
     private final MovementSync movementSync = new MovementSync(this);
     private ModernLogin.Profile profile;
@@ -226,8 +429,13 @@ public final class ModernSession implements AutoCloseable {
         this.ids = new PacketIds(version.packets());
         this.policy = policy;
         this.options = options;
-        this.world = new ModernWorld(version.minSectionY(), version.maxSectionY() - version.minSectionY() + 1);
+        this.world = new ModernWorld(version.minSectionY(), version.maxSectionY() - version.minSectionY() + 1,
+                version.blocks());
+        this.entities = new ModernEntities(version.entities(), version.registries().get("entity_type").id("player"));
         this.items = new ItemCodec(version);
+        this.effects = new ModernEffects(version, items);
+        this.hud = new ModernHud(version);
+        this.blockEntityTypes = version.registries().get("block_entity_type");
         this.chat = new ModernChat(connection, ids, registries);
     }
 
@@ -280,6 +488,14 @@ public final class ModernSession implements AutoCloseable {
         return inventory;
     }
 
+    /**
+     * The other entities the server tracks for this client. Game thread only: updates land as
+     * {@link #drainEvents} runs, and the game calls {@link ModernEntities#tick} once per client tick.
+     */
+    public ModernEntities entities() {
+        return entities;
+    }
+
     /** Whether the server enforces secure chat (from its Login packet). */
     public boolean enforcesSecureChat() {
         return chat.enforcesSecureChat();
@@ -323,6 +539,13 @@ public final class ModernSession implements AutoCloseable {
                     change.change().apply();
                 } catch (IOException | RuntimeException failure) {
                     sink.accept(new Unreadable("world change", String.valueOf(failure.getMessage())));
+                }
+                continue;
+            }
+            if (event instanceof BlockEntityUpdate(ChunkColumn.BlockEntity update)) {
+                if (world.updateBlockEntity(update)) {
+                    sink.accept(new BlockEntityChanged(update.x(), update.y(), update.z(),
+                            blockEntityTypes.name(update.type())));
                 }
                 continue;
             }
@@ -693,10 +916,122 @@ public final class ModernSession implements AutoCloseable {
                 events.add(new Effect(packet.readVarInt(), -1, 0));
             }
         } else if (id == ids.playSetEntityData) {
-            // only index 0 of the local player; entries come in index order, so it is first when present
-            if (packet.readVarInt() == playerEntityId && packet.readUnsignedByte() == 0 && packet.readVarInt() == 0) {
-                events.add(new SharedFlags(packet.readUnsignedByte()));
+            ModernEntities.Data data = ModernEntities.readData(packet);
+            if (data.id() == playerEntityId) {
+                if (data.flags() >= 0) {
+                    events.add(new SharedFlags(data.flags()));
+                }
+            } else if (data.flags() >= 0 || data.pose() >= 0) {
+                entityChange(data);
             }
+        } else if (id == ids.playAddEntity) {
+            ModernEntities.Added added = ModernEntities.readAdd(packet);
+            entityChange(added);
+            events.add(new EntityAdded(added.id(), added.type()));
+        } else if (id == ids.playRemoveEntities) {
+            ModernEntities.Removed removed = ModernEntities.readRemove(packet);
+            entityChange(removed);
+            events.add(new EntitiesRemoved(removed.ids()));
+        } else if (id == ids.playMoveEntityPos) {
+            entityChange(ModernEntities.readMove(packet, true, false));
+        } else if (id == ids.playMoveEntityPosRot) {
+            entityChange(ModernEntities.readMove(packet, true, true));
+        } else if (id == ids.playMoveEntityRot) {
+            entityChange(ModernEntities.readMove(packet, false, true));
+        } else if (id == ids.playEntityPositionSync) {
+            entityChange(ModernEntities.readPositionSync(packet));
+        } else if (id == ids.playTeleportEntity) {
+            entityChange(ModernEntities.readTeleport(packet));
+        } else if (id == ids.playRotateHead) {
+            entityChange(ModernEntities.readHeadRotation(packet));
+        } else if (id == ids.playSetEquipment) {
+            try {
+                events.add(readEquipment(packet));
+            } catch (IOException failure) {
+                // Framed on its own: an item the port cannot decode skips this packet only.
+                events.add(new Unreadable("set_equipment", failure.getMessage()));
+            }
+        } else if (id == ids.playSwingAnimation) {
+            int entity = packet.readVarInt();
+            int hand = packet.readVarInt();
+            int type = packet.readVarInt();
+            events.add(new Swing(entity, hand, type, packet.readVarInt()));
+        } else if (id == ids.playAnimate) {
+            events.add(new Animate(packet.readVarInt(), packet.readUnsignedByte()));
+        } else if (id == ids.playEntityEvent) {
+            events.add(new EntityEvent(packet.readInt(), packet.readByte()));
+        } else if (id == ids.playHurtAnimation) {
+            events.add(new HurtAnimation(packet.readVarInt(), packet.readFloat()));
+        } else if (id == ids.playDamageEvent) {
+            int entity = packet.readVarInt();
+            int type = packet.readVarInt();
+            int cause = packet.readVarInt() - 1;
+            int direct = packet.readVarInt() - 1;
+            double[] position = packet.readBoolean()
+                    ? new double[]{packet.readDouble(), packet.readDouble(), packet.readDouble()} : null;
+            events.add(new Damage(entity, type, cause, direct, position));
+        } else if (id == ids.playPlayerInfoUpdate) {
+            events.add(ModernHud.readPlayerInfo(packet));
+        } else if (id == ids.playPlayerInfoRemove) {
+            events.add(ModernHud.readPlayerInfoRemove(packet));
+        } else if (id == ids.playSetObjective) {
+            events.add(hud.readObjective(packet));
+        } else if (id == ids.playSetScore) {
+            events.add(hud.readScore(packet));
+        } else if (id == ids.playResetScore) {
+            events.add(new ScoreReset(packet.readString(), packet.readBoolean() ? packet.readString() : null));
+        } else if (id == ids.playSetDisplayObjective) {
+            int slot = packet.readVarInt();
+            String objective = packet.readString();
+            events.add(new DisplayObjective(slot, objective.isEmpty() ? null : objective));
+        } else if (id == ids.playSetPlayerTeam) {
+            events.add(ModernHud.readTeam(packet));
+        } else if (id == ids.playSetTitleText) {
+            events.add(new Title(packet.readUnnamedNbt()));
+        } else if (id == ids.playSetSubtitleText) {
+            events.add(new Subtitle(packet.readUnnamedNbt()));
+        } else if (id == ids.playSetTitlesAnimation) {
+            events.add(new TitleTimes(packet.readInt(), packet.readInt(), packet.readInt()));
+        } else if (id == ids.playClearTitles) {
+            events.add(new ClearTitles(packet.readBoolean()));
+        } else if (id == ids.playSetActionBarText) {
+            events.add(new ActionBar(packet.readUnnamedNbt()));
+        } else if (id == ids.playTabList) {
+            events.add(new TabListText(packet.readUnnamedNbt(), packet.readUnnamedNbt()));
+        } else if (id == ids.playSetExperience) {
+            events.add(new Experience(packet.readFloat(), packet.readVarInt(), packet.readVarInt()));
+        } else if (id == ids.playCooldown) {
+            events.add(new Cooldown(packet.readString(), packet.readVarInt()));
+        } else if (id == ids.playBossEvent) {
+            events.add(ModernHud.readBossEvent(packet));
+        } else if (id == ids.playBlockEntityData) {
+            // ClientboundBlockEntityDataPacket: position, block_entity_type id, the update tag
+            long position = packet.readLong();
+            int type = packet.readVarInt();
+            if (type < 0 || type >= blockEntityTypes.size()) {
+                throw new IOException("Block entity type " + type + " out of range " + blockEntityTypes.size() + ".");
+            }
+            NbtCompound tag = packet.readUnnamedNbt() instanceof NbtCompound compound ? compound : new NbtCompound();
+            ChunkColumn.BlockEntity update = new ChunkColumn.BlockEntity(blockX(position), blockY(position),
+                    blockZ(position), type, tag);
+            events.add(new BlockEntityUpdate(update));
+        } else if (id == ids.playSound) {
+            events.add(effects.readSound(packet));
+        } else if (id == ids.playSoundEntity) {
+            events.add(effects.readEntitySound(packet));
+        } else if (id == ids.playStopSound) {
+            events.add(ModernEffects.readStopSound(packet));
+        } else if (id == ids.playLevelParticles) {
+            try {
+                events.add(effects.readParticles(packet));
+            } catch (IOException failure) {
+                // Framed on its own: options the port misreads (an item component, a new type) skip this packet.
+                events.add(new Unreadable("level_particles", failure.getMessage()));
+            }
+        } else if (id == ids.playLevelEvent) {
+            events.add(ModernEffects.readLevelEvent(packet));
+        } else if (id == ids.playBlockEvent) {
+            events.add(effects.readBlockEvent(packet));
         } else if (id == ids.playInitializeBorder) {
             double centerX = packet.readDouble();
             double centerZ = packet.readDouble();
@@ -717,8 +1052,32 @@ public final class ModernSession implements AutoCloseable {
                 || id == ids.playCursorItem) {
             readInventory(id, packet);
         }
-        // Other play packets (entities, inventory, chat, sounds...) are not decoded yet; their frames are skipped.
+        // Other play packets (maps, vehicles, recipes...) are not decoded yet; their frames are skipped.
         return null;
+    }
+
+    /** Queues an entity packet for the game thread, in order with the world changes and pings around it. */
+    private void entityChange(ModernEntities.Update update) {
+        events.add(new WorldChange(() -> update.applyTo(entities)));
+    }
+
+    /** ClientboundSetEquipmentPacket: slot bytes with the high bit set while more follow, each with a stack. */
+    private Equipment readEquipment(PacketBuffer packet) throws IOException {
+        int entity = packet.readVarInt();
+        int[] slots = new int[8];
+        ModernItemStack[] stacks = new ModernItemStack[8];
+        int count = 0;
+        int slot;
+        do {
+            slot = packet.readByte();
+            if (count == slots.length) {
+                slots = java.util.Arrays.copyOf(slots, count * 2);
+                stacks = java.util.Arrays.copyOf(stacks, count * 2);
+            }
+            slots[count] = slot & 127;
+            stacks[count++] = items.readStack(packet);
+        } while ((slot & 0x80) != 0);
+        return new Equipment(entity, java.util.Arrays.copyOf(slots, count), java.util.Arrays.copyOf(stacks, count));
     }
 
     /**
@@ -758,11 +1117,12 @@ public final class ModernSession implements AutoCloseable {
         }
     }
 
-    /** 26.3 {@code ClientboundUpdateAttributesPacket}, kept only for the local player. */
+    /**
+     * 26.3 {@code ClientboundUpdateAttributesPacket}: every attribute for the local player, the {@code scale} of
+     * other entities (their box size).
+     */
     private void readAttributes(PacketBuffer packet) throws IOException {
-        if (packet.readVarInt() != playerEntityId) {
-            return;
-        }
+        int entityId = packet.readVarInt();
         Registries.Registry names = version.registries().get("attribute");
         int count = ConfigurationPhase.count(packet);
         java.util.List<ModernAttributes.Snapshot> snapshots = new java.util.ArrayList<>(count);
@@ -780,7 +1140,16 @@ public final class ModernSession implements AutoCloseable {
                 snapshots.add(new ModernAttributes.Snapshot(attribute, base, modifiers));
             }
         }
-        events.add(new Attributes(snapshots));
+        if (entityId == playerEntityId) {
+            events.add(new Attributes(snapshots));
+            return;
+        }
+        for (ModernAttributes.Snapshot snapshot : snapshots) {
+            if (snapshot.attribute().equals(ModernAttributes.SCALE)) {
+                double scale = ModernAttributes.scale(snapshot);
+                entityChange(entities -> entities.scale(entityId, scale));
+            }
+        }
     }
 
     /** 26.3 {@code LpVec3}: a velocity packed as three 15-bit fractions of a shared integer scale. */
@@ -833,7 +1202,10 @@ public final class ModernSession implements AutoCloseable {
         packet.readBoolean();  // online mode
         boolean enforcesSecureChat = packet.readBoolean();
         chat.enforcesSecureChat(enforcesSecureChat);
-        events.add(new WorldChange(() -> world.reset(spawn.type.minSection(), spawn.type.sections())));
+        events.add(new WorldChange(() -> {
+            world.reset(spawn.type.minSection(), spawn.type.sections());
+            entities.clear();
+        }));
         decoder = new ChunkDecoder(spawn.type.minSection(), spawn.type.sections(), version.blocks().stateCount(),
                 registries.size("worldgen/biome"));
         return new JoinGame(entityId, hardcore, spawn.dimension, spawn.type, spawn.gameMode, spawn.previousGameMode,
@@ -843,7 +1215,10 @@ public final class ModernSession implements AutoCloseable {
     private Respawn readRespawn(PacketBuffer packet) throws IOException {
         SpawnInfo spawn = readSpawnInfo(packet);
         int keep = packet.readByte();
-        events.add(new WorldChange(() -> world.reset(spawn.type.minSection(), spawn.type.sections())));
+        events.add(new WorldChange(() -> {
+            world.reset(spawn.type.minSection(), spawn.type.sections());
+            entities.clear();
+        }));
         decoder = new ChunkDecoder(spawn.type.minSection(), spawn.type.sections(), version.blocks().stateCount(),
                 registries.size("worldgen/biome"));
         return new Respawn(spawn.dimension, spawn.type, spawn.gameMode, spawn.previousGameMode, spawn.flat, keep);

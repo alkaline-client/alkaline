@@ -110,6 +110,7 @@ final class NameTagRenderer implements AutoCloseable {
                 ascii = renderer.createTexture(atlas, nearest);
                 white = renderer.createTexture(new RgbaImage(1, 1, new byte[]{-1, -1, -1, -1}), nearest);
                 font = new VanillaFont(atlas, bytes("assets/minecraft/font/glyph_sizes.bin"), page -> pageImages[page]);
+                layouts.clear();
             }
         }
         for (int count = 0; count < UNICODE_PAGES_PER_FRAME && !pending.isEmpty(); count++) {
@@ -120,6 +121,7 @@ final class NameTagRenderer implements AutoCloseable {
                 continue;
             }
             pageImages[number] = image;
+            layouts.clear();  // glyphs of this page are laid out only once its image is here
             pageTextures[number] = renderer.createTexture(image,
                     new TextureOptions(ImageSampling.NEAREST, false, false, 1));
         }
@@ -154,7 +156,7 @@ final class NameTagRenderer implements AutoCloseable {
 
     /** FontRenderer.getStringWidth. */
     int width(String text) {
-        return font == null ? 0 : font.width(text);
+        return font == null ? 0 : tag(text).width;
     }
 
     // ---- drawing ------------------------------------------------------------------------------------------
@@ -196,16 +198,17 @@ final class NameTagRenderer implements AutoCloseable {
         originZ = z;
         int top = sneaking ? 0 : text.equals("deadmau5") ? -10 : 0;
         float lift = sneaking ? 9.374999F : 0f;
-        int half = font.width(text) / 2;
+        Tag tag = tag(text);
+        int half = tag.width / 2;
         int left = -half;
         // The plate: 1 pixel around the text, over everything for a standing tag.
         quads.start(sneaking ? QuadRenderer.Mode.ALPHA : QuadRenderer.Mode.OVERLAY, white);
         plate(-half - 1, -1 + top + lift, half + 1, 8 + top + lift);
         if (sneaking) {
-            text(text, left, top + lift, FAINT, QuadRenderer.Mode.ALPHA);
+            text(tag, text, left, top + lift, FAINT, QuadRenderer.Mode.ALPHA);
         } else {
-            text(text, left, top, FAINT, QuadRenderer.Mode.OVERLAY);
-            text(text, left, top, 0xFFFFFFFF, QuadRenderer.Mode.ALPHA);
+            text(tag, text, left, top, FAINT, QuadRenderer.Mode.OVERLAY);
+            text(tag, text, left, top, 0xFFFFFFFF, QuadRenderer.Mode.ALPHA);
         }
     }
 
@@ -215,8 +218,160 @@ final class NameTagRenderer implements AutoCloseable {
                 wx(left, bottom), wy(left, bottom), wz(left, bottom), 0f, 1f, PLATE);
     }
 
+    /**
+     * One label text's width and its laid-out glyphs per position and color: the layout is a pure function of
+     * those and the loaded pages, so static tags parse their text once instead of once per page per pass.
+     * Obfuscated text (a {@code §k} run picks random glyphs each layout) is laid out live every time.
+     */
+    private static final class Tag {
+        final int width;
+        final boolean dynamic;
+        Layout[] layouts = new Layout[0];
+
+        Tag(int width, boolean dynamic) {
+            this.width = width;
+            this.dynamic = dynamic;
+        }
+    }
+
+    /**
+     * Glyphs grouped as {@link #text} draws them: the ASCII page first, then each unicode page in ascending
+     * order, each glyph as 12 floats (four corners, then u0 v0 u1 v1) and a color; bars follow the ASCII page.
+     */
+    private record Layout(float x, float y, int argb, int[] pages, int[] pageEnds, float[] glyphs, int[] colors,
+                          float[] bars, int[] barColors) {
+    }
+
+    private static final int MAX_TAGS = 512;
+    private final java.util.LinkedHashMap<String, Tag> layouts = new java.util.LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<String, Tag> eldest) {
+            return size() > MAX_TAGS;
+        }
+    };
+
+    private Tag tag(String text) {
+        Tag tag = layouts.get(text);
+        if (tag == null) {
+            tag = new Tag(font.width(text), obfuscated(text));
+            layouts.put(text, tag);
+        }
+        return tag;
+    }
+
+    /** Whether a style code in the text turns on VanillaFont's random glyphs (k, or a letter lower-casing to it). */
+    static boolean obfuscated(String text) {
+        for (int index = text.indexOf('§'); index >= 0 && index + 1 < text.length();
+                index = text.indexOf('§', index + 1)) {
+            if (Character.toLowerCase(text.charAt(index + 1)) == 'k') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Draws the text's glyphs page by page and its bars, in {@code mode}. */
-    private void text(String text, float x, float y, int argb, QuadRenderer.Mode mode) {
+    private void text(Tag tag, String text, float x, float y, int argb, QuadRenderer.Mode mode) {
+        if (tag.dynamic) {
+            live(text, x, y, argb, mode);
+            return;
+        }
+        Layout layout = null;
+        for (Layout candidate : tag.layouts) {
+            if (candidate.x == x && candidate.y == y && candidate.argb == argb) {
+                layout = candidate;
+                break;
+            }
+        }
+        if (layout == null) {
+            layout = record(text, x, y, argb);
+            Layout[] grown = java.util.Arrays.copyOf(tag.layouts, tag.layouts.length + 1);
+            grown[tag.layouts.length] = layout;
+            tag.layouts = grown;
+        }
+        int glyph = 0;
+        for (int index = 0; index < layout.pages.length; index++) {
+            int number = layout.pages[index];
+            VulkanTexture texture = number == VanillaFont.ASCII_PAGE ? ascii : pageTextures[number];
+            int endGlyph = layout.pageEnds[index];
+            if (texture != null) {
+                quads.start(mode, texture);
+                float[] g = layout.glyphs;
+                for (; glyph < endGlyph; glyph++) {
+                    int o = glyph * 12;
+                    quads.quad(wx(g[o], g[o + 1]), wy(g[o], g[o + 1]), wz(g[o], g[o + 1]), g[o + 8], g[o + 9],
+                            wx(g[o + 2], g[o + 3]), wy(g[o + 2], g[o + 3]), wz(g[o + 2], g[o + 3]), g[o + 10], g[o + 9],
+                            wx(g[o + 4], g[o + 5]), wy(g[o + 4], g[o + 5]), wz(g[o + 4], g[o + 5]), g[o + 10], g[o + 11],
+                            wx(g[o + 6], g[o + 7]), wy(g[o + 6], g[o + 7]), wz(g[o + 6], g[o + 7]), g[o + 8], g[o + 11],
+                            layout.colors[glyph]);
+                }
+                quads.flush();
+                if (number == VanillaFont.ASCII_PAGE && layout.barColors.length > 0) {
+                    quads.start(mode, white);
+                    float[] b = layout.bars;
+                    for (int bar = 0; bar < layout.barColors.length; bar++) {
+                        plateBar(b[bar * 4], b[bar * 4 + 1], b[bar * 4 + 2], b[bar * 4 + 3], layout.barColors[bar]);
+                    }
+                    quads.flush();
+                }
+            } else {
+                glyph = endGlyph;
+                if (number != VanillaFont.ASCII_PAGE) {
+                    request(number);
+                }
+            }
+        }
+    }
+
+    /** Lays the text out once, grouping its glyphs by page in drawing order. */
+    private Layout record(String text, float x, float y, int argb) {
+        record Shape(float[] corners, int color) {
+        }
+        java.util.TreeMap<Integer, java.util.ArrayList<Shape>> byPage = new java.util.TreeMap<>();
+        byPage.put(VanillaFont.ASCII_PAGE, new java.util.ArrayList<>());
+        java.util.ArrayList<Shape> barList = new java.util.ArrayList<>();
+        font.layout(text, x, y, argb, new VanillaFont.Sink() {
+            @Override
+            public void glyph(int glyphPage, float x0, float y0, float x1, float y1, float x2, float y2, float x3,
+                              float y3, float u0, float v0, float u1, float v1, int color) {
+                byPage.computeIfAbsent(glyphPage, ignored -> new java.util.ArrayList<>()).add(new Shape(
+                        new float[]{x0, y0, x1, y1, x2, y2, x3, y3, u0, v0, u1, v1}, color));
+            }
+
+            @Override
+            public void rect(float left, float top, float right, float bottom, int color) {
+                barList.add(new Shape(new float[]{left, top, right, bottom}, color));
+            }
+        });
+        int count = 0;
+        for (java.util.ArrayList<Shape> list : byPage.values()) {
+            count += list.size();
+        }
+        int[] pages = new int[byPage.size()];
+        int[] pageEnds = new int[byPage.size()];
+        float[] glyphs = new float[count * 12];
+        int[] colors = new int[count];
+        int index = 0;
+        int glyph = 0;
+        for (java.util.Map.Entry<Integer, java.util.ArrayList<Shape>> entry : byPage.entrySet()) {
+            pages[index] = entry.getKey();
+            for (Shape shape : entry.getValue()) {
+                System.arraycopy(shape.corners(), 0, glyphs, glyph * 12, 12);
+                colors[glyph++] = shape.color();
+            }
+            pageEnds[index++] = glyph;
+        }
+        float[] bars = new float[barList.size() * 4];
+        int[] barColors = new int[barList.size()];
+        for (int bar = 0; bar < barList.size(); bar++) {
+            System.arraycopy(barList.get(bar).corners(), 0, bars, bar * 4, 4);
+            barColors[bar] = barList.get(bar).color();
+        }
+        return new Layout(x, y, argb, pages, pageEnds, glyphs, colors, bars, barColors);
+    }
+
+    /** The uncached path: one layout per page met, as the font's random glyphs need. */
+    private void live(String text, float x, float y, int argb, QuadRenderer.Mode mode) {
         java.util.Arrays.fill(seen, false);
         int next = VanillaFont.ASCII_PAGE;
         while (next != Integer.MAX_VALUE) {

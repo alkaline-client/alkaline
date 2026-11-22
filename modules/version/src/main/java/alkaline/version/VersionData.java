@@ -44,6 +44,21 @@ public record VersionData(String id, int protocol, Family family, String assetIn
         return Bundle.versions().keySet();
     }
 
+    /**
+     * The id of the bundled release of {@code family} that speaks {@code protocol}, or null when the store has
+     * none. Reads only each release's identity, not its tables, so it is cheap enough for a join or a ping.
+     */
+    public static String release(Family family, int protocol) {
+        for (Map.Entry<String, Object> entry : Bundle.versions().entrySet()) {
+            Map<String, Object> version = Bundle.object(entry.getValue(), "version");
+            if (Bundle.integer(version, "protocol") == protocol && family.name().equalsIgnoreCase(
+                    Bundle.string(version, "family"))) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
     /** Builds a release from its version tree (as stored, or parsed from a text dump). */
     public static VersionData fromTree(Object tree) {
         Map<String, Object> version = Bundle.object(tree, "version");

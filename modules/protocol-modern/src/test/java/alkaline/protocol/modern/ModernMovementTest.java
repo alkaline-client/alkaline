@@ -37,7 +37,7 @@ class ModernMovementTest {
 
     /** A floor of stone at y 63 over chunks -1..1, with blocks set by name and properties. */
     private static final class World {
-        final ModernWorld world = new ModernWorld(-4, 24);
+        final ModernWorld world = new ModernWorld(-4, 24, VersionData.load("26.3").blocks());
         final ServerRegistries registries = new ServerRegistries();
 
         World() {

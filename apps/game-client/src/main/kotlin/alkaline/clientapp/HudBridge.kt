@@ -34,6 +34,36 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
     private var chatStacked = false
     private var chatCache = emptyList<HudChat>()
 
+    // HUD rows derived from the scoreboard and player list, rebuilt only when their owners' versions move
+    private var sidebarSource: alkaline.game.state.Scoreboard.Sidebar? = null
+    private var sidebarRows = emptyList<HudScore>()
+    private var playersSource: List<alkaline.game.state.PlayerList.Player>? = null
+    private var playersBoardVersion = -1
+    private var playerRows = emptyList<HudPlayer>()
+
+    private fun sidebarRows(sidebar: alkaline.game.state.Scoreboard.Sidebar?): List<HudScore> {
+        if (sidebar !== sidebarSource) {
+            sidebarSource = sidebar
+            sidebarRows = sidebar?.lines()?.map { HudScore(it.text(), it.score()) } ?: emptyList()
+        }
+        return sidebarRows
+    }
+
+    /** The first 80 listed players in tab order; [PlayerList.sorted] returns the same list until something changes. */
+    private fun playerRows(play: PlaySession, chat: ChatText): List<HudPlayer> {
+        val board = play.scoreboard()
+        val sorted = play.players().sorted(board)
+        if (sorted !== playersSource || board.version() != playersBoardVersion) {
+            playersSource = sorted
+            playersBoardVersion = board.version()
+            playerRows = sorted.take(80).map { entry ->
+                HudPlayer(entry.displayNameJson()?.let(chat::legacy) ?: board.format(entry.name() ?: "?"),
+                    entry.ping(), entry.gameMode() == 3)
+            }
+        }
+        return playerRows
+    }
+
     /**
      * Every kept chat line, rebuilt only when one arrives: the open chat scrolls through all of them. With [stack],
      * a run of identical lines is one line that counts them, keeping the newest one's arrival.
@@ -85,10 +115,7 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
             leftCps = leftCps,
             rightCps = rightCps,
             keys = keys,
-            keyLabels = listOf(
-                ClientSettings.KEY_FORWARD, ClientSettings.KEY_LEFT, ClientSettings.KEY_BACK, ClientSettings.KEY_RIGHT,
-                ClientSettings.KEY_JUMP,
-            ).map { label(settings.get(it)) },
+            keyLabels = keyLabels(settings),
             health = player.health,
             hurtTicks = player.hurtTime,
             food = player.food,
@@ -111,17 +138,14 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
                     effect.ticksLeft(), EFFECT_ICONS.getOrElse(effect.id()) { -1 })
             },
             sidebarTitle = sidebar?.title(),
-            sidebar = sidebar?.lines()?.map { HudScore(it.text(), it.score()) } ?: emptyList(),
+            sidebar = sidebarRows(sidebar),
             chat = chatLines(play, stackChat),
             title = play.title(),
             subtitle = play.subtitle(),
             titleAlpha = play.titleAlpha(0f),
             actionBar = play.actionBar(),
             actionBarAlpha = play.actionBarAlpha(0f),
-            players = if (showPlayers) listed.sorted(play.scoreboard()).take(80).map { entry ->
-                HudPlayer(entry.displayNameJson()?.let(chat::legacy) ?: play.scoreboard().format(entry.name() ?: "?"),
-                    entry.ping(), entry.gameMode() == 3)
-            } else emptyList(),
+            players = if (showPlayers) playerRows(play, chat) else emptyList(),
             showPlayers = showPlayers,
             tick = play.ticks(),
             container = if (play.containerOpen()) container(play) else null,
@@ -277,12 +301,6 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
         return key
     }
 
-    private fun label(binding: String): String = when {
-        binding == "none" -> "—"
-        binding.startsWith("key:") -> binding.substring(4).let { if (it == "Space") "Space" else it }
-        else -> binding.substringAfter(':').uppercase()
-    }
-
     private companion object {
         /**
          * The Item counter's kinds: golden apples, ender pearls, instant health potions (the potion type in the
@@ -309,3 +327,16 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
         )
     }
 }
+
+/** A binding as the keystrokes element labels it. */
+internal fun keyLabel(binding: String): String = when {
+    binding == "none" -> "—"
+    binding.startsWith("key:") -> binding.substring(4)
+    else -> binding.substringAfter(':').uppercase()
+}
+
+/** The keys the keystrokes element shows: forward, left, back, right, jump. */
+internal fun keyLabels(settings: ConfigSnapshot): List<String> = listOf(
+    ClientSettings.KEY_FORWARD, ClientSettings.KEY_LEFT, ClientSettings.KEY_BACK, ClientSettings.KEY_RIGHT,
+    ClientSettings.KEY_JUMP,
+).map { keyLabel(settings.get(it)) }

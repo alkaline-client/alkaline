@@ -639,13 +639,14 @@ final class GameView implements MenuBackground {
         OverworldBackground.Settings options = options(config.get());
         streamer.update(Math.floorDiv((int) Math.floor(player.x), 16), Math.floorDiv((int) Math.floor(player.z), 16),
                 options.renderDistanceChunks(), options.ambientOcclusion(), options.leaves());
-        current.drainChanged(key -> {
-            streamer.invalidate(ClientWorld.sectionKeyX(key), ClientWorld.sectionKeyY(key), ClientWorld.sectionKeyZ(key));
-            chestTracker.changed(key);
-        });
+        current.drainChanged(key -> streamer.invalidate(ClientWorld.sectionKeyX(key), ClientWorld.sectionKeyY(key),
+                ClientWorld.sectionKeyZ(key)));
+        // Only sections whose own blocks changed can gain or lose chests: light and halo changes need no scan.
+        current.drainBlockChanges(chestTracker::changed);
         chestTracker.update(current);
         entities.chests(chestTracker.chests(), current::state);
         world.prepareUploads();
+        particleRenderer.reserve(particles, renderer.framesInFlight());
         entities.beforeFrame();
     }
 
@@ -754,6 +755,12 @@ final class GameView implements MenuBackground {
         }
         world.prepare(frame, sceneWidth, sceneHeight, eyeX, eyeY, eyeZ, forward,
                 (float) Math.toRadians(fov), reach + 96f, eyeTransform);
+        cameraPosition[0] = eyeX;
+        cameraPosition[1] = eyeY;
+        cameraPosition[2] = eyeZ;
+        if (particleSheet != null) {
+            particleRenderer.prepare(frame, particles, cameraPosition);
+        }
         if (publishProjection) {
             projection = new Projection(world.viewProjection().clone(), eyeX, eyeY, eyeZ);
         }
@@ -1216,6 +1223,11 @@ final class GameView implements MenuBackground {
         public void fill(int sectionX, int sectionY, int sectionZ, char[] ids, byte[] light) {
             world.copy(sectionX * 16 - HALO, sectionY * 16 - HALO, sectionZ * 16 - HALO, PADDED, PADDED, PADDED, ids,
                     light);
+        }
+
+        @Override
+        public boolean empty(int sectionX, int sectionY, int sectionZ) {
+            return world.sectionAbsent(sectionX, sectionY, sectionZ);
         }
 
         @Override

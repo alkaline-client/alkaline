@@ -55,6 +55,17 @@ public final class SectionStreamer implements AutoCloseable {
     private final Set<Long> queuedRemesh = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** Jobs per section of the current generation not yet drained (render thread), for {@link #settled}. */
     private final java.util.HashMap<Long, Integer> unfinished = new java.util.HashMap<>();
+    /**
+     * The current request ticket per requested section, read by workers: a job whose ticket is no longer current
+     * belongs to a section that left (or left and came back) and returns before doing any work.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<Long, Long> tickets = new java.util.concurrent.ConcurrentHashMap<>();
+    private final AtomicLong nextTicket = new AtomicLong();
+    private int[] cachedDisk;
+    private int cachedDiskRadius = -1;
+    private int[] lastDisk;
+    private int lastCenterX;
+    private int lastCenterZ;
     private int centerX = Integer.MIN_VALUE;
     private int centerZ = Integer.MIN_VALUE;
     private int radius = -1;
@@ -101,19 +112,39 @@ public final class SectionStreamer implements AutoCloseable {
     }
 
     private void reschedule(boolean remesh) {
-        wanted.clear();
+        int[] disk = disk(radius);
         List<long[]> additions = new ArrayList<>();
-        for (int dz = -radius; dz <= radius; dz++) {
-            for (int dx = -radius; dx <= radius; dx++) {
-                if (dx * dx + dz * dz > radius * radius + radius) {
-                    continue;
-                }
-                for (int y = source.minSectionY(); y <= source.maxSectionY(); y++) {
-                    long key = WorldRenderer.key(centerX + dx, y, centerZ + dz);
-                    wanted.add(key);
-                    if (!requested.contains(key)) {
-                        additions.add(new long[]{centerX + dx, y, centerZ + dz, dx * dx + dz * dz});
-                    }
+        if (remesh || disk != lastDisk) {
+            fullReschedule(remesh, disk, additions);
+        } else {
+            moveWindow(disk, additions);
+        }
+        lastDisk = disk;
+        lastCenterX = centerX;
+        lastCenterZ = centerZ;
+        long current = generation.get();
+        for (long[] section : additions) {
+            long key = WorldRenderer.key((int) section[0], (int) section[1], (int) section[2]);
+            requested.add(key);
+            renderer.request((int) section[0], (int) section[1], (int) section[2]);
+            unfinished.merge(key, 1, Integer::sum);
+            inFlight.incrementAndGet();
+            workers.execute(new Job((int) section[0], (int) section[1], (int) section[2], (int) section[3], current,
+                    false, ticket(key)));
+        }
+    }
+
+    /** Rebuilds the wanted set from scratch: radius or meshing options changed. */
+    private void fullReschedule(boolean remesh, int[] disk, List<long[]> additions) {
+        wanted.clear();
+        for (int i = 0; i < disk.length; i += 2) {
+            int dx = disk[i];
+            int dz = disk[i + 1];
+            for (int y = source.minSectionY(); y <= source.maxSectionY(); y++) {
+                long key = WorldRenderer.key(centerX + dx, y, centerZ + dz);
+                wanted.add(key);
+                if (!requested.contains(key)) {
+                    additions.add(new long[]{centerX + dx, y, centerZ + dz, dx * dx + dz * dz});
                 }
             }
         }
@@ -125,8 +156,7 @@ public final class SectionStreamer implements AutoCloseable {
             }
         }
         for (long key : stale) {
-            requested.remove(key);
-            renderer.remove(unpackX(key), unpackY(key), unpackZ(key));
+            depart(key);
         }
         if (remesh) {
             // Old meshes stay on screen until their replacements arrive; queued old-generation jobs are dropped.
@@ -144,14 +174,101 @@ public final class SectionStreamer implements AutoCloseable {
                         (long) (x - centerX) * (x - centerX) + (long) (z - centerZ) * (z - centerZ)});
             }
         }
-        long current = generation.get();
-        for (long[] section : additions) {
-            requested.add(WorldRenderer.key((int) section[0], (int) section[1], (int) section[2]));
-            renderer.request((int) section[0], (int) section[1], (int) section[2]);
-            unfinished.merge(WorldRenderer.key((int) section[0], (int) section[1], (int) section[2]), 1, Integer::sum);
-            inFlight.incrementAndGet();
-            workers.execute(new Job((int) section[0], (int) section[1], (int) section[2], (int) section[3], current));
+    }
+
+    /**
+     * Moves the window by its boundary difference (same radius and options): only columns of the new disk
+     * outside the old one enter, only columns of the old disk outside the new one leave.
+     */
+    private void moveWindow(int[] disk, List<long[]> additions) {
+        int minY = source.minSectionY();
+        int maxY = source.maxSectionY();
+        columnDiff(disk, radius, lastCenterX, lastCenterZ, centerX, centerZ, (x, z) -> {
+            for (int y = minY; y <= maxY; y++) {
+                long key = WorldRenderer.key(x, y, z);
+                wanted.remove(key);
+                if (requested.contains(key)) {
+                    depart(key);
+                }
+            }
+        }, (x, z) -> {
+            long distance = (long) (x - centerX) * (x - centerX) + (long) (z - centerZ) * (z - centerZ);
+            for (int y = minY; y <= maxY; y++) {
+                long key = WorldRenderer.key(x, y, z);
+                wanted.add(key);
+                if (!requested.contains(key)) {
+                    additions.add(new long[]{x, y, z, distance});
+                }
+            }
+        });
+    }
+
+    interface ColumnSink {
+        void accept(int x, int z);
+    }
+
+    /**
+     * The columns that leave and enter a disk of {@code radius} (offsets {@code disk}) when its center moves from
+     * (oldX, oldZ) to (newX, newZ): leaving ones first, each column once.
+     */
+    static void columnDiff(int[] disk, int radius, int oldX, int oldZ, int newX, int newZ, ColumnSink leaving,
+                           ColumnSink entering) {
+        long limit = (long) radius * radius + radius;
+        for (int i = 0; i < disk.length; i += 2) {
+            int x = oldX + disk[i];
+            int z = oldZ + disk[i + 1];
+            long ox = (long) x - newX;
+            long oz = (long) z - newZ;
+            if (ox * ox + oz * oz > limit) {
+                leaving.accept(x, z);
+            }
         }
+        for (int i = 0; i < disk.length; i += 2) {
+            int x = newX + disk[i];
+            int z = newZ + disk[i + 1];
+            long ox = (long) x - oldX;
+            long oz = (long) z - oldZ;
+            if (ox * ox + oz * oz > limit) {
+                entering.accept(x, z);
+            }
+        }
+    }
+
+    /** A section left the radius: forget it, and make its queued jobs return before filling or meshing. */
+    private void depart(long key) {
+        requested.remove(key);
+        tickets.remove(key);
+        renderer.remove(unpackX(key), unpackY(key), unpackZ(key));
+    }
+
+    /** A new ticket for a requested section; jobs holding an older one are obsolete. */
+    private long ticket(long key) {
+        long ticket = nextTicket.incrementAndGet();
+        tickets.put(key, ticket);
+        return ticket;
+    }
+
+    /** Column offsets inside the radius ({@code dx^2 + dz^2 <= r^2 + r}), as dx, dz pairs; cached per radius. */
+    private int[] disk(int radius) {
+        if (cachedDisk == null || cachedDiskRadius != radius) {
+            cachedDisk = diskOffsets(radius);
+            cachedDiskRadius = radius;
+        }
+        return cachedDisk;
+    }
+
+    static int[] diskOffsets(int radius) {
+        int[] offsets = new int[(2 * radius + 1) * (2 * radius + 1) * 2];
+        int count = 0;
+        for (int dz = -radius; dz <= radius; dz++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                if (dx * dx + dz * dz <= radius * radius + radius) {
+                    offsets[count++] = dx;
+                    offsets[count++] = dz;
+                }
+            }
+        }
+        return java.util.Arrays.copyOf(offsets, count);
     }
 
     private void drain() {
@@ -190,7 +307,7 @@ public final class SectionStreamer implements AutoCloseable {
         unfinished.merge(key, 1, Integer::sum);
         inFlight.incrementAndGet();
         int distance = (x - centerX) * (x - centerX) + (z - centerZ) * (z - centerZ);
-        workers.execute(new Job(x, y, z, distance, generation.get(), true));
+        workers.execute(new Job(x, y, z, distance, generation.get(), true, tickets.getOrDefault(key, 0L)));
     }
 
     /**
@@ -221,17 +338,22 @@ public final class SectionStreamer implements AutoCloseable {
         /** A re-mesh after a change, rather than the section's first mesh. */
         private final boolean remesh;
 
-        Job(int x, int y, int z, int distance, long jobGeneration) {
-            this(x, y, z, distance, jobGeneration, false);
-        }
+        /** The section's request ticket when queued; see {@link #tickets}. */
+        private final long ticket;
 
-        Job(int x, int y, int z, int distance, long jobGeneration, boolean remesh) {
+        Job(int x, int y, int z, int distance, long jobGeneration, boolean remesh, long ticket) {
             this.x = x;
             this.y = y;
             this.z = z;
             this.distance = distance;
             this.jobGeneration = jobGeneration;
             this.remesh = remesh;
+            this.ticket = ticket;
+        }
+
+        private boolean obsolete(long key) {
+            Long current = tickets.get(key);
+            return current == null || current != ticket;
         }
 
         @Override
@@ -249,12 +371,16 @@ public final class SectionStreamer implements AutoCloseable {
                 if (remesh) {
                     queuedRemesh.remove(key);
                 }
-                if (closed || jobGeneration != generation.get()) {
+                if (closed || jobGeneration != generation.get() || obsolete(key)) {
                     return;
                 }
                 // Read after leaving the queue: every change up to here is in the blocks this job meshes.
                 version = remesh ? versions.getOrDefault(key, 0L) : 0L;
                 long start = System.nanoTime();
+                if (source.empty(x, y, z)) {
+                    mesh = ChunkMesher.empty(x, y, z);
+                    return;
+                }
                 char[] ids = buffers.get();
                 byte[] light = lightBuffers.get();
                 source.fill(x, y, z, ids, light);
@@ -266,6 +392,9 @@ public final class SectionStreamer implements AutoCloseable {
                 mesh = meshers.get().mesh(x, y, z, ids, light, biomes, palette, ambientOcclusion, leaves);
                 meshNanos.addAndGet(System.nanoTime() - start);
                 meshed.incrementAndGet();
+                if (obsolete(key)) {
+                    mesh = null;  // left while meshing: nothing to publish
+                }
             } catch (RuntimeException failure) {
                 System.err.println("Section " + x + "," + y + "," + z + " failed: " + failure);
             } finally {

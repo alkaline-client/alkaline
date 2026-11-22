@@ -17,6 +17,9 @@ class ModernBundleTest {
         assertEquals("34", DATA.assetIndex());
         assertEquals(-4, DATA.minSectionY());
         assertEquals(19, DATA.maxSectionY());
+        assertEquals("26.3", VersionData.release(Family.MODERN, 777));
+        assertEquals("1.8.9", VersionData.release(Family.LEGACY, 47));
+        assertEquals(null, VersionData.release(Family.LEGACY, 777));
     }
 
     @Test

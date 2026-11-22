@@ -776,9 +776,7 @@ public final class ServerSession implements AutoCloseable {
                     positions[index + 2] = in.readByte() + (int) z;
                 }
                 // NetHandlerPlayClient.handleExplosion: Explosion.doExplosionB clears the blocks client-side.
-                for (int index = 0; index < positions.length; index += 3) {
-                    world.setBlock(positions[index], positions[index + 1], positions[index + 2], 0);
-                }
+                world.clearBlocks(positions);
                 enqueue(new Explosion(x, y, z, strength, in.readFloat(), in.readFloat(), in.readFloat()));
             }
             case 0x40 -> fail(in.readString());

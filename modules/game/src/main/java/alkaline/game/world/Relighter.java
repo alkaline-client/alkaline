@@ -28,6 +28,11 @@ final class Relighter {
      * Looked up for every cell the flood fill touches, so the keys stay unboxed.
      */
     private final Long2ObjectOpenHashMap<ClientWorld.Section> copies = new Long2ObjectOpenHashMap<>();
+    /**
+     * The local box of cells whose light changed in each copy, packed as min x, y, z then max x, y, z (four bits
+     * each): publishing re-meshes only the neighbors whose two-block halo reaches it.
+     */
+    private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap touched = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
 
     Relighter(ClientWorld world, ClientWorld.LightRules rules) {
         this.world = world;
@@ -63,9 +68,10 @@ final class Relighter {
         for (Long2ObjectMap.Entry<ClientWorld.Section> entry : Long2ObjectMaps.fastIterable(copies)) {
             long key = entry.getLongKey();
             world.publishLight(ClientWorld.sectionKeyX(key), ClientWorld.sectionKeyY(key),
-                    ClientWorld.sectionKeyZ(key), entry.getValue());
+                    ClientWorld.sectionKeyZ(key), entry.getValue(), touched.get(key));
         }
         copies.clear();
+        touched.clear();
     }
 
     /** World.checkLightFor at one cell: removal, then refill, both relative to the cell. */
@@ -198,6 +204,14 @@ final class Relighter {
         }
         byte[] array = sky ? copy.skyLight() : copy.blockLight();
         int cell = ClientWorld.cell(x, y, z);
+        int lx = x & 15;
+        int ly = y & 15;
+        int lz = z & 15;
+        int box = touched.getOrDefault(key, -1);
+        touched.put(key, box == -1 ? lx | ly << 4 | lz << 8 | lx << 12 | ly << 16 | lz << 20
+                : Math.min(box & 15, lx) | Math.min(box >> 4 & 15, ly) << 4 | Math.min(box >> 8 & 15, lz) << 8
+                | Math.max(box >> 12 & 15, lx) << 12 | Math.max(box >> 16 & 15, ly) << 16
+                | Math.max(box >> 20 & 15, lz) << 20);
         int index = cell >> 1;
         array[index] = (byte) ((cell & 1) == 0 ? (array[index] & 0xF0) | level : (array[index] & 0x0F) | level << 4);
     }

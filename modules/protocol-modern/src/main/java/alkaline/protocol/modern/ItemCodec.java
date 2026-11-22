@@ -81,6 +81,11 @@ final class ItemCodec {
         return out;
     }
 
+    /** ItemStackTemplate.STREAM_CODEC: an item that is always present (item, count, patch). */
+    ModernItemStack readTemplate(PacketBuffer in) throws IOException {
+        return (ModernItemStack) template.read(in);
+    }
+
     /** {@code ItemStack.OPTIONAL_STREAM_CODEC}: null for an empty stack. */
     ModernItemStack readStack(PacketBuffer in) throws IOException {
         int count = in.readVarInt();

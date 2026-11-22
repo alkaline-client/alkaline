@@ -1,7 +1,10 @@
 package alkaline.game.state;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import alkaline.game.net.ServerSession;
 import java.util.List;
@@ -112,5 +115,57 @@ class ScoreboardTest {
         // No team first (Carl, Dee, bob: 'b' sorts after uppercase), then team a (Amy), team b (Zed), spectators last.
         assertEquals(List.of("Carl", "Dee", "bob", "Amy", "Zed", "Spec"),
                 list.sorted(board).stream().map(PlayerList.Player::name).toList());
+    }
+
+    private static ServerSession.PlayerListEntry entry(String name, int gameMode) {
+        return new ServerSession.PlayerListEntry(java.util.UUID.nameUUIDFromBytes(name.getBytes()), name, null,
+                gameMode, 0, null);
+    }
+
+    @Test
+    void theTabOrderIsReusedUntilTheListOrTheScoreboardChanges() {
+        Scoreboard board = new Scoreboard();
+        PlayerList list = new PlayerList();
+        list.apply(new ServerSession.PlayerList(0, List.of(entry("Zed", 0), entry("Amy", 0))));
+        List<PlayerList.Player> first = list.sorted(board);
+        assertSame(first, list.sorted(board));
+        assertThrows(UnsupportedOperationException.class, () -> first.add(first.get(0)));
+        // A list change: re-sorted.
+        list.apply(new ServerSession.PlayerList(1, List.of(entry("Amy", 3))));
+        List<PlayerList.Player> second = list.sorted(board);
+        assertNotSame(first, second);
+        assertEquals(List.of("Zed", "Amy"), second.stream().map(PlayerList.Player::name).toList());
+        // A scoreboard change: Zed joins a team and sorts after the teamless, still before the spectator.
+        board.apply(team("a", "", "", "always", "Zed"));
+        list.apply(new ServerSession.PlayerList(0, List.of(entry("Bea", 0))));
+        assertEquals(List.of("Bea", "Zed", "Amy"), list.sorted(board).stream().map(PlayerList.Player::name).toList());
+        List<PlayerList.Player> third = list.sorted(board);
+        board.apply(new ServerSession.Team("a", 1, null, null, null, -1, List.of(), 0, null));
+        List<PlayerList.Player> fourth = list.sorted(board);
+        assertNotSame(third, fourth);
+        assertEquals(List.of("Bea", "Zed", "Amy"), fourth.stream().map(PlayerList.Player::name).toList());
+        // Another scoreboard at the same version is a different order source.
+        Scoreboard other = new Scoreboard();
+        other.apply(team("b", "", "", "always", "Bea"));
+        assertEquals(List.of("Zed", "Bea", "Amy"), list.sorted(other).stream().map(PlayerList.Player::name).toList());
+    }
+
+    @Test
+    void theSidebarIsRebuiltOnlyAfterAChange() {
+        Scoreboard board = new Scoreboard();
+        board.apply(new ServerSession.ScoreboardObjective("game", 0, "Game"));
+        board.apply(new ServerSession.DisplayScoreboard(1, "game"));
+        board.apply(new ServerSession.UpdateScore("Red", 0, "game", 3));
+        Scoreboard.Sidebar first = board.sidebar();
+        assertSame(first, board.sidebar());
+        board.apply(new ServerSession.UpdateScore("Blue", 0, "game", 5));
+        Scoreboard.Sidebar second = board.sidebar();
+        assertNotSame(first, second);
+        assertEquals(List.of(new Scoreboard.Line("Blue", 5), new Scoreboard.Line("Red", 3)), second.lines());
+        // A team change reformats the lines even though no score moved.
+        board.apply(new ServerSession.Team("t", 0, "", "§c", "", -1, List.of("Red"), 0, "always"));
+        assertEquals(new Scoreboard.Line("§cRed", 3), board.sidebar().lines().get(1));
+        board.apply(new ServerSession.DisplayScoreboard(1, ""));
+        assertNull(board.sidebar());
     }
 }

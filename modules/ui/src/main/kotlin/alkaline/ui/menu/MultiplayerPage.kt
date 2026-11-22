@@ -228,7 +228,10 @@ private fun ServerCard(
                             Spacer(Modifier.width(8.dp))
                             Tag("Not saved", MaterialTheme.colorScheme.tertiary)
                         }
-                        if (status != null && status.online && !status.compatible()) {
+                        if (status != null && status.preview()) {
+                            Spacer(Modifier.width(8.dp))
+                            Tag(status.versionName().ifBlank { "Modern" } + " · HUD preview", MaterialTheme.colorScheme.tertiary)
+                        } else if (status != null && status.online && !status.compatible()) {
                             Spacer(Modifier.width(8.dp))
                             Tag(status.versionName().ifBlank { "Other version" }, MaterialTheme.colorScheme.error)
                         }

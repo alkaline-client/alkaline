@@ -952,7 +952,7 @@ final class EntityView implements AutoCloseable {
         double dx = chest.x + 0.5 - cameraX;
         double dy = chest.y + 0.5 - cameraY;
         double dz = chest.z + 0.5 - cameraZ;
-        if (dx * dx + dy * dy + dz * dz >= 4096.0) {
+        if (dx * dx + dy * dy + dz * dz >= 4096.0 || chestCulled(chest, cameraX, cameraY, cameraZ)) {
             return;
         }
         int block = chest.block;
@@ -1006,6 +1006,24 @@ final class EntityView implements AutoCloseable {
         int packed = lighting.light(chest.x, chest.y, chest.z);
         int light = lightmap[(packed >> 4 & 15) * 16 + (packed & 15)];
         models.submit(large ? largeChestModel : chestModel, texture, pose, root, 0xFFFFFFFF, 0, light);
+    }
+
+    /**
+     * RenderGlobal.renderEntities draws tile entities only from render chunks the visibility walk reached. Before
+     * posing, a chest is also dropped when a box holding every way it can draw misses the frustum: a double chest
+     * reaches one block east or south of the half that draws it, and its open lid stays within the block above.
+     */
+    private boolean chestCulled(ChestTracker.Chest chest, double cameraX, double cameraY, double cameraZ) {
+        if (culling == null) {
+            return false;
+        }
+        if (!culling.sectionReached(chest.x >> 4, chest.y >> 4, chest.z >> 4)) {
+            return true;
+        }
+        float x = (float) (chest.x - cameraX);
+        float y = (float) (chest.y - cameraY);
+        float z = (float) (chest.z - cameraZ);
+        return !culling.boxInFrustum(x - 0.25f, y - 0.25f, z - 0.25f, x + 2.25f, y + 2.25f, z + 2.25f);
     }
 
     /** The local player's entity id while it is drawn (third person), for RenderPlayer's self exceptions. */

@@ -1,9 +1,10 @@
 package alkaline.protocol.modern;
 
 import alkaline.game.data.nbt.NbtCompound;
-import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * One 16-block-wide column of a 26.x world as the server sent it: global block state ids per section, biome ids
@@ -14,7 +15,10 @@ import java.util.List;
  * keeps a column of 24 sections near the memory of 1.8's 16.
  */
 public final class ChunkColumn {
-    /** A block entity's position (world coordinates), type id (built-in registry) and data, null when none. */
+    /**
+     * A block entity's position (world coordinates), {@code block_entity_type} id and data: its update tag, null
+     * when the type sends none (a chest). {@link ModernBlockEntities} reads the data of the types that render it.
+     */
     public record BlockEntity(int x, int y, int z, int type, NbtCompound data) {
     }
 
@@ -31,7 +35,8 @@ public final class ChunkColumn {
     private final int[] uniformBiome;
     private final byte[][] skyLight;
     private final byte[][] blockLight;
-    private final List<BlockEntity> blockEntities = new ArrayList<>();
+    // by local position (see blockEntityKey), in arrival order
+    private final Map<Integer, BlockEntity> blockEntities = new LinkedHashMap<>();
 
     ChunkColumn(int x, int z, int minSection, int sections) {
         this.x = x;
@@ -128,8 +133,27 @@ public final class ChunkColumn {
         return nibble(blockLight, localX, y, localZ);
     }
 
+    /** The column's block entities, in the order the server sent them. */
     public List<BlockEntity> blockEntities() {
-        return blockEntities;
+        return List.copyOf(blockEntities.values());
+    }
+
+    /** The block entity at local x and z and world y, or null. */
+    public BlockEntity blockEntity(int localX, int y, int localZ) {
+        return blockEntities.get(blockEntityKey(localX, y, localZ));
+    }
+
+    /** Adds or replaces the block entity at its position, which must lie in this column. */
+    void putBlockEntity(BlockEntity entity) {
+        blockEntities.put(blockEntityKey(entity.x() & 15, entity.y(), entity.z() & 15), entity);
+    }
+
+    void removeBlockEntity(int localX, int y, int localZ) {
+        blockEntities.remove(blockEntityKey(localX, y, localZ));
+    }
+
+    private static int blockEntityKey(int localX, int y, int localZ) {
+        return y << 8 | localZ << 4 | localX;
     }
 
     void section(int section, char[] cells, int uniform, char[] biomeCells, int biome) {

@@ -33,8 +33,17 @@ data class HudCount(val item: HudItem, val count: Int)
 /** An active potion effect: vanilla's English name, level (1 = I), ticks left and its inventory.png icon. */
 data class HudEffect(val name: String, val level: Int, val ticks: Int, val iconIndex: Int)
 
-/** One sidebar line (§ formatted) and its score. */
-data class HudScore(val text: String, val score: Int)
+/**
+ * One sidebar line (§ formatted) and its score. [scoreText] (§ formatted) replaces the red number where the
+ * server formats its scores (26.3's number formats; "" hides it).
+ */
+data class HudScore(val text: String, val score: Int, val scoreText: String? = null)
+
+/**
+ * A boss bar (26.3 can show several): its name (§ formatted), progress 0..1, colour (0 pink, 1 blue, 2 red,
+ * 3 green, 4 yellow, 5 purple, 6 white) and notches (0 solid, else 6, 10, 12 or 20 segments).
+ */
+data class HudBossBar(val name: String, val progress: Float, val color: Int, val notches: Int)
 
 /** A player list row: name (§ formatted), latency in ms, and whether they spectate. */
 data class HudPlayer(val name: String, val ping: Int, val spectator: Boolean)
@@ -164,6 +173,8 @@ data class HudFrame(
     val actionBar: String = "",
     val actionBarAlpha: Float = 0f,
     val players: List<HudPlayer> = emptyList(),
+    /** Boss bars, top first. */
+    val bossBars: List<HudBossBar> = emptyList(),
     /** Whether the player list is held open (Tab). */
     val showPlayers: Boolean = false,
     /** How the player moves for the toggle sprint & sneak readout ("Sprinting (Toggled)"...), "" when walking. */

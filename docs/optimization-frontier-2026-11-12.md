@@ -15,6 +15,13 @@ Here, “novel” means a new application or a more developed architectural prop
 techniques are established; this report does not claim to invent new rendering research. Every proposed speedup
 still needs an Alkaline implementation and measurements on the relevant hardware.
 
+**Implementation status (2026-11-15).** In the working tree, unmeasured: N02 (per-frame-slot device copies of
+particle records, refreshed only on a new generation; stream fallback; no unit test, it needs a Vulkan device),
+N05 in part (light-only changes no longer trigger chest scans; relit sections re-mesh only neighbours whose
+two-block halo reaches the changed cells; both tested in `ClientWorldTest`), N10 in part (persisted
+`VkPipelineCache`, header- and checksum-validated, saved at shutdown, tested; asset product caching not
+started). The other proposals are not started.
+
 **Where Alkaline stands**
 
 | Area | Source evidence | Assessment |

@@ -89,7 +89,7 @@ final class ChunkDecoder {
             int y = packet.readShort();
             int type = packet.readVarInt();
             Nbt tag = packet.readUnnamedNbt();
-            column.blockEntities().add(new ChunkColumn.BlockEntity((x << 4) + (packedXZ >> 4), y,
+            column.putBlockEntity(new ChunkColumn.BlockEntity((x << 4) + (packedXZ >> 4), y,
                     (z << 4) + (packedXZ & 15), type, tag instanceof NbtCompound compound ? compound : null));
         }
         readLight(packet, column);

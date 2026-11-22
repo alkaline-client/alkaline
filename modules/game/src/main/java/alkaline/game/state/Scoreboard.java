@@ -55,6 +55,9 @@ public final class Scoreboard {
     private final Map<String, String> belowNames = new HashMap<>();
     private int memoVersion = -1;
     private static final int MEMO_LIMIT = 1024;
+    /** {@link #sidebar()} as built at {@link #sidebarVersion}: the HUD asks every tick, changes are rarer. */
+    private Sidebar sidebarMemo;
+    private int sidebarVersion = -1;
 
     /** Bumped on every change, so the HUD rebuilds its lines only when something changed. */
     public int version() {
@@ -212,6 +215,14 @@ public final class Scoreboard {
      * (score, then name in reverse), highest first.
      */
     public Sidebar sidebar() {
+        if (sidebarVersion != version) {
+            sidebarMemo = buildSidebar();
+            sidebarVersion = version;
+        }
+        return sidebarMemo;
+    }
+
+    private Sidebar buildSidebar() {
         if (sidebarObjective == null || !objectives.containsKey(sidebarObjective)) {
             return null;
         }

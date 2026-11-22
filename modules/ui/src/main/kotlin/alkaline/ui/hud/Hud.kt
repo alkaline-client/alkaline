@@ -382,8 +382,44 @@ private fun FixedOverlays(frame: HudFrame) {
                 style = MaterialTheme.typography.bodyLarge.copy(shadow = shadow),
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = Px * 68))
         }
+        if (frame.bossBars.isNotEmpty()) {
+            BossBars(frame.bossBars, Modifier.align(Alignment.TopCenter).padding(top = Px * 3))
+        }
         if (frame.showPlayers && frame.players.isNotEmpty()) {
             PlayerListOverlay(frame, Modifier.align(Alignment.TopCenter).padding(top = 24.dp))
+        }
+    }
+}
+
+/** 26.3 boss bar fills, approximated from its boss_bar sprites, by [HudBossBar.color]. */
+private val BossColors = longArrayOf(0xFFEC5AC8, 0xFF3FA9F5, 0xFFE6453C, 0xFF5BD64A, 0xFFF2D230, 0xFF9B4FE0, 0xFFEDEDED)
+
+/**
+ * BossHealthOverlay's layout: each bar 182 GUI pixels wide and 5 high under its centred name, 19 pixels apart,
+ * drawn as a rounded track with its fill and notches.
+ */
+@Composable
+private fun BossBars(bars: List<HudBossBar>, modifier: Modifier) {
+    val white = androidx.compose.ui.graphics.Color.White
+    val style = MaterialTheme.typography.bodySmall.copy(shadow = androidx.compose.ui.graphics.Shadow(
+        androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.7f), Offset(1f, 1f), 2f))
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Px * 4)) {
+        for (bar in bars) {
+            Text(formatted(bar.name, white), style = style, maxLines = 1)
+            val fill = androidx.compose.ui.graphics.Color(BossColors[bar.color.coerceIn(0, BossColors.size - 1)])
+            Canvas(Modifier.size(Px * 182, Px * 5)) {
+                val radius = androidx.compose.ui.geometry.CornerRadius(size.height / 2f)
+                drawRoundRect(fill.copy(alpha = 0.3f), cornerRadius = radius)
+                val progress = bar.progress.coerceIn(0f, 1f)
+                if (progress > 0f) {
+                    drawRoundRect(fill, size = Size(size.width * progress, size.height), cornerRadius = radius)
+                }
+                for (notch in 1 until bar.notches) {
+                    val x = size.width * notch / bar.notches
+                    drawLine(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.35f), Offset(x, 0f),
+                        Offset(x, size.height), strokeWidth = 1.5f)
+                }
+            }
         }
     }
 }

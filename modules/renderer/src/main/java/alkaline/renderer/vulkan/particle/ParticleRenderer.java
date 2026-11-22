@@ -8,6 +8,7 @@ import alkaline.renderer.vulkan.resource.VulkanFrame;
 import alkaline.renderer.vulkan.resource.VulkanPipeline;
 import alkaline.renderer.vulkan.resource.VulkanRenderer;
 import alkaline.renderer.vulkan.resource.VulkanSampledImage;
+import alkaline.renderer.vulkan.resource.VulkanStaticBuffer;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -19,8 +20,9 @@ import org.lwjgl.system.MemoryUtil;
  * family. Depth-tested without depth writes, like vanilla's particle layers. Call inside a pass after setting the
  * scene viewport.
  *
- * <p>The records are rebuilt only when the system changes (a tick or a spawn, so at most a few times per tick);
- * every other frame copies the same bytes into the stream in one block. Interpolation, the size curve and this
+ * <p>The records are rebuilt only when the system changes (a tick or a spawn, so at most a few times per tick)
+ * and copied into a device buffer per frame slot ({@link #reserve}, {@link #prepare}); other frames draw that copy
+ * and write no record bytes. Interpolation, the size curve and this
  * frame's lightmap are applied by the vertex shader, so a frame does no work per particle on the CPU.
  */
 public final class ParticleRenderer implements AutoCloseable {
@@ -41,6 +43,16 @@ public final class ParticleRenderer implements AutoCloseable {
     private double originX;
     private double originY;
     private double originZ;
+    /** Bumped by every rebuild: what a slot buffer's copy is compared against. */
+    private long builtSerial;
+    private final VulkanRenderer renderer;
+    /**
+     * Device-local copies of the records, one per frame-in-flight slot (a slot's buffer is read only by its own
+     * frames, so rewriting it never races an earlier frame). Each is refreshed only when the records change, so a
+     * frame without a change copies nothing; a slot without a current copy falls back to the stream.
+     */
+    private VulkanStaticBuffer[] slotBuffers = new VulkanStaticBuffer[0];
+    private long[] slotSerials = new long[0];
 
     public ParticleRenderer(VulkanRenderer renderer) {
         this(renderer, null);
@@ -48,7 +60,7 @@ public final class ParticleRenderer implements AutoCloseable {
 
     /** @param target offscreen color format (with depth) the particles render into, or null for the main pass */
     public ParticleRenderer(VulkanRenderer renderer, RenderTargetFormat target) {
-        Objects.requireNonNull(renderer, "renderer");
+        this.renderer = Objects.requireNonNull(renderer, "renderer");
         linearOutput = target == null ? renderer.presentsSrgb() : target != RenderTargetFormat.RGBA8_UNORM;
         List<VulkanPipeline> created = new ArrayList<>();
         try {
@@ -92,6 +104,58 @@ public final class ParticleRenderer implements AutoCloseable {
     }
 
     /**
+     * Sizes the slot buffers for the system's capacity; call outside frames (buffer creation), before
+     * {@link #prepare}. Without it every frame copies the records through the stream as before.
+     */
+    public void reserve(ParticleSystem system, int slots) {
+        long bytes = (long) system.capacity() * ParticleSystem.RECORD_BYTES;
+        if (bytes <= 0) {
+            return;
+        }
+        if (slotBuffers.length != slots) {
+            closeSlots();
+            slotBuffers = new VulkanStaticBuffer[slots];
+            slotSerials = new long[slots];
+        }
+        for (int slot = 0; slot < slots; slot++) {
+            if (slotBuffers[slot] == null || slotBuffers[slot].size() < bytes) {
+                if (slotBuffers[slot] != null) {
+                    slotBuffers[slot].close();
+                }
+                slotBuffers[slot] = renderer.createDeviceBuffer(bytes);
+                slotSerials[slot] = 0;
+            }
+        }
+    }
+
+    /**
+     * Brings this frame slot's device copy of the records up to date, copying only when they changed since the
+     * slot last held them. Call inside the frame, outside passes, with the camera {@link #draw} will get.
+     */
+    public void prepare(VulkanFrame frame, ParticleSystem system, double[] camera) {
+        if (system.count() == 0) {
+            return;
+        }
+        if (system != builtFrom || system.generation() != builtGeneration) {
+            rebuild(system, camera);
+        }
+        int slot = frame.index();
+        if (recordCount == 0 || slot >= slotBuffers.length || slotBuffers[slot] == null
+                || slotSerials[slot] == builtSerial
+                || (long) recordCount * ParticleSystem.RECORD_BYTES > slotBuffers[slot].size()) {
+            return;
+        }
+        long bytes = (long) recordCount * ParticleSystem.RECORD_BYTES;
+        long offset = frame.allocate(bytes, 16);
+        if (offset < 0) {
+            return;
+        }
+        MemoryUtil.memCopy(MemoryUtil.memAddress(records), frame.streamPointer(offset), bytes);
+        frame.copyFromStream(offset, slotBuffers[slot], 0, bytes);
+        slotSerials[slot] = builtSerial;
+    }
+
+    /**
      * @param sheet          {@code particles.png}
      * @param explosion      {@code entity/explosion.png}, or null to skip explosion particles
      * @param blockTextures  the world's block texture array, or null to skip block fragments
@@ -114,13 +178,18 @@ public final class ParticleRenderer implements AutoCloseable {
         if (recordCount == 0) {
             return 0;
         }
+        int slot = frame.index();
+        VulkanStaticBuffer resident = slot < slotBuffers.length && slotSerials[slot] == builtSerial
+                ? slotBuffers[slot] : null;
         long bytes = (long) recordCount * ParticleSystem.RECORD_BYTES;
-        long offset = frame.allocate(bytes, 16);
+        long offset = resident != null ? 0L : frame.allocate(bytes, 16);
         long lightmapOffset = lightmap == null ? 0L : frame.allocate(LIGHTMAP_BYTES, 16);
         if (offset < 0 || lightmapOffset < 0) {
             return 0;
         }
-        MemoryUtil.memCopy(MemoryUtil.memAddress(records), frame.streamPointer(offset), bytes);
+        if (resident == null) {
+            MemoryUtil.memCopy(MemoryUtil.memAddress(records), frame.streamPointer(offset), bytes);
+        }
         if (lightmap != null) {
             long texels = frame.streamPointer(lightmapOffset);
             for (int index = 0; index < 256; index++) {
@@ -156,7 +225,11 @@ public final class ParticleRenderer implements AutoCloseable {
                 frame.bindPipeline(pipeline);
                 frame.bindImage(texture);
                 frame.pushConstants(push);
-                frame.bindStreamVertices(0, offset + (long) first * ParticleSystem.RECORD_BYTES);
+                if (resident != null) {
+                    frame.bindVertices(0, resident, (long) first * ParticleSystem.RECORD_BYTES);
+                } else {
+                    frame.bindStreamVertices(0, offset + (long) first * ParticleSystem.RECORD_BYTES);
+                }
                 frame.draw(4, count, 0, 0);
                 drawn += count;
             }
@@ -180,10 +253,22 @@ public final class ParticleRenderer implements AutoCloseable {
         recordCount = system.writeRecords(records, 0, system.capacity(), originX, originY, originZ, familyCounts);
         builtFrom = system;
         builtGeneration = system.generation();
+        builtSerial++;
+    }
+
+    private void closeSlots() {
+        for (VulkanStaticBuffer buffer : slotBuffers) {
+            if (buffer != null) {
+                buffer.close();
+            }
+        }
+        slotBuffers = new VulkanStaticBuffer[0];
+        slotSerials = new long[0];
     }
 
     @Override
     public void close() {
+        closeSlots();
         blocks.close();
         additive.close();
         alpha.close();

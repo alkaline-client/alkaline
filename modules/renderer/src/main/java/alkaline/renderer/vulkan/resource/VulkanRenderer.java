@@ -282,6 +282,7 @@ public final class VulkanRenderer implements Renderer {
     private boolean recreationFailed;
     private VulkanUploader uploader;
     private VulkanTextureDescriptors textureDescriptors;
+    private VulkanPipelineCache pipelineCache;
     private VulkanStreamBuffer stream;
     private VulkanFrame frame;
     private VulkanImage depthImage;
@@ -320,6 +321,15 @@ public final class VulkanRenderer implements Renderer {
      * @param validation  enables the Khronos validation layer when installed (instance-level, fixed for life)
      */
     public VulkanRenderer(SdlWindow window, PresentMode presentMode, boolean validation) {
+        this(window, presentMode, validation, null);
+    }
+
+    /**
+     * @param pipelineCacheFile where compiled pipelines persist between runs (loaded now, saved on close), or null
+     *                          to keep them for this run only
+     */
+    public VulkanRenderer(SdlWindow window, PresentMode presentMode, boolean validation,
+                          java.nio.file.Path pipelineCacheFile) {
         this.window = Objects.requireNonNull(window, "window");
         this.presentMode = Objects.requireNonNull(presentMode, "presentMode");
         ownerThread = Thread.currentThread();
@@ -327,6 +337,7 @@ public final class VulkanRenderer implements Renderer {
         try {
             allocateNativeBuffers();
             context = new VulkanDeviceContext(window, validation);
+            pipelineCache = VulkanPipelineCache.open(context.physicalDevice(), context.device(), pipelineCacheFile);
             for (int index = 0; index < FRAMES_IN_FLIGHT; index++) {
                 frames[index] = new FrameSlot(context.frames[index]);
             }
@@ -777,6 +788,16 @@ public final class VulkanRenderer implements Renderer {
         } finally {
             uploader.endBatch(completed);
         }
+    }
+
+    /** Frame-in-flight slots: {@link VulkanFrame#index()} runs from 0 to this minus one. */
+    public int framesInFlight() {
+        return FRAMES_IN_FLIGHT;
+    }
+
+    /** The pipeline cache every pipeline is created through. */
+    long pipelineCache() {
+        return pipelineCache == null ? 0L : pipelineCache.handle();
     }
 
     /** Builds a pipeline for the main pass (color + depth) or an offscreen format named by the spec. */
@@ -1734,6 +1755,11 @@ public final class VulkanRenderer implements Renderer {
                 pipeline.destroy();
             }
             computePipelines.clear();
+        }
+        if (pipelineCache != null) {
+            pipelineCache.save();
+            pipelineCache.close();
+            pipelineCache = null;
         }
         if (stream != null) {
             stream.close();

@@ -27,6 +27,14 @@ public interface BlockSource {
     void fill(int sectionX, int sectionY, int sectionZ, char[] ids, byte[] light);
 
     /**
+     * True only when the section's own 16^3 cells are certainly all air (an absent section or column), so the
+     * mesher can skip filling the padded volume. False is always safe.
+     */
+    default boolean empty(int sectionX, int sectionY, int sectionZ) {
+        return false;
+    }
+
+    /**
      * Writes the biome id of each column of the section and its halo ({@link #COLUMNS} bytes, {@link #biomeIndex}).
      * Sources without biomes leave plains (1).
      */

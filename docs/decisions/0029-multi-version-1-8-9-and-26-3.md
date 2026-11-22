@@ -114,7 +114,20 @@ decision knowing the consequence below.
    type, core block entities.
 5. **PvP slice, the first 26.3 milestone.** Players, common mobs, projectiles and equipment; ported 26.3 movement
    with anticheat-safe packets; attack cooldown, shields, sweeps, criticals and the mace; data components, the
-   offhand and containers; signed chat; the modern HUD. Checked against Grim on 26.3.
+   offhand and containers; signed chat; the modern HUD. Checked against Grim on 26.3. Started 2026-11-21:
+   `modules:protocol-modern` decodes the HUD-state packets (tab list, scoreboard objectives, scores, display
+   slots and teams, titles, action bar, tab header and footer, boss bars, experience, item cooldowns) and keeps
+   them in `ModernPlayerList`, `ModernScoreboard`, `ModernBossBars` and `ModernCooldowns`, ported from 26.3's
+   `ClientPacketListener`, `Hud`, `PlayerTabOverlay`, `BossHealthOverlay` and `ItemCooldowns`. `ModernEffects`
+   decodes sounds (positioned, entity, stop), particles with every 26.3 option type, level events and block
+   events into events named by the store's registries. `ModernWorld` keeps the block entities chunks list,
+   applies `block_entity_data` updates of the same type, and drops a block entity when its block changes, as
+   26.3's `LevelChunk` does. `ModernBlockEntities` reads sign, banner and skull update tags. On 2026-11-22 the client
+   gained a preview join: a status ping picks the family, and a server speaking a modern release from the store
+   joins through `ModernSession` with the ported movement on the 20 Hz tick, chat and commands, and the HUD
+   (vitals, experience, titles, action bar, tab list, sidebar, boss bars) over the menu background. No world,
+   entity, item, sound or particle is drawn or played, and the server list tags such servers "HUD preview".
+   26.3 is not playable.
 6. **Later.** Singleplayer on a vanilla 26.3 server child process, the remaining content, modern replays, and 26.4
    as the first run of the per-release workflow.
 

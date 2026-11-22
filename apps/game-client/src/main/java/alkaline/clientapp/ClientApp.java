@@ -134,6 +134,12 @@ final class ClientApp implements AutoCloseable {
     private ClientSettings.Theme fluidLookTheme;
     /** The multiplayer game in progress (render thread; plugins read it from the UI thread), or null in the menus. */
     private volatile PlaySession play;
+    /**
+     * A 26.3+ server joined as a preview (chat and the HUD over the menu background, no world), or null. Never
+     * set together with {@link #play}. Render thread.
+     */
+    private volatile ModernPlay modern;
+    private ModernHudBridge modernHud;
     /** Whether {@link #play} is set, for the pack reload thread: a game view needs world textures. */
     private volatile boolean inGame;
     /** The menu background, kept while a game view replaces it. */
@@ -260,7 +266,7 @@ final class ClientApp implements AutoCloseable {
             public void join(String address) {
                 joinedAddress = address;
                 int attempt = joinAttempt.incrementAndGet();
-                Thread.ofVirtual().name("alkaline-join").start(() -> connect(address, attempt));
+                Thread.ofVirtual().name("alkaline-join").start(() -> connect(address, attempt, true));
             }
 
             @Override
@@ -299,6 +305,8 @@ final class ClientApp implements AutoCloseable {
                 mainThreadTasks.add(() -> {
                     if (play != null) {
                         play.respawn();
+                    } else if (modern != null) {
+                        modern.respawn();
                     }
                 });
             }
@@ -367,7 +375,7 @@ final class ClientApp implements AutoCloseable {
             }
         }, services, true, profiles);
         menu.setInventoryInput(new InventoryPointer());
-        menu.setChatHost(new ChatBridge(() -> play, mainThreadTasks::add, this::pluginCommand));
+        menu.setChatHost(new ChatBridge(() -> play, () -> modern, mainThreadTasks::add, this::pluginCommand));
         menu.setLoadingStatus("Loading vanilla assets");
         try {
             menu.open(alkaline.ui.menu.MenuPage.valueOf(options.page().toUpperCase(java.util.Locale.ROOT)));
@@ -462,7 +470,7 @@ final class ClientApp implements AutoCloseable {
         int display = displayRate > 0 ? displayRate : 60;
         int setting = settings.get(ClientSettings.HUD_RATE);
         int hud = setting == ClientSettings.HUD_RATE_DISPLAY ? display : setting;
-        int rate = play != null && menu.gameHasInput() ? hud : Math.max(hud, display);
+        int rate = (play != null || modern != null) && menu.gameHasInput() ? hud : Math.max(hud, display);
         ui.setMaxFramesPerSecond(rate);
         compositor.cacheRate(rate);
     }
@@ -794,6 +802,10 @@ final class ClientApp implements AutoCloseable {
                 }
             }
             publishHud(settings);
+        } else if (modern != null) {
+            ConfigSnapshot settings = config.snapshot();
+            modern.tick(menu.gameHasInput(), settings, heldKeys, heldButtons);
+            publishHud(settings);
         }
     }
 
@@ -862,10 +874,14 @@ final class ClientApp implements AutoCloseable {
         }
         boolean players = input && PlaySession.held(settings.get(ClientSettings.KEY_PLAYER_LIST), heldKeys, heldButtons);
         ConfigSnapshot profile = profiles.store().snapshot();
-        alkaline.ui.hud.HudFrame frame = hudBridge.frame(play, settings, fps.fps(), joinedAddress, cps(leftClicks, now),
-                cps(rightClicks, now), keys, players, chatText, play.movementStatus(settings, heldKeys, heldButtons),
-                profile.get(alkaline.client.modules.Modules.TARGET_SECONDS) * 1000L,
-                profile.get(alkaline.client.modules.Modules.CHAT_STACK));
+        ModernPlay preview = modern;
+        alkaline.ui.hud.HudFrame frame = preview != null
+                ? modernHud.frame(preview, settings, fps.fps(), joinedAddress, cps(leftClicks, now),
+                        cps(rightClicks, now), keys, players, profile.get(alkaline.client.modules.Modules.CHAT_STACK))
+                : hudBridge.frame(play, settings, fps.fps(), joinedAddress, cps(leftClicks, now),
+                        cps(rightClicks, now), keys, players, chatText, play.movementStatus(settings, heldKeys, heldButtons),
+                        profile.get(alkaline.client.modules.Modules.TARGET_SECONDS) * 1000L,
+                        profile.get(alkaline.client.modules.Modules.CHAT_STACK));
         if (!frame.equals(publishedHud)) {
             publishedHud = frame;
             ui.post(() -> {
@@ -892,7 +908,7 @@ final class ClientApp implements AutoCloseable {
                 services.worldServer().stopAsync();
                 return;
             }
-            connect("127.0.0.1:" + port, attempt);
+            connect("127.0.0.1:" + port, attempt, false);
         } catch (java.util.concurrent.CancellationException cancelled) {
             // The player cancelled; leaveGame already returned to the menu.
         } catch (java.io.IOException | RuntimeException failure) {
@@ -908,8 +924,19 @@ final class ClientApp implements AutoCloseable {
         }
     }
 
-    /** Resolves, connects and logs in off the render thread; hands the session to the render thread. */
-    private void connect(String typed, int attempt) {
+    /**
+     * Resolves, connects and logs in off the render thread; hands the session to the render thread. With
+     * {@code detect}, a status ping first asks the server's protocol: a modern release the version store carries
+     * joins as a preview ({@link #connectModern}), anything else as 1.8.9.
+     */
+    private void connect(String typed, int attempt, boolean detect) {
+        if (detect) {
+            String release = modernRelease(typed);
+            if (release != null) {
+                connectModern(typed, attempt, release);
+                return;
+            }
+        }
         // The world's textures are decoded and mipped while the connection is made, not on the render thread.
         AssetSource joinAssets = assets;
         BlockPalette joinPalette = palette;
@@ -949,6 +976,81 @@ final class ClientApp implements AutoCloseable {
                 });
             }
         }
+    }
+
+    /** The modern release the server at {@code typed} speaks, or null for 1.8.9, another version, or no answer. */
+    private static String modernRelease(String typed) {
+        alkaline.client.servers.ServerStatus status = new alkaline.client.servers.ServerPinger().ping(typed).join();
+        return status.online()
+                ? alkaline.version.VersionData.release(alkaline.version.Family.MODERN, status.protocol()) : null;
+    }
+
+    /** Joins a 26.3+ server as a preview off the render thread; hands the session to the render thread. */
+    private void connectModern(String typed, int attempt, String release) {
+        try {
+            alkaline.client.servers.ServerAddress address = alkaline.client.servers.ServerAddress.parse(typed);
+            alkaline.client.servers.ServerAddress target = address.resolve();
+            alkaline.client.account.MinecraftSession account = services.accounts().session();
+            String username = account != null ? account.profile().name() : "Player";
+            boolean online = account != null && !account.accessToken().isEmpty();
+            alkaline.game.net.Login.SessionJoin join = !online ? null
+                    : hash -> new alkaline.client.account.SessionService().join(account, hash);
+            // The code of conduct and server packs are declined: the preview has no screen to show them on.
+            alkaline.protocol.modern.ModernSession session = alkaline.protocol.modern.ModernSession.connect(
+                    alkaline.version.VersionData.load(release), target.host(), target.port(), address.host(), username,
+                    online ? profileId(account.profile().uuid()) : null, join,
+                    alkaline.protocol.modern.ServerPolicy.DECLINE, alkaline.protocol.modern.ClientOptions.defaults(
+                            config.snapshot().get(ClientSettings.WORLD_RENDER_DISTANCE)));
+            if (attempt != joinAttempt.get()) {
+                session.close();
+                return;
+            }
+            mainThreadTasks.add(() -> startModern(session, attempt));
+        } catch (java.io.IOException | RuntimeException failure) {
+            if (attempt == joinAttempt.get()) {
+                String reason = failure.getMessage();
+                ui.post(() -> {
+                    menu.left(reason == null ? failure.getClass().getSimpleName() : reason);
+                    return kotlin.Unit.INSTANCE;
+                });
+            }
+        }
+    }
+
+    /** A profile id from Mojang's undashed hex. */
+    private static java.util.UUID profileId(String hex) {
+        return new java.util.UUID(Long.parseUnsignedLong(hex.substring(0, 16), 16),
+                Long.parseUnsignedLong(hex.substring(16, 32), 16));
+    }
+
+    private void startModern(alkaline.protocol.modern.ModernSession session, int attempt) {
+        if (attempt != joinAttempt.get()) {
+            session.close();
+            return;
+        }
+        modernHud = new ModernHudBridge();
+        modern = new ModernPlay(session, reason -> mainThreadTasks.add(() -> endGame(reason)), new ModernPlay.Life() {
+            @Override
+            public void died(boolean hardcore) {
+                // 26.3's death screen score is the player's synced score, which the preview does not decode
+                ui.post(() -> {
+                    menu.died(0, hardcore);
+                    return kotlin.Unit.INSTANCE;
+                });
+            }
+
+            @Override
+            public void alive() {
+                ui.post(() -> {
+                    menu.alive();
+                    return kotlin.Unit.INSTANCE;
+                });
+            }
+        });
+        ui.post(() -> {
+            menu.joined();
+            return kotlin.Unit.INSTANCE;
+        });
     }
 
     /** The client relights block changes as vanilla does, with the renderer's 1.8.9 block table. */
@@ -1131,6 +1233,11 @@ final class ClientApp implements AutoCloseable {
             background = menuBackground;
             menuBackground = null;
         }
+        if (modern != null) {
+            modern.close();
+            modern = null;
+            modernHud = null;
+        }
         captureMouse(false);
         String shown = reason == null ? null : chatText(reason);
         ui.post(() -> {
@@ -1196,7 +1303,7 @@ final class ClientApp implements AutoCloseable {
 
 
     private boolean renderFrame(float partialTick) {
-        captureMouse(play != null && menu.gameHasInput());
+        captureMouse((play != null || modern != null) && menu.gameHasInput());
         advanceLoading();
         applySettings();
         revealWorld();
@@ -1715,6 +1822,9 @@ final class ClientApp implements AutoCloseable {
                 || type == SDLEvents.SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) {
             refreshDisplayRate();
         } else if (type == SDLEvents.SDL_EVENT_MOUSE_MOTION && event.motion().windowID() == windowId
+                && mouseCaptured && modern != null) {
+            modern.look(event.motion().xrel(), event.motion().yrel(), config.snapshot());
+        } else if (type == SDLEvents.SDL_EVENT_MOUSE_MOTION && event.motion().windowID() == windowId
                 && mouseCaptured && play != null) {
             ConfigSnapshot settings = config.snapshot();
             if (background instanceof GameView view && view.freelooking()) {
@@ -1731,6 +1841,8 @@ final class ClientApp implements AutoCloseable {
                 handlePointerEvent(event, type, windowId);
             } else if (play != null) {
                 handleGameMouse(event, type);
+            } else if (modern != null && type == SDLEvents.SDL_EVENT_MOUSE_WHEEL && event.wheel().y() != 0f) {
+                modern.select(modern.selected() + (event.wheel().y() < 0 ? 1 : -1));
             }
         } else if (type == SDLEvents.SDL_EVENT_TEXT_INPUT && event.text().windowID() == windowId && !mouseCaptured) {
             String text = event.text().textString();
@@ -1828,7 +1940,7 @@ final class ClientApp implements AutoCloseable {
             }
             String chatStart = binding.equals(settings.get(ClientSettings.KEY_CHAT)) ? ""
                     : binding.equals(settings.get(ClientSettings.KEY_COMMAND)) ? "/" : null;
-            if (play != null && mouseCaptured && chatStart != null) {
+            if ((play != null || modern != null) && mouseCaptured && chatStart != null) {
                 ui.post(() -> {
                     menu.openChat(chatStart);
                     return kotlin.Unit.INSTANCE;
@@ -1839,6 +1951,14 @@ final class ClientApp implements AutoCloseable {
                     ClientSettings.KEY_HOTBAR_3, ClientSettings.KEY_HOTBAR_4, ClientSettings.KEY_HOTBAR_5,
                     ClientSettings.KEY_HOTBAR_6, ClientSettings.KEY_HOTBAR_7, ClientSettings.KEY_HOTBAR_8,
                     ClientSettings.KEY_HOTBAR_9};
+            if (modern != null && mouseCaptured) {
+                for (int slot = 0; slot < hotbar.length; slot++) {
+                    if (binding.equals(settings.get(hotbar[slot]))) {
+                        modern.select(slot);
+                        return;
+                    }
+                }
+            }
             if (play != null && mouseCaptured && plugins.getListensForKeys()) {
                 plugins.pressed(binding);
                 if (plugins.key(binding, System.currentTimeMillis())) {

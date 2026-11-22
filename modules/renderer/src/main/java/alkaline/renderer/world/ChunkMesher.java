@@ -236,6 +236,10 @@ public final class ChunkMesher {
         originX = sectionX * SIZE;
         originY = sectionY * SIZE;
         originZ = sectionZ * SIZE;
+        if (only < 0 && interiorAir(ids)) {
+            this.palette = null;
+            return empty(sectionX, sectionY, sectionZ);
+        }
         Arrays.fill(bucketWords, 0);
         cellCount = 0;
         try {
@@ -269,6 +273,29 @@ public final class ChunkMesher {
             this.light = null;
             this.biomes = null;
         }
+    }
+
+    /**
+     * The mesh of a section whose own cells are all air: no geometry whatever the halo holds (each quad belongs
+     * to a cell of its own section), and every face sees every other, so it never blocks the visibility walk.
+     */
+    public static ChunkMesh empty(int sectionX, int sectionY, int sectionZ) {
+        return new ChunkMesh(sectionX, sectionY, sectionZ, new int[0], new int[ChunkMesh.RANGES],
+                new int[ChunkMesh.RANGES], new short[0], ChunkMesh.ALL_CONNECTED);
+    }
+
+    private static boolean interiorAir(char[] ids) {
+        for (int z = 0; z < SIZE; z++) {
+            for (int y = 0; y < SIZE; y++) {
+                int row = BlockSource.index(0, y, z);
+                for (int x = 0; x < SIZE; x++) {
+                    if (ids[row + x] != 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     // ---- per-section preparation ----------------------------------------------------------------------------
@@ -1938,21 +1965,32 @@ public final class ChunkMesher {
         int axis = translucentDirection[0] >> 1;
         int shift = axis == 0 ? 0 : axis == 1 ? 4 : 8;
         int[] bucket = buckets[ChunkMesh.TRANSLUCENT_RANGE];
-        int[] sorted = new int[bucketWords[ChunkMesh.TRANSLUCENT_RANGE]];
-        int cursor = 0;
-        for (int side = 1; side >= 0; side--) {
-            for (int step = 0; step < SIZE; step++) {
-                int plane = side == 1 ? step : SIZE - 1 - step;
-                for (int quad = 0; quad < cellCount; quad++) {
-                    if ((translucentDirection[quad] & 1) == side && (cells[quad] >> shift & 15) == plane) {
-                        System.arraycopy(bucket, quad * ChunkMesh.INTS_PER_QUAD, sorted, cursor,
-                                ChunkMesh.INTS_PER_QUAD);
-                        cursor += ChunkMesh.INTS_PER_QUAD;
-                    }
-                }
-            }
+        // A counting sort over the 32 (side, plane) keys: one pass counts, one scatters each quad stably to its
+        // key's range. Key order is positive side ascending planes, then negative side descending planes.
+        int[] starts = translucentStarts;
+        Arrays.fill(starts, 0);
+        for (int quad = 0; quad < cellCount; quad++) {
+            starts[translucentKey(quad, shift) + 1]++;
         }
-        System.arraycopy(sorted, 0, bucket, 0, cursor);
+        for (int key = 0; key < TRANSLUCENT_KEYS; key++) {
+            starts[key + 1] += starts[key];
+        }
+        int[] sorted = new int[cellCount * ChunkMesh.INTS_PER_QUAD];
+        for (int quad = 0; quad < cellCount; quad++) {
+            int target = starts[translucentKey(quad, shift)]++;
+            System.arraycopy(bucket, quad * ChunkMesh.INTS_PER_QUAD, sorted, target * ChunkMesh.INTS_PER_QUAD,
+                    ChunkMesh.INTS_PER_QUAD);
+        }
+        System.arraycopy(sorted, 0, bucket, 0, sorted.length);
+    }
+
+    private static final int TRANSLUCENT_KEYS = 2 * SIZE;
+    private final int[] translucentStarts = new int[TRANSLUCENT_KEYS + 1];
+
+    /** The static order's key for one quad: 0..15 for the positive side by plane, 16..31 for the negative side. */
+    private int translucentKey(int quad, int shift) {
+        int plane = cells[quad] >> shift & 15;
+        return (translucentDirection[quad] & 1) == 1 ? plane : SIZE + (SIZE - 1 - plane);
     }
 
     // ---- buffers ------------------------------------------------------------------------------------------

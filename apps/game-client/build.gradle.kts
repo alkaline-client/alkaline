@@ -18,6 +18,8 @@ val alkalinePlatform = extra["alkalinePlatform"] as String
 dependencies {
     implementation(project(":modules:client"))
     implementation(project(":modules:game"))
+    implementation(project(":modules:version"))
+    implementation(project(":modules:protocol-modern"))
     implementation(project(":modules:platform"))
     implementation(project(":modules:renderer"))
     implementation(project(":modules:ui"))

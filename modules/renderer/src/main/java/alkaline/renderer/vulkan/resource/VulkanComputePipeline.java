@@ -56,7 +56,7 @@ public final class VulkanComputePipeline implements AutoCloseable {
                     .layout(createdLayout);
             info.stage().sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
                     .stage(VK_SHADER_STAGE_COMPUTE_BIT).module(module).pName(stack.UTF8("main"));
-            requireSuccess(vkCreateComputePipelines(device, VK_NULL_HANDLE, info, null, address),
+            requireSuccess(vkCreateComputePipelines(device, owner.pipelineCache(), info, null, address),
                     "vkCreateComputePipelines " + shader);
             pipeline = address.get(0);
             layout = createdLayout;

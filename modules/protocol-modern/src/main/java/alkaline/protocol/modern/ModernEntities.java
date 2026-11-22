@@ -1,7 +1,9 @@
 package alkaline.protocol.modern;
 
+import alkaline.game.net.PacketBuffer;
 import alkaline.version.EntityTable;
 
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Collections;
@@ -15,8 +17,9 @@ import java.util.UUID;
  * {@code LinearInterpolationHandler} and {@code SteppedInterpolationHandler}: a remote entity does not simulate on
  * the client, it only follows the server's updates, snapping or interpolating as its type says.
  *
- * <p>Game thread only: {@link ModernSession} applies the packets as its events drain, in order with pings, and the
- * game calls {@link #tick} once per client tick.
+ * <p>The {@code read*} methods decode a packet on the reader thread into an {@link Update}; {@link ModernSession}
+ * applies the updates on the game thread as its events drain, in order with pings, and the game calls
+ * {@link #tick} once per client tick. Everything but the readers is game thread only.
  */
 public final class ModernEntities {
     /** Entity data pose ids that change a player's box. */
@@ -45,6 +48,9 @@ public final class ModernEntities {
         private int flags;
         private int pose;
         private double scale = 1.0;
+        // LivingEntity.lerpHeadTo: the head turns toward the server's yaw over a few ticks
+        private float headTarget;
+        private int headSteps;
         // VecDeltaCodec's base: where the server's last full position put the entity
         private double baseX;
         private double baseY;
@@ -240,6 +246,10 @@ public final class ModernEntities {
             if (entity.interpolator != null) {
                 entity.interpolator.interpolate(entity);
             }
+            if (entity.headSteps > 0) {  // LivingEntity.aiStep after the interpolation
+                entity.headYaw = (float) rotLerp(1.0 / entity.headSteps, entity.headYaw, entity.headTarget);
+                entity.headSteps--;
+            }
         }
     }
 
@@ -316,7 +326,7 @@ public final class ModernEntities {
         double newY = ((relative & 2) != 0 ? entity.y : 0.0) + y;
         double newZ = ((relative & 4) != 0 ? entity.z : 0.0) + z;
         float newYaw = ((relative & 8) != 0 ? entity.yaw : 0.0F) + yaw;
-        float newPitch = ((relative & 16) != 0 ? entity.pitch : 0.0F) + pitch;
+        float newPitch = Math.clamp(((relative & 16) != 0 ? entity.pitch : 0.0F) + pitch, -90.0F, 90.0F);
         double dx = entity.x - newX;
         double dy = entity.y - newY;
         double dz = entity.z - newZ;
@@ -328,10 +338,12 @@ public final class ModernEntities {
         entity.onGround = onGround;
     }
 
+    /** Rotate Head: LivingEntity.lerpHeadTo(yaw, 3); other entities never step their head. */
     void headYaw(int id, float yaw) {
         Entity entity = byId.get(id);
-        if (entity != null) {
-            entity.headYaw = yaw;
+        if (entity != null && entity.facts != null && entity.facts.living()) {
+            entity.headTarget = yaw;
+            entity.headSteps = 3;
         }
     }
 
@@ -354,6 +366,218 @@ public final class ModernEntities {
         if (entity != null) {
             entity.scale = scale;
         }
+    }
+
+    // ---- packets (reader thread) --------------------------------------------------------------------------
+
+    /** A decoded entity packet, applied to the tracked entities on the game thread. */
+    interface Update {
+        void applyTo(ModernEntities entities);
+    }
+
+    /** Add Entity (26.3 {@code ClientboundAddEntityPacket}); the velocity and data int are read and dropped. */
+    record Added(int id, UUID uuid, int type, double x, double y, double z, float pitch, float yaw, float headYaw)
+            implements Update {
+        @Override
+        public void applyTo(ModernEntities entities) {
+            entities.add(id, uuid, type, x, y, z, pitch, yaw, headYaw);
+        }
+    }
+
+    /** Remove Entities. */
+    record Removed(int[] ids) implements Update {
+        @Override
+        public void applyTo(ModernEntities entities) {
+            for (int id : ids) {
+                entities.remove(id);
+            }
+        }
+    }
+
+    /** Set Entity Data: shared flags (index 0) and pose (index 6), -1 where the packet did not carry them. */
+    record Data(int id, int flags, int pose) implements Update {
+        @Override
+        public void applyTo(ModernEntities entities) {
+            entities.data(id, flags, pose);
+        }
+    }
+
+    static Added readAdd(PacketBuffer packet) throws IOException {
+        int id = packet.readVarInt();
+        UUID uuid = packet.readUuid();
+        int type = packet.readVarInt();
+        double x = packet.readDouble();
+        double y = packet.readDouble();
+        double z = packet.readDouble();
+        ModernSession.readLpVec3(packet);  // velocity: remote entities follow the server's positions
+        float pitch = unpackDegrees(packet.readByte());
+        float yaw = unpackDegrees(packet.readByte());
+        float headYaw = unpackDegrees(packet.readByte());
+        packet.readVarInt();  // type-specific data
+        return new Added(id, uuid, type, x, y, z, pitch, yaw, headYaw);
+    }
+
+    static Removed readRemove(PacketBuffer packet) throws IOException {
+        int count = ConfigurationPhase.count(packet);
+        int[] ids = new int[count];
+        for (int index = 0; index < count; index++) {
+            ids[index] = packet.readVarInt();
+        }
+        return new Removed(ids);
+    }
+
+    /**
+     * Move Entity Pos, PosRot or Rot (26.3 {@code ClientboundMoveEntityPacket}): position packets carry a
+     * properties var int (on ground bit 0, step count above it) and a {@code VecDelta}: three shorts when linear,
+     * otherwise per step a tick offset and three shorts.
+     */
+    static Update readMove(PacketBuffer packet, boolean hasPosition, boolean hasRotation) throws IOException {
+        int id = packet.readVarInt();
+        long[] deltas = null;
+        int[] offsets = null;
+        boolean onGround;
+        if (hasPosition) {
+            int properties = packet.readVarInt();
+            onGround = (properties & 1) != 0;
+            int steps = properties >>> 1;
+            if (steps <= 0) {
+                deltas = new long[] {packet.readShort(), packet.readShort(), packet.readShort()};
+            } else {
+                if (steps > packet.remaining() / 7) {
+                    throw new IOException("VecDelta with " + steps + " steps in " + packet.remaining() + " bytes.");
+                }
+                deltas = new long[steps * 3];
+                offsets = new int[steps];
+                for (int step = 0; step < steps; step++) {
+                    offsets[step] = packet.readVarInt();
+                    deltas[step * 3] = packet.readShort();
+                    deltas[step * 3 + 1] = packet.readShort();
+                    deltas[step * 3 + 2] = packet.readShort();
+                }
+            }
+        } else {
+            onGround = packet.readBoolean();
+        }
+        float yaw = hasRotation ? unpackDegrees(packet.readByte()) : 0.0F;
+        float pitch = hasRotation ? unpackDegrees(packet.readByte()) : 0.0F;
+        long[] path = deltas;
+        int[] ticks = offsets;
+        return entities -> entities.move(id, path, ticks, hasRotation, yaw, pitch, onGround);
+    }
+
+    /** Entity Position Sync: id, a {@code PositionPath} (type 0 linear vec3, 1 stepped list), yaw, pitch, ground. */
+    static Update readPositionSync(PacketBuffer packet) throws IOException {
+        int id = packet.readVarInt();
+        Path path;
+        int kind = packet.readVarInt();
+        if (kind == 1) {
+            int count = ConfigurationPhase.count(packet);
+            if (count == 0) {
+                throw new IOException("Stepped position path without steps.");
+            }
+            double[] steps = new double[count * 3];
+            int[] offsets = new int[count];
+            for (int step = 0; step < count; step++) {
+                steps[step * 3] = packet.readDouble();
+                steps[step * 3 + 1] = packet.readDouble();
+                steps[step * 3 + 2] = packet.readDouble();
+                offsets[step] = packet.readVarInt();
+            }
+            path = new Path(steps[count * 3 - 3], steps[count * 3 - 2], steps[count * 3 - 1], steps, offsets);
+        } else {  // ByIdMap.OutOfBoundsStrategy.ZERO: unknown types read as linear
+            path = Path.linear(packet.readDouble(), packet.readDouble(), packet.readDouble());
+        }
+        float yaw = packet.readFloat();
+        float pitch = packet.readFloat();
+        boolean onGround = packet.readBoolean();
+        return entities -> entities.sync(id, path, yaw, pitch, onGround);
+    }
+
+    /** Teleport Entity: id, {@code PositionMoveRotation} (position, velocity, yaw, pitch), relative flags, ground. */
+    static Update readTeleport(PacketBuffer packet) throws IOException {
+        int id = packet.readVarInt();
+        double x = packet.readDouble();
+        double y = packet.readDouble();
+        double z = packet.readDouble();
+        packet.readDouble();  // velocity: not simulated for remote entities
+        packet.readDouble();
+        packet.readDouble();
+        float yaw = packet.readFloat();
+        float pitch = packet.readFloat();
+        int relative = packet.readInt();
+        boolean onGround = packet.readBoolean();
+        return entities -> entities.teleport(id, x, y, z, yaw, pitch, relative, onGround);
+    }
+
+    static Update readHeadRotation(PacketBuffer packet) throws IOException {
+        int id = packet.readVarInt();
+        float yaw = unpackDegrees(packet.readByte());
+        return entities -> entities.headYaw(id, yaw);
+    }
+
+    // 26.3 EntityDataSerializers registration ids of the types that can precede the pose
+    private static final int DATA_BYTE = 0;
+    private static final int DATA_INT = 1;
+    private static final int DATA_LONG = 2;
+    private static final int DATA_FLOAT = 3;
+    private static final int DATA_STRING = 4;
+    private static final int DATA_COMPONENT = 5;
+    private static final int DATA_OPTIONAL_COMPONENT = 6;
+    private static final int DATA_BOOLEAN = 8;
+    private static final int DATA_POSE = 20;
+    private static final int DATA_END = 0xFF;
+
+    /**
+     * Set Entity Data (26.3 {@code SynchedEntityData.pack}): entries of index byte, serializer id and value, in
+     * index order, ended by 0xFF. Only {@code Entity}'s own indexes (0 to 6) are wanted, and their types are all
+     * simple, so reading stops at the first entry past the pose or of a type this reader does not skip; the rest
+     * of the frame is dropped with the packet.
+     */
+    static Data readData(PacketBuffer packet) throws IOException {
+        int id = packet.readVarInt();
+        int flags = -1;
+        int pose = -1;
+        while (true) {
+            int index = packet.readUnsignedByte();
+            if (index == DATA_END || index > 6) {
+                break;
+            }
+            int serializer = packet.readVarInt();
+            switch (serializer) {
+                case DATA_BYTE -> {
+                    int value = packet.readUnsignedByte();
+                    if (index == 0) {
+                        flags = value;
+                    }
+                }
+                case DATA_POSE -> {
+                    int value = packet.readVarInt();
+                    if (index == 6) {
+                        pose = value;
+                    }
+                }
+                case DATA_INT -> packet.readVarInt();
+                case DATA_LONG -> packet.readVarLong();
+                case DATA_FLOAT -> packet.readFloat();
+                case DATA_STRING -> packet.readString();
+                case DATA_COMPONENT -> packet.readUnnamedNbt();
+                case DATA_OPTIONAL_COMPONENT -> {
+                    if (packet.readBoolean()) {
+                        packet.readUnnamedNbt();
+                    }
+                }
+                case DATA_BOOLEAN -> packet.readBoolean();
+                default -> {
+                    return new Data(id, flags, pose);
+                }
+            }
+        }
+        return new Data(id, flags, pose);
+    }
+
+    /** Mth.unpackDegrees. */
+    static float unpackDegrees(byte packed) {
+        return packed * 360 / 256.0F;
     }
 
     /** VecDeltaCodec.decode for each step, chaining the base through a stepped path as vanilla does. */
@@ -388,6 +612,22 @@ public final class ModernEntities {
     /** One coordinate of VecDeltaCodec.decode: zero keeps the base exactly. */
     private static double decode(double base, long delta) {
         return delta == 0 ? base : (Math.round(base * 4096.0) + delta) / 4096.0;
+    }
+
+    /** Mth.rotLerp in double precision (LivingEntity.lerpHeadRotationStep). */
+    private static double rotLerp(double alpha, double from, double to) {
+        return from + alpha * wrapDegrees(to - from);
+    }
+
+    private static double wrapDegrees(double degrees) {
+        double wrapped = degrees % 360.0;
+        if (wrapped >= 180.0) {
+            wrapped -= 360.0;
+        }
+        if (wrapped < -180.0) {
+            wrapped += 360.0;
+        }
+        return wrapped;
     }
 
     /** Mth.rotLerp. */

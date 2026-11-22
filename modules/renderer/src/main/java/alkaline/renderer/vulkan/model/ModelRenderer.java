@@ -14,6 +14,8 @@ import alkaline.renderer.vulkan.resource.VulkanPipeline;
 import alkaline.renderer.vulkan.resource.VulkanRenderer;
 import alkaline.renderer.vulkan.resource.VulkanSampledImage;
 import alkaline.renderer.vulkan.resource.VulkanStaticBuffer;
+import it.unimi.dsi.fastutil.Hash;
+import it.unimi.dsi.fastutil.objects.Object2IntOpenCustomHashMap;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -72,6 +74,8 @@ public final class ModelRenderer implements AutoCloseable {
     private final float[] matrices = new float[CuboidModel.MAX_PARTS * PoseMath.FLOATS_PER_PART];
     private final List<GpuModel> models = new ArrayList<>();
     private final List<VulkanSampledImage> frameTextures = new ArrayList<>();
+    /** Identity lookup into {@link #frameTextures}; slots keep first-use order, so sort keys and groups match. */
+    private final Object2IntOpenCustomHashMap<VulkanSampledImage> frameTextureSlots = slotMap();
     /** Sort keys of this frame's instances, then (for the glint pass) of its glinted instances. */
     private final long[] sortKeys = new long[MAX_INSTANCES * 2];
     private final int[] instanceModel = new int[MAX_INSTANCES];
@@ -252,6 +256,7 @@ public final class ModelRenderer implements AutoCloseable {
         skeletonRow = -1;
         skeleton.clear();
         frameTextures.clear();
+        frameTextureSlots.clear();
         unlit = false;
     }
 
@@ -604,16 +609,35 @@ public final class ModelRenderer implements AutoCloseable {
 
     private int textureSlot(VulkanSampledImage texture) {
         Objects.requireNonNull(texture, "texture");
-        for (int index = 0; index < frameTextures.size(); index++) {
-            if (frameTextures.get(index) == texture) {
-                return index;
-            }
+        int slot = frameTextureSlots.getInt(texture);
+        if (slot >= 0) {
+            return slot;
         }
         if (frameTextures.size() == 0xFFFF) {
             throw new IllegalStateException("Too many distinct entity textures in one frame.");
         }
+        slot = frameTextures.size();
         frameTextures.add(texture);
-        return frameTextures.size() - 1;
+        frameTextureSlots.put(texture, slot);
+        return slot;
+    }
+
+    private static final Hash.Strategy<VulkanSampledImage> IDENTITY = new Hash.Strategy<>() {
+        @Override
+        public int hashCode(VulkanSampledImage image) {
+            return System.identityHashCode(image);
+        }
+
+        @Override
+        public boolean equals(VulkanSampledImage a, VulkanSampledImage b) {
+            return a == b;
+        }
+    };
+
+    private static Object2IntOpenCustomHashMap<VulkanSampledImage> slotMap() {
+        Object2IntOpenCustomHashMap<VulkanSampledImage> map = new Object2IntOpenCustomHashMap<>(64, IDENTITY);
+        map.defaultReturnValue(-1);
+        return map;
     }
 
     /** ARGB to the little-endian RGBA8 word that unpackUnorm4x8 reads as (r, g, b, a). */

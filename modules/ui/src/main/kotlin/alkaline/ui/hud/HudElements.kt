@@ -333,7 +333,12 @@ private fun Scoreboard(frame: HudFrame, options: ConfigSnapshot, preview: Boolea
                     Text(formatted(line.text, base), style = style, maxLines = 1)
                     if (numbers) {
                         Spacer(Modifier.width(12.dp))
-                        Text(line.score.toString(), style = style, color = Color(0xFFFF5555), maxLines = 1)
+                        val score = line.scoreText
+                        if (score == null) {
+                            Text(line.score.toString(), style = style, color = Color(0xFFFF5555), maxLines = 1)
+                        } else if (score.isNotEmpty()) {
+                            Text(formatted(score, base), style = style, maxLines = 1)
+                        }
                     }
                 }
             }

@@ -1,23 +1,26 @@
 package alkaline.protocol.modern;
 
+import alkaline.version.BlockTable;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The columns a 26.x server has sent for the current dimension. The session's reader thread writes it as chunk,
- * block and light packets arrive; other threads read it. Access is synchronized: this is the protocol's own
- * store until the version-neutral {@code ClientWorld} (decision 0029, phase 2) takes over, and nothing renders
+ * The columns a 26.x server has sent for the current dimension, with their block entities. The session applies
+ * chunk, block, block entity and light packets as its events drain; other threads may read it. Access is
+ * synchronized: this is the protocol's own store until the version-neutral {@code ClientWorld} (decision 0029, phase 2) takes over, and nothing renders
  * from it yet.
  */
 public final class ModernWorld {
     private final Long2ObjectOpenHashMap<ChunkColumn> columns = new Long2ObjectOpenHashMap<>();
+    private final BlockTable blocks;
     private int minSection;
     private int sections;
 
-    ModernWorld(int minSection, int sections) {
+    ModernWorld(int minSection, int sections, BlockTable blocks) {
         this.minSection = minSection;
         this.sections = sections;
+        this.blocks = blocks;
     }
 
     public synchronized int minY() {
@@ -68,6 +71,29 @@ public final class ModernWorld {
         return column == null ? -1 : column.biome(x & 15, y, z & 15);
     }
 
+    /** The block entity at a world position, or null (none there, or its column is not loaded). */
+    public synchronized ChunkColumn.BlockEntity blockEntity(int x, int y, int z) {
+        ChunkColumn column = columns.get(key(x >> 4, z >> 4));
+        return column == null ? null : column.blockEntity(x & 15, y, z & 15);
+    }
+
+    /**
+     * Block Entity Data: the block entity takes the server's tag (26.3 {@code handleBlockEntityData} loads it into
+     * the block entity of that type, so one of another type ignores it). Returns whether it was applied.
+     */
+    synchronized boolean updateBlockEntity(ChunkColumn.BlockEntity update) {
+        ChunkColumn column = columns.get(key(update.x() >> 4, update.z() >> 4));
+        if (column == null) {
+            return false;
+        }
+        ChunkColumn.BlockEntity current = column.blockEntity(update.x() & 15, update.y(), update.z() & 15);
+        if (current != null && current.type() != update.type()) {
+            return false;
+        }
+        column.putBlockEntity(update);
+        return true;
+    }
+
     /** Forgets every column and takes a new dimension's range (Login and Respawn). */
     synchronized void reset(int newMinSection, int newSections) {
         columns.clear();
@@ -88,6 +114,11 @@ public final class ModernWorld {
         ChunkColumn column = columns.get(key(x >> 4, z >> 4));
         if (column == null) {
             return false;
+        }
+        // LevelChunk.setBlockState: a different block drops the old block's entity
+        int old = column.state(x & 15, y, z & 15);
+        if (old != state && blocks.blockOfState(old) != blocks.blockOfState(state)) {
+            column.removeBlockEntity(x & 15, y, z & 15);
         }
         column.setState(x & 15, y, z & 15, state);
         return true;

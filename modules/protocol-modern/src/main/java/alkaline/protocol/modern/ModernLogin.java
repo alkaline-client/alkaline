@@ -127,6 +127,11 @@ public final class ModernLogin {
     static Profile readProfile(PacketBuffer packet) throws IOException {
         UUID uuid = packet.readUuid();
         String name = packet.readString();
+        return new Profile(uuid, name, readProperties(packet));
+    }
+
+    /** ByteBufCodecs.GAME_PROFILE_PROPERTIES: a bounded list of name, value and optional signature. */
+    static List<Property> readProperties(PacketBuffer packet) throws IOException {
         int count = packet.readVarInt();
         if (count < 0 || count > MAX_PROPERTIES) {
             throw new IOException("Profile has " + count + " properties.");
@@ -138,7 +143,7 @@ public final class ModernLogin {
             String signature = packet.readBoolean() ? packet.readString() : null;
             properties.add(new Property(key, value, signature));
         }
-        return new Profile(uuid, name, properties);
+        return properties;
     }
 
     /** Answers a cookie request from the session's store; an unknown key is answered with no payload. */

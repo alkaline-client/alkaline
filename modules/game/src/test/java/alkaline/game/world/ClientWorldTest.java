@@ -99,6 +99,138 @@ class ClientWorldTest {
         assertEquals(15, world.light(8, 2, 8) >> 4);
     }
 
+    @Test
+    void explosionClearsInOrderLikeSeparateChanges() throws Exception {
+        ClientWorld batched = airWorld(true);
+        ClientWorld separate = airWorld(true);
+        java.util.Random random = new java.util.Random(7);
+        for (ClientWorld world : new ClientWorld[] {batched, separate}) {
+            for (int x = 2; x < 14; x++) {
+                for (int z = 2; z < 14; z++) {
+                    world.setBlock(x, 12, z, 1 << 4);  // a roof
+                }
+            }
+            world.setBlock(8, 4, 8, 10 << 4);
+        }
+        int[] positions = new int[3 * 60];
+        for (int index = 0; index < positions.length; index += 3) {
+            positions[index] = 4 + random.nextInt(9);
+            positions[index + 1] = 3 + random.nextInt(11);  // roof, lava and plenty of air
+            positions[index + 2] = 4 + random.nextInt(9);
+        }
+        batched.clearBlocks(positions);
+        for (int index = 0; index < positions.length; index += 3) {
+            separate.setBlock(positions[index], positions[index + 1], positions[index + 2], 0);
+        }
+        for (int x = -4; x < 20; x++) {
+            for (int z = -4; z < 20; z++) {
+                assertEquals(separate.height(x, z, RULES), batched.height(x, z, RULES));
+                for (int y = 0; y < 16; y++) {
+                    assertEquals(separate.state(x, y, z), batched.state(x, y, z));
+                    assertEquals(separate.light(x, y, z), batched.light(x, y, z), x + "," + y + "," + z);
+                }
+            }
+        }
+    }
+
+    @Test
+    void heightsFollowEachChange() throws Exception {
+        ClientWorld world = airWorld(true);
+        java.util.function.IntPredicate stops = id -> id == 1 || id == 10;
+        java.util.Random random = new java.util.Random(11);
+        for (int step = 0; step < 400; step++) {
+            int x = random.nextInt(3);
+            int z = random.nextInt(3);
+            int y = random.nextInt(16);
+            int id = switch (random.nextInt(3)) {
+                case 0 -> 1;
+                case 1 -> 10;
+                default -> 0;
+            };
+            world.height(x, z, RULES);  // keep both caches warm, so each change carries them
+            world.precipitationHeight(x, z, stops);
+            world.setBlock(x, y, z, id << 4);
+            assertEquals(scan(world, x, z, value -> RULES.opacity(value) != 0), world.height(x, z, RULES));
+            assertEquals(scan(world, x, z, stops), world.precipitationHeight(x, z, stops));
+        }
+    }
+
+    private static java.util.Set<Long> drain(ClientWorld world, boolean blocksOnly) {
+        java.util.Set<Long> keys = new java.util.HashSet<>();
+        if (blocksOnly) {
+            world.drainBlockChanges(keys::add);
+        } else {
+            world.drainChanged(keys::add);
+        }
+        return keys;
+    }
+
+    /** Light that spreads into a neighbor re-meshes it, but only the changed section needs a chest scan. */
+    @Test
+    void lightOnlyChangesReachMeshesButNotBlockChanges() throws Exception {
+        ClientWorld world = airWorld(false);
+        drain(world, false);
+        drain(world, true);
+        world.setBlock(8, 8, 8, 10 << 4);
+        assertEquals(java.util.Set.of(ClientWorld.sectionKey(0, 0, 0)), drain(world, true));
+        java.util.Set<Long> meshes = drain(world, false);
+        assertTrue(meshes.contains(ClientWorld.sectionKey(-1, 0, 0)), "lit neighbor re-meshes");
+        assertTrue(meshes.contains(ClientWorld.sectionKey(0, 0, 1)), "lit neighbor re-meshes");
+        assertTrue(drain(world, true).isEmpty());
+        assertTrue(drain(world, false).isEmpty());
+    }
+
+    /**
+     * Relit sections mark only the neighbors whose two-block halo reaches a cell whose light changed (they used
+     * to mark all 26 around them): lava walled in by stone relights only its shell, well inside one section.
+     */
+    @Test
+    void relightingMarksOnlyNeighborsWhoseHaloReachesTheChangedCells() throws Exception {
+        assertEquals(java.util.Set.of(ClientWorld.sectionKey(0, 0, 0)), walledLava(8, 8, 8));
+        assertEquals(java.util.Set.of(ClientWorld.sectionKey(0, 0, 0)), walledLava(5, 4, 11));
+    }
+
+    /** The sections re-meshed after lava is placed at (x, y, z) inside a closed stone shell. */
+    private static java.util.Set<Long> walledLava(int x, int y, int z) throws Exception {
+        ClientWorld world = airWorld(false);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (dx != 0 || dy != 0 || dz != 0) {
+                        world.setBlock(x + dx, y + dy, z + dz, 1 << 4);
+                    }
+                }
+            }
+        }
+        drain(world, false);
+        world.setBlock(x, y, z, 10 << 4);
+        assertEquals(15, world.light(x, y, z) & 15);
+        assertEquals(0, world.light(x + 2, y, z) & 15);  // the shell holds the light in
+        return drain(world, false);
+    }
+
+    @Test
+    void absentSectionsAreKnownEmpty() throws Exception {
+        ClientWorld world = airWorld(true);
+        assertEquals(false, world.sectionAbsent(0, 0, 0));
+        assertEquals(false, world.sectionAbsent(-1, 0, 1));
+        assertTrue(world.sectionAbsent(0, 1, 0));  // never sent
+        assertTrue(world.sectionAbsent(2, 0, 0));  // unloaded column
+        assertTrue(world.sectionAbsent(0, -1, 0));
+        assertTrue(world.sectionAbsent(0, 16, 0));
+        world.setBlock(0, 20, 0, 1 << 4);  // a block set where no section was creates one
+        assertEquals(false, world.sectionAbsent(0, 1, 0));
+    }
+
+    private static int scan(ClientWorld world, int x, int z, java.util.function.IntPredicate stops) {
+        for (int y = 255; y >= 0; y--) {
+            if (stops.test(world.state(x, y, z) >> 4)) {
+                return y + 1;
+            }
+        }
+        return 0;
+    }
+
     private static byte[] biomes() {
         byte[] biomes = new byte[256];
         java.util.Arrays.fill(biomes, (byte) THE_END);

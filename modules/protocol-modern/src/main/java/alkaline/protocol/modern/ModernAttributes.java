@@ -25,6 +25,8 @@ public final class ModernAttributes {
 
     /** The sprint modifier: +30 % of the total, keyed {@code minecraft:sprinting}. */
     static final String SPRINTING = "sprinting";
+    /** An entity's size multiplier (26.3 {@code Attributes.SCALE}, 1.0 in 0.0625..16). */
+    public static final String SCALE = "scale";
 
     /** A modifier as the server sends it; operation 0 add value, 1 add multiplied base, 2 add multiplied total. */
     public record Modifier(String id, double amount, int operation) {
@@ -102,7 +104,23 @@ public final class ModernAttributes {
         speed.value = Double.NaN;
     }
 
+    /** The {@code scale} value one snapshot gives (another entity's box; movement does not track it). */
+    static double scale(Snapshot snapshot) {
+        Instance instance = new Instance();
+        instance.base = snapshot.base();
+        for (Modifier modifier : snapshot.modifiers()) {
+            instance.modifiers.put(modifier.id(), modifier);
+        }
+        return compute(instance, 0.0625, 16.0);
+    }
+
     private static double calculate(String attribute, Instance instance) {
+        Range range = RANGES.get(attribute);
+        return compute(instance, range.min, range.max);
+    }
+
+    /** AttributeInstance.calculateValue: additions, then multiplied-base, then multiplied-total, sanitized. */
+    private static double compute(Instance instance, double min, double max) {
         List<Modifier> modifiers = new ArrayList<>(instance.modifiers.values());
         double base = instance.base;
         for (Modifier modifier : modifiers) {
@@ -121,7 +139,6 @@ public final class ModernAttributes {
                 result *= 1.0 + modifier.amount();
             }
         }
-        Range range = RANGES.get(attribute);
-        return Double.isNaN(result) ? range.min : Math.clamp(result, range.min, range.max);
+        return Double.isNaN(result) ? min : Math.clamp(result, min, max);
     }
 }

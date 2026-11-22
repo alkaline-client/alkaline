@@ -279,7 +279,7 @@ public final class VulkanPipeline implements AutoCloseable {
                     .pColorBlendState(blending).pDynamicState(dynamic)
                     .layout(layout).renderPass(0L).subpass(0).basePipelineIndex(-1);
             LongBuffer address = stack.mallocLong(1);
-            requireSuccess(vkCreateGraphicsPipelines(device, 0L, info, null, address), "vkCreateGraphicsPipelines");
+            requireSuccess(vkCreateGraphicsPipelines(device, owner.pipelineCache(), info, null, address), "vkCreateGraphicsPipelines");
             return address.get(0);
         } finally {
             if (vertexModule != 0) {

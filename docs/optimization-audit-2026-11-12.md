@@ -11,6 +11,18 @@ Unfinished modern/26.3 functionality, upstream reference trees, and speculative 
 No implementation changes, builds, runtime benchmarks, GPU captures, or hardware qualification were performed.
 Operation counts and memory examples below are calculations from the source, not measured frame-time improvements.
 
+**Implementation status (2026-11-15).** Implemented in the working tree, with unit tests where noted; none is
+benchmarked, run in game, or checked against OpenGL captures yet:
+F02 (ordered batched block changes, identical-state skip, incremental height caches; equivalence test against
+separate changes), F03 (empty-section mesh without fill or lighting; tests for the empty mesh and absent
+sections), F04 (request tickets cancel departed jobs; superseded or departed meshes skip upload reservation),
+F07 (reachability and conservative frustum test before chest posing), F10 (test), F11 (picking only: distance
+prefilter before the ray test, randomized test against an unfiltered pick; no spatial index), F12, F13
+(per-text layout cache; obfuscated text stays live, tested), F14 (tests for memo reuse and invalidation), F15
+(test), F16 (boundary-difference window; randomized test against full recomputation). F04, F07, F12 and the
+F13 cache itself live in classes that need a Vulkan device and have no unit tests. Open: F01, F05, F06, F08,
+F09.
+
 Priority **A** means a strong first implementation candidate; **B** means a substantial opportunity in the named
 workload; **C** means a narrower algorithmic candidate to pursue when profiling shows that workload matters.
 These priorities describe expected value, not bug severity. All proposed implementations remain unbuilt.

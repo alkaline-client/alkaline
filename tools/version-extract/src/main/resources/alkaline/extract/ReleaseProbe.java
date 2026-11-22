@@ -55,6 +55,11 @@ public final class ReleaseProbe {
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        // 26.3 binds default components during a server resource reload, which a bare bootstrap never runs. Bind
+        // them as the data generator's RegistryComponentsReport computes them: against the vanilla world lookup.
+        BuiltInRegistries.DATA_COMPONENT_INITIALIZERS
+                .build(net.minecraft.data.registries.VanillaRegistries.createWorldLookup())
+                .forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
         new ReleaseProbe().run(Path.of(args[0]));
     }
 
@@ -345,8 +350,9 @@ public final class ReleaseProbe {
             }
             return switch (c.getSimpleName()) {
                 case "LivingEntity" -> "stepped";
-                case "AbstractBoat", "AbstractMinecart" -> "linear";
-                case "Entity", "Shulker" -> "none";
+                case "AbstractBoat", "AbstractMinecart", "ExperienceOrb", "FishingHook" -> "linear";
+                // Display starts linear over 0 steps (a snap) until its data sets an interpolation duration.
+                case "Entity", "Shulker", "Display" -> "none";
                 default -> throw new IllegalStateException(name + ": unknown interpolation owner " + c.getName());
             };
         }

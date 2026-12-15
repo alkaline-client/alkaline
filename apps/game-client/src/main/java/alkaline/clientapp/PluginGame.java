@@ -349,9 +349,9 @@ final class PluginGame implements PluginHost.GameBridge {
         String name = stack.id() < 256 ? Blocks189.name(stack.id()) : Items.name(stack.id());
         Map<Integer, Integer> enchantments = new LinkedHashMap<>();
         if (stack.tag() != null) {
-            alkaline.game.data.nbt.NBTTagList list = stack.tag().getTagList("ench", 10);
-            for (int index = 0; index < list.tagCount(); index++) {
-                alkaline.game.data.nbt.NBTTagCompound entry = list.getCompoundTagAt(index);
+            alkaline.game.data.nbt.NbtList list = stack.tag().getList("ench", 10);
+            for (int index = 0; index < list.size(); index++) {
+                alkaline.game.data.nbt.NbtCompound entry = list.getCompound(index);
                 enchantments.put((int) entry.getShort("id"), (int) entry.getShort("lvl"));
             }
         }

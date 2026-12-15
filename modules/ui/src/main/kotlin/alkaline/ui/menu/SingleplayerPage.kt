@@ -1,11 +1,17 @@
 package alkaline.ui.menu
 
 import alkaline.client.worlds.SavedWorld
+import alkaline.ui.foundation.EmptyState
+import alkaline.ui.foundation.PagePanelMaxHeight
+import alkaline.ui.foundation.PillField
+import alkaline.ui.foundation.PixelImage
+import alkaline.ui.foundation.argbBitmap
+import alkaline.ui.foundation.hoverColors
+import alkaline.ui.foundation.relativeTime
 import alkaline.ui.theme.AlkalineIcons
+import alkaline.ui.theme.AlkalineMotion
+import alkaline.ui.theme.AlkalineSpacing
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -16,8 +22,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,10 +31,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -48,9 +54,8 @@ import kotlinx.coroutines.future.await
 import java.util.Locale
 
 /**
- * Singleplayer: the player's own worlds as cards, newest first, with a search field once there are enough to
- * need one. Selecting a card fills the footer; Play is the page's one primary action. Worlds come from the
- * vanilla saves folder and open on the local server; New world creates a default survival world beside them.
+ * Singleplayer: saved worlds as cards, newest first, with a search field once there are enough to
+ * need one. Selecting a card populates the footer bar with Play as the primary action.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -71,11 +76,12 @@ internal fun SingleplayerPage(controller: MenuController) {
                     PillField(query, { query = it }, "Search worlds", AlkalineIcons.Search, Modifier.width(300.dp))
                     Spacer(Modifier.width(8.dp))
                 }
-                androidx.compose.material3.FilledTonalButton(onClick = {
-                    controller.playWorld(library.newWorldFolder("New World"), "New World")
-                }) {
+                FilledTonalButton(
+                    onClick = { controller.playWorld(library.newWorldFolder("New World"), "New World") },
+                    shapes = ButtonDefaults.shapes(),
+                ) {
                     Icon(AlkalineIcons.Add, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(AlkalineSpacing.sm))
                     Text("New world")
                 }
             }
@@ -92,28 +98,33 @@ internal fun SingleplayerPage(controller: MenuController) {
             val shown = remember(all, query) {
                 all?.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }
             }
+            val loadingTransition = AlkalineMotion.containerFade()
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 AnimatedContent(
                     targetState = shown == null,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    transitionSpec = { loadingTransition },
                     label = "worlds",
                 ) { loading ->
                     when {
                         loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             LoadingIndicator(Modifier.size(56.dp), color = MaterialTheme.colorScheme.primary)
                         }
-                        shown.isNullOrEmpty() -> EmptyWorlds(
-                            if (all.isNullOrEmpty()) "No worlds yet" else "No worlds match “${query.trim()}”",
-                            if (all.isNullOrEmpty()) "Worlds in ${library.savesFolder()} appear here." else "Try another name.",
+                        shown.isNullOrEmpty() -> EmptyState(
+                            icon = AlkalineIcons.Folder,
+                            title = if (all.isNullOrEmpty()) "No worlds yet" else "No worlds match “${query.trim()}”",
+                            body = if (all.isNullOrEmpty()) "Worlds in ${library.savesFolder()} appear here." else "Try another name.",
                         )
                         else -> LazyVerticalGrid(
                             columns = GridCells.Adaptive(280.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AlkalineSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(AlkalineSpacing.md),
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             items(shown, key = { it.id() }) { world ->
-                                WorldCard(world, world.id() == selectedId) {
+                                WorldCard(
+                                    world, world.id() == selectedId,
+                                    modifier = Modifier.animateItem(),
+                                ) {
                                     selectedId = if (selectedId == world.id()) null else world.id()
                                 }
                             }
@@ -159,18 +170,24 @@ private fun PlayBar(selected: SavedWorld?, play: (SavedWorld) -> Unit) {
 }
 
 @Composable
-private fun WorldCard(world: SavedWorld, selected: Boolean, onClick: () -> Unit) {
+private fun WorldCard(
+    world: SavedWorld,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val (container, content) = hoverColors(hovered, selected)
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(24.dp),
+        shape = MaterialTheme.shapes.large,
         color = container.value,
         contentColor = content.value,
         interactionSource = interaction,
+        modifier = modifier,
     ) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(AlkalineSpacing.md), verticalAlignment = Alignment.CenterVertically) {
             WorldIcon(world)
             Spacer(Modifier.width(14.dp))
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -188,7 +205,7 @@ private fun WorldCard(world: SavedWorld, selected: Boolean, onClick: () -> Unit)
 
 @Composable
 private fun WorldIcon(world: SavedWorld) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = MaterialTheme.shapes.medium
     val icon = world.icon()
     val bitmap = remember(world.folder(), icon) { icon?.let { argbBitmap(it, SavedWorld.ICON_SIZE, SavedWorld.ICON_SIZE) } }
     if (bitmap != null) {
@@ -199,20 +216,6 @@ private fun WorldIcon(world: SavedWorld) {
                 Icon(AlkalineIcons.Terrain, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
             }
         }
-    }
-}
-
-@Composable
-private fun EmptyWorlds(title: String, detail: String) {
-    Column(
-        Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(AlkalineIcons.Folder, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(12.dp))
-        Text(title, style = MaterialTheme.typography.titleMedium)
-        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

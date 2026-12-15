@@ -14,6 +14,7 @@ import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSubmitInfo;
 
+import static org.lwjgl.system.MemoryUtil.memAlloc;
 import static org.lwjgl.system.MemoryUtil.memAllocPointer;
 import static org.lwjgl.system.MemoryUtil.memFree;
 import static org.lwjgl.vulkan.VK10.VK_ACCESS_SHADER_READ_BIT;
@@ -213,6 +214,112 @@ final class VulkanUploader {
             staging.upload(0, payload);
             submitOneTime(command -> recordImageUpload(command, staging.nativeHandle(), destinationImage, width, height, layers,
                     mipLevels));
+        } finally {
+            release(staging);
+        }
+    }
+
+    /** Transitions all layers (mip 0) of a newly allocated array image to SHADER_READ_ONLY_OPTIMAL. */
+    void transitionEmptyArray(long destinationImage, int layers, boolean hostImage) {
+        if (hostImageCopy && hostImage) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                var transition = org.lwjgl.vulkan.VkHostImageLayoutTransitionInfo.calloc(1, stack);
+                transition.get(0).sType(org.lwjgl.vulkan.VK14.VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO)
+                        .image(destinationImage).oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
+                        .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                        .subresourceRange(range -> range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                                .baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(layers));
+                requireSuccess(org.lwjgl.vulkan.VK14.vkTransitionImageLayout(device, transition),
+                        "vkTransitionImageLayout");
+            }
+            return;
+        }
+        submitOneTime(command -> {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkImageMemoryBarrier.Buffer toShaderRead = VkImageMemoryBarrier.calloc(1, stack)
+                        .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
+                        .srcAccessMask(0).dstAccessMask(VK_ACCESS_SHADER_READ_BIT)
+                        .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .image(destinationImage).subresourceRange(range -> range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                                .baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(layers));
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        0, null, null, toShaderRead);
+            }
+        });
+    }
+
+    /** Replaces one layer (mip 0) of an array image already in SHADER_READ_ONLY_OPTIMAL. */
+    void uploadImageLayer(long destinationImage, int width, int height, int layer, boolean hostImage,
+                          ByteBuffer pixels) {
+        ByteBuffer payload = pixels.duplicate();
+        long expected = (long) width * height * 4L;
+        if (payload.remaining() != expected) {
+            throw new IllegalArgumentException("Layer upload size must match layer RGBA dimensions.");
+        }
+        if (hostImageCopy && hostImage) {
+            ByteBuffer direct = payload.isDirect() ? payload : memAlloc((int) expected);
+            try {
+                if (!payload.isDirect()) {
+                    direct.put(payload).flip();
+                }
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    var regions = org.lwjgl.vulkan.VkMemoryToImageCopy.calloc(1, stack);
+                    regions.get(0).sType(org.lwjgl.vulkan.VK14.VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY)
+                            .pHostPointer(org.lwjgl.system.MemoryUtil.memAddress(direct))
+                            .memoryRowLength(0).memoryImageHeight(0)
+                            .imageSubresource(subresource -> subresource.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                                    .mipLevel(0).baseArrayLayer(layer).layerCount(1))
+                            .imageOffset(origin -> origin.set(0, 0, 0))
+                            .imageExtent(extent -> extent.set(width, height, 1));
+                    var copy = org.lwjgl.vulkan.VkCopyMemoryToImageInfo.calloc(stack)
+                            .sType(org.lwjgl.vulkan.VK14.VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO)
+                            .dstImage(destinationImage).dstImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                            .pRegions(regions);
+                    requireSuccess(org.lwjgl.vulkan.VK14.vkCopyMemoryToImage(device, copy), "vkCopyMemoryToImage");
+                }
+            } finally {
+                if (!payload.isDirect()) {
+                    memFree(direct);
+                }
+            }
+            return;
+        }
+        VulkanBuffer staging = createStaging((int) expected);
+        try {
+            staging.upload(0, payload);
+            submitOneTime(command -> {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    VkImageMemoryBarrier.Buffer toTransfer = VkImageMemoryBarrier.calloc(1, stack)
+                            .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
+                            .srcAccessMask(VK_ACCESS_SHADER_READ_BIT).dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
+                            .oldLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                            .newLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .image(destinationImage).subresourceRange(range -> range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                                    .baseMipLevel(0).levelCount(1).baseArrayLayer(layer).layerCount(1));
+                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, toTransfer);
+                    VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
+                    copy.get(0).bufferOffset(0).bufferRowLength(0).bufferImageHeight(0)
+                            .imageSubresource(subresource -> subresource.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                                    .mipLevel(0).baseArrayLayer(layer).layerCount(1))
+                            .imageOffset(origin -> origin.set(0, 0, 0))
+                            .imageExtent(extent -> extent.set(width, height, 1));
+                    vkCmdCopyBufferToImage(command, staging.nativeHandle(), destinationImage,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copy);
+                    VkImageMemoryBarrier.Buffer toShaderRead = VkImageMemoryBarrier.calloc(1, stack)
+                            .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
+                            .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT).dstAccessMask(VK_ACCESS_SHADER_READ_BIT)
+                            .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                            .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .image(destinationImage).subresourceRange(range -> range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                                    .baseMipLevel(0).levelCount(1).baseArrayLayer(layer).layerCount(1));
+                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, null, null, toShaderRead);
+                }
+            });
         } finally {
             release(staging);
         }

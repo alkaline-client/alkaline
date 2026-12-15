@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-23 (wave 1: tasks 1A, 1E, 1D and 1B). Builds on decisions 0011 and 0012.
 
+> Amended 2026-11-10: Applies to the legacy family (1.8.9); see [decision 0029](0029-multi-version-1-8-9-and-26-3.md).
+
 As in 0012, every rule below was read from the **decompiled vanilla 1.8.9 client** (the MCP-mapped jar through
 Vineflower), and each piece was checked against Mojang's 1.8.9 server with `--input-script` and `--screenshot`.
 Task 1C (chest-like container screens) was not run: `Window.open` and `ContainerScreen` already covered every

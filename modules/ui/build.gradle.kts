@@ -9,6 +9,10 @@ kotlin {
     jvmToolchain(25)
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("stability_config.conf"))
+}
+
 // Alkaline's Material 3 Expressive interface: theme, menu pages, and settings UI. Rendering-host agnostic: the
 // same composables run in the in-game Vulkan host and the desktop preview app.
 dependencies {

@@ -104,6 +104,18 @@ public final class VanillaFont {
         return 0;
     }
 
+    /** "0123456789abcdefklmnor".indexOf(Character.toLowerCase(c)) for ASCII c, as a table (-1 for none). */
+    static final byte[] STYLE_CODES = new byte[128];
+
+    static {
+        java.util.Arrays.fill(STYLE_CODES, (byte) -1);
+        String codes = "0123456789abcdefklmnor";
+        for (int code = 0; code < codes.length(); code++) {
+            STYLE_CODES[codes.charAt(code)] = (byte) code;
+            STYLE_CODES[Character.toUpperCase(codes.charAt(code))] = (byte) code;
+        }
+    }
+
     /** FontRenderer.getStringWidth: styles take no room; bold adds a pixel per glyph. */
     public int width(String text) {
         int width = 0;
@@ -147,7 +159,10 @@ public final class VanillaFont {
         for (int index = 0; index < text.length(); index++) {
             char character = text.charAt(index);
             if (character == '§' && index + 1 < text.length()) {
-                int code = "0123456789abcdefklmnor".indexOf(Character.toLowerCase(text.charAt(index + 1)));
+                char next = text.charAt(index + 1);
+                // Outside ASCII a few letters still lower-case into a code (the Kelvin sign into k), as before.
+                int code = next < 128 ? STYLE_CODES[next]
+                        : "0123456789abcdefklmnor".indexOf(Character.toLowerCase(next));
                 if (code < 16) {
                     random = bold = strike = underline = italic = false;
                     color = (base & 0xFF000000) | COLORS[code < 0 ? 15 : code];

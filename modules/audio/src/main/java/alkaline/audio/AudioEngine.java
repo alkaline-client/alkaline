@@ -59,25 +59,31 @@ public final class AudioEngine implements AutoCloseable {
 
     static final int CLIP_VOICES = 28;
     static final int STREAM_VOICES = 4;
-    /** Decoded PCM kept in OpenAL buffers; the clips PvP plays most fit several times over. */
-    static final long CACHE_BYTES = 48L << 20;
+    /** Decoded PCM kept in OpenAL buffers; bounded to 16 MiB LRU. */
+    static final long CACHE_BYTES = 16L << 20;
     /** A request still waiting for its file after this long is dropped: a late footstep misleads. */
     private static final long STALE_NANOS = 250_000_000L;
     /** OpenAL Soft's mixing period is the device rate over this: 10 ms rather than its default 21 ms. */
     private static final int REFRESH_HZ = 100;
     private static final int STREAM_BUFFERS = 4;
     /** Events whose files are decoded as soon as the assets load, so their first play does not wait. */
-    private static final String[] WARM = {"step.", "dig.", "game.player.", "game.potion.", "random.", "gui."};
+    private static final String[] WARM = {
+        "step.", "dig.", "game.player.", "game.potion.", "random.", "gui.",
+        "block.", "entity.player.", "item.", "ui."
+    };
 
-    private sealed interface Command permits Play, StopKey, StopAll, Volume, Registry, Decoded, StreamOpened {
+    private sealed interface Command permits Play, StopKey, StopFiltered, StopAll, Volume, Registry, Decoded, StreamOpened {
     }
 
     /** A request; {@code key} names a record's jukebox (0 for none), {@code relative} is attenuation NONE. */
-    private record Play(String event, double x, double y, double z, float volume, float pitch, boolean relative,
-                        long key, long queued) implements Command {
+    private record Play(String event, SoundCategory category, double x, double y, double z, float volume, float pitch,
+                        float fixedRange, boolean relative, long key, long queued) implements Command {
     }
 
     private record StopKey(long key) implements Command {
+    }
+
+    private record StopFiltered(SoundCategory category, String event) implements Command {
     }
 
     private record StopAll() implements Command {
@@ -276,6 +282,7 @@ public final class AudioEngine implements AutoCloseable {
         /** A stream waits for the decoder thread to open its file; {@link #serial} tells stale opens apart. */
         boolean opening;
         long serial;
+        String event;
         SoundCategory category;
         float requestVolume;
         float entryVolume;
@@ -363,12 +370,21 @@ public final class AudioEngine implements AutoCloseable {
 
     /** Plays an event at a position (vanilla's linear attenuation). */
     public void play(String event, double x, double y, double z, float volume, float pitch) {
-        request(new Play(event, x, y, z, volume, pitch, false, 0L, System.nanoTime()));
+        request(new Play(event, null, x, y, z, volume, pitch, Float.NaN, false, 0L, System.nanoTime()));
+    }
+
+    /**
+     * Plays an event with an explicit category and optional fixed attenuation range (26.x {@code SoundSource} and
+     * {@code SoundEvent.fixedRange}; pass null category to read sounds.json and NaN range for volume-derived range).
+     */
+    public void play(String event, SoundCategory category, double x, double y, double z, float volume, float pitch,
+                     float fixedRange) {
+        request(new Play(event, category, x, y, z, volume, pitch, fixedRange, false, 0L, System.nanoTime()));
     }
 
     /** Plays an event at the listener without attenuation (PositionedSoundRecord.create: interface sounds). */
     public void playUi(String event, float volume, float pitch) {
-        request(new Play(event, 0, 0, 0, volume, pitch, true, 0L, System.nanoTime()));
+        request(new Play(event, null, 0, 0, 0, volume, pitch, Float.NaN, true, 0L, System.nanoTime()));
     }
 
     /**
@@ -377,12 +393,21 @@ public final class AudioEngine implements AutoCloseable {
      */
     public void playKeyed(long key, String event, double x, double y, double z, float volume, float pitch) {
         request(new StopKey(key));
-        request(new Play(event, x, y, z, volume, pitch, false, key, System.nanoTime()));
+        request(new Play(event, null, x, y, z, volume, pitch, Float.NaN, false, key, System.nanoTime()));
     }
 
     /** Stops what {@code key} plays. */
     public void stopKeyed(long key) {
         request(new StopKey(key));
+    }
+
+    /** Stops sounds matching {@code category} (null for any) and {@code event} (null for any). */
+    public void stop(SoundCategory category, String event) {
+        if (category == null && event == null) {
+            stopAll();
+        } else {
+            request(new StopFiltered(category, event));
+        }
     }
 
     /** Stops every sound (Minecraft.loadWorld does on each new world). */
@@ -479,13 +504,19 @@ public final class AudioEngine implements AutoCloseable {
         }
         try {
             while (running) {
+                updateListener();
                 for (Command command; running && (command = commands.poll()) != null; ) {
                     apply(command);
                 }
-                updateListener();
                 service();
                 boolean musicPlaying = serviceMusic();
-                LockSupport.parkNanos(anyStream() || musicPlaying ? 5_000_000L : 10_000_000L);
+                if (anyStream() || musicPlaying) {
+                    LockSupport.parkNanos(5_000_000L);
+                } else if (anyClip()) {
+                    LockSupport.parkNanos(10_000_000L);
+                } else if (commands.isEmpty()) {
+                    LockSupport.park();
+                }
             }
         } catch (RuntimeException failure) {
             System.err.println("Audio thread failed: " + failure);
@@ -584,6 +615,23 @@ public final class AudioEngine implements AutoCloseable {
                     clip.waiting.removeIf(waiting -> waiting.play().key() == stop.key());
                 }
             }
+            case StopFiltered stop -> {
+                for (Voice voice : clipVoices) {
+                    if (voice.busy && matchesStop(voice.category, voice.event, stop.category(), stop.event())) {
+                        stop(voice);
+                    }
+                }
+                for (Voice voice : streamVoices) {
+                    if (voice.busy && matchesStop(voice.category, voice.event, stop.category(), stop.event())) {
+                        stop(voice);
+                    }
+                }
+                for (Clip clip : clips.values()) {
+                    clip.waiting.removeIf(w -> matchesStop(
+                            w.play().category() != null ? w.play().category() : events.category(w.play().event()),
+                            w.play().event(), stop.category(), stop.event()));
+                }
+            }
             case StopAll ignored -> stopEverything();
             case Volume volume -> applyVolume(volume.category(), volume.value());
             case Registry registry -> {
@@ -621,11 +669,19 @@ public final class AudioEngine implements AutoCloseable {
             }
             return false;
         });
+        // Cap warmup so large packs do not decode more clips than half the PCM cache can retain.
+        long budgetBytes = CACHE_BYTES / 2;
+        long queuedEstimatedBytes = 0L;
         for (SoundEvents.Sound sound : files) {
             if (!sound.stream() && !clips.containsKey(sound.path())) {
+                if (queuedEstimatedBytes >= budgetBytes) {
+                    break;
+                }
                 Clip clip = new Clip(sound.path());
                 clips.put(sound.path(), clip);
                 decode(clip, false);
+                // Conservative ~64 KiB average PCM estimate per short SFX clip when uncompressed size is unknown.
+                queuedEstimatedBytes += 64L << 10;
             }
         }
     }
@@ -643,7 +699,7 @@ public final class AudioEngine implements AutoCloseable {
             }
             return;
         }
-        SoundCategory category = events.category(play.event());
+        SoundCategory category = play.category() != null ? play.category() : events.category(play.event());
         float gain = Attenuation.sourceGain(play.volume(), sound.volume(), categoryVolume(category));
         if (gain <= 0f) {
             return; // "volume was zero"
@@ -723,7 +779,9 @@ public final class AudioEngine implements AutoCloseable {
         long now = System.nanoTime();
         for (Waiting waiting : clip.waiting) {
             if (now - waiting.play().queued() <= STALE_NANOS) {
-                startClip(waiting.play(), waiting.sound(), events.category(waiting.play().event()), clip);
+                SoundCategory cat = waiting.play().category() != null
+                        ? waiting.play().category() : events.category(waiting.play().event());
+                startClip(waiting.play(), waiting.sound(), cat, clip);
             } else {
                 dropped++;
                 log(waiting.play(), waiting.sound(), "dropped: decoded too late");
@@ -753,9 +811,34 @@ public final class AudioEngine implements AutoCloseable {
         }
     }
 
+    private static boolean matchesStop(SoundCategory voiceCategory, String voiceEvent,
+                                       SoundCategory filterCategory, String filterEvent) {
+        if (filterCategory != null && voiceCategory != filterCategory) {
+            return false;
+        }
+        if (filterEvent != null && !sameEvent(voiceEvent, filterEvent)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean sameEvent(String a, String b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        String na = a.startsWith("minecraft:") ? a.substring("minecraft:".length()) : a;
+        String nb = b.startsWith("minecraft:") ? b.substring("minecraft:".length()) : b;
+        return na.equals(nb);
+    }
+
+    private static float effectiveRange(Play play) {
+        return !Float.isNaN(play.fixedRange()) && play.fixedRange() > 0f
+                ? play.fixedRange() : Attenuation.range(play.volume());
+    }
+
     private void startClip(Play play, SoundEvents.Sound sound, SoundCategory category, Clip clip) {
         float gain = Attenuation.sourceGain(play.volume(), sound.volume(), categoryVolume(category));
-        float range = Attenuation.range(play.volume());
+        float range = effectiveRange(play);
         float incoming = gain * distanceGain(play.relative(), play.x(), play.y(), play.z(), range);
         Voice voice = freeVoice(clipVoices);
         if (voice == null) {
@@ -787,6 +870,7 @@ public final class AudioEngine implements AutoCloseable {
     }
 
     private void configure(Voice voice, Play play, SoundCategory category, float entryVolume, float range) {
+        voice.event = play.event();
         voice.category = category;
         voice.requestVolume = play.volume();
         voice.entryVolume = entryVolume;
@@ -860,7 +944,7 @@ public final class AudioEngine implements AutoCloseable {
         voice.opening = true;
         voice.ended = false;
         voice.serial = startOrder;
-        configure(voice, play, category, sound.volume(), Attenuation.range(play.volume()));
+        configure(voice, play, category, sound.volume(), effectiveRange(play));
         AL10.alSourcef(voice.source, AL10.AL_PITCH, Attenuation.pitch(play.pitch(), sound.pitch()));
         Assets source = assets;
         int load = generation;
@@ -923,6 +1007,15 @@ public final class AudioEngine implements AutoCloseable {
 
     private boolean anyStream() {
         for (Voice voice : streamVoices) {
+            if (voice != null && voice.busy) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean anyClip() {
+        for (Voice voice : clipVoices) {
             if (voice != null && voice.busy) {
                 return true;
             }

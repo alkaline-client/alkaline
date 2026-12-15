@@ -63,6 +63,11 @@ class MapTest {
         store.apply(new ServerSession.MapData(7, 3, new int[0], 0, 0, 0, 0, null));
         assertArrayEquals(new int[0], data.icons());
         assertEquals(1, data.colors()[10 + 20 * 128]);
+        assertEquals(1, data.version());  // markers only: no pixel texture rebuild
+        store.apply(new ServerSession.MapData(7, 3, new int[0], 3, 2, 10, 20, patch));
+        assertEquals(1, data.version());  // the same bytes again
+        store.apply(new ServerSession.MapData(7, 3, new int[0], 1, 1, 0, 0, new byte[]{9}));
         assertEquals(2, data.version());
+        assertEquals(9, data.colors()[0]);
     }
 }

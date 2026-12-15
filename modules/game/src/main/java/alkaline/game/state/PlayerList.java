@@ -19,6 +19,11 @@ public final class PlayerList {
 
     private final Map<UUID, Player> players = new LinkedHashMap<>();
     private int version;
+    // sorted(): the last order, valid while neither this list nor that scoreboard changed
+    private List<Player> sortedMemo;
+    private int sortedVersion = -1;
+    private Scoreboard sortedBoard;
+    private int sortedBoardVersion = -1;
 
     public int version() {
         return version;
@@ -77,8 +82,21 @@ public final class PlayerList {
     /**
      * Players sorted as GuiPlayerTabOverlay's comparator does: spectators last, then by the registered name of their
      * team (players without one first), then by name; both comparisons are case-sensitive, as ComparisonChain's.
+     * The list is unmodifiable and reused until this list or the scoreboard changes.
      */
     public List<Player> sorted(Scoreboard scoreboard) {
+        int boardVersion = scoreboard == null ? 0 : scoreboard.version();
+        if (sortedMemo == null || sortedVersion != version || sortedBoard != scoreboard
+                || sortedBoardVersion != boardVersion) {
+            sortedMemo = List.copyOf(sort(scoreboard));
+            sortedVersion = version;
+            sortedBoard = scoreboard;
+            sortedBoardVersion = boardVersion;
+        }
+        return sortedMemo;
+    }
+
+    private List<Player> sort(Scoreboard scoreboard) {
         List<Player> sorted = new ArrayList<>(players.values());
         sorted.sort((a, b) -> {
             int spectator = Boolean.compare(a.gameMode() == 3, b.gameMode() == 3);

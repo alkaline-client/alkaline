@@ -9,6 +9,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.security.GeneralSecurityException;
+import java.util.Arrays;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -19,9 +20,10 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * One protocol-47 TCP connection: VarInt length framing, zlib compression above the server's threshold, and
- * AES/CFB8 encryption with the shared secret once login enables it. {@link #read} is called from one reader
- * thread and {@link #send} from any thread (sends are serialized).
+ * One Minecraft TCP connection, legacy or modern (both families frame packets alike): VarInt length framing,
+ * zlib compression above the server's threshold, and AES/CFB8 encryption with the shared secret once login
+ * enables it. {@link #read} is called from one reader thread and {@link #send} from any thread (sends are
+ * serialized).
  */
 public final class Connection implements AutoCloseable {
     /** Vanilla rejects packets longer than 2 MiB (2^21) before decompression framing; so does this. */
@@ -31,10 +33,17 @@ public final class Connection implements AutoCloseable {
     private final Socket socket;
     private InputStream in;
     private OutputStream out;
-    private int compressionThreshold = -1;
+    private int inboundCompressionThreshold = -1;
+    private int outboundCompressionThreshold = -1;
     private final Inflater inflater = new Inflater();
     private final Deflater deflater = new Deflater();
     private final Object sendLock = new Object();
+    /** Guarded by {@link #sendLock}. */
+    private final PacketBuffer sendBuffer = new PacketBuffer();
+    /** Guarded by {@link #sendLock}. */
+    private byte[] compressBuffer = new byte[256];
+    /** Reused by the single reader thread for compressed frames up to 64 KiB. */
+    private byte[] readScratch = new byte[4096];
     private volatile boolean closed;
 
     private Connection(Socket socket) throws IOException {
@@ -55,6 +64,12 @@ public final class Connection implements AutoCloseable {
         }
     }
 
+    /** Wraps an already connected socket (the accepting side of a local test server). */
+    public static Connection wrap(Socket socket) throws IOException {
+        socket.setTcpNoDelay(true);
+        return new Connection(socket);
+    }
+
     /** Sets how long a read may block before failing (0: forever). */
     public void readTimeout(int millis) throws IOException {
         socket.setSoTimeout(millis);
@@ -62,7 +77,33 @@ public final class Connection implements AutoCloseable {
 
     /** Packets of at least {@code threshold} bytes are compressed from now on; negative disables it. */
     public void compression(int threshold) {
-        compressionThreshold = threshold;
+        inboundCompressionThreshold = threshold;
+        outboundCompressionThreshold = threshold;
+    }
+
+    /** Enables inbound compression independently (protocol 778 apply_options). */
+    public void inboundCompression(int threshold) {
+        inboundCompressionThreshold = threshold;
+    }
+
+    /** Enables outbound compression independently (protocol 778 apply_options). */
+    public void outboundCompression(int threshold) {
+        synchronized (sendLock) {
+            outboundCompressionThreshold = threshold;
+        }
+    }
+
+    /** Encrypts inbound reads with the given initialized cipher, preserving already-buffered bytes. */
+    public void encryptInbound(Cipher decrypt) {
+        in = new BufferedInputStream(new CipherInputStream(in, decrypt), 1 << 16);
+    }
+
+    /** Encrypts outbound writes with the given initialized cipher after flushing pending unencrypted bytes. */
+    public void encryptOutbound(Cipher encrypt) throws IOException {
+        synchronized (sendLock) {
+            out.flush();
+            out = new BufferedOutputStream(new CipherOutputStream(socket.getOutputStream(), encrypt), 1 << 16);
+        }
     }
 
     /** Encrypts both directions with AES/CFB8, the shared secret serving as key and IV, from now on. */
@@ -75,7 +116,7 @@ public final class Connection implements AutoCloseable {
             encrypt.init(Cipher.ENCRYPT_MODE, key, new IvParameterSpec(sharedSecret));
             synchronized (sendLock) {
                 out.flush();
-                in = new BufferedInputStream(new CipherInputStream(socket.getInputStream(), decrypt), 1 << 16);
+                in = new BufferedInputStream(new CipherInputStream(in, decrypt), 1 << 16);
                 out = new BufferedOutputStream(new CipherOutputStream(socket.getOutputStream(), encrypt), 1 << 16);
             }
         } catch (GeneralSecurityException failure) {
@@ -85,35 +126,45 @@ public final class Connection implements AutoCloseable {
 
     /** Sends one packet: its id followed by the body. */
     public void send(int packetId, PacketBuffer body) throws IOException {
-        PacketBuffer packet = new PacketBuffer().writeVarInt(packetId);
-        byte[] payload = body == null ? new byte[0] : body.toByteArray();
-        packet.writeBytes(payload);
-        byte[] data = packet.toByteArray();
         synchronized (sendLock) {
-            if (compressionThreshold >= 0) {
-                if (data.length >= compressionThreshold) {
+            if (closed) {
+                throw new IOException("Connection closed");
+            }
+            // The id and body go into one reused buffer, and compression into another: no per-packet copies.
+            PacketBuffer packet = sendBuffer;
+            packet.clear();
+            packet.writeVarInt(packetId);
+            if (body != null) {
+                packet.writeBytes(body.array(), 0, body.size());
+            }
+            byte[] data = packet.array();
+            int length = packet.size();
+            if (outboundCompressionThreshold >= 0) {
+                if (length >= outboundCompressionThreshold) {
                     deflater.reset();
-                    deflater.setInput(data);
+                    deflater.setInput(data, 0, length);
                     deflater.finish();
-                    byte[] buffer = new byte[Math.max(64, data.length + 64)];
+                    if (compressBuffer.length < length + 64) {
+                        compressBuffer = new byte[length + 64];
+                    }
                     int compressed = 0;
                     while (!deflater.finished()) {
-                        if (compressed == buffer.length) {
-                            buffer = java.util.Arrays.copyOf(buffer, buffer.length * 2);
+                        if (compressed == compressBuffer.length) {
+                            compressBuffer = Arrays.copyOf(compressBuffer, compressBuffer.length * 2);
                         }
-                        compressed += deflater.deflate(buffer, compressed, buffer.length - compressed);
+                        compressed += deflater.deflate(compressBuffer, compressed, compressBuffer.length - compressed);
                     }
-                    writeVarInt(out, PacketBuffer.varIntSize(data.length) + compressed);
-                    writeVarInt(out, data.length);
-                    out.write(buffer, 0, compressed);
+                    writeVarInt(out, PacketBuffer.varIntSize(length) + compressed);
+                    writeVarInt(out, length);
+                    out.write(compressBuffer, 0, compressed);
                 } else {
-                    writeVarInt(out, data.length + 1);
+                    writeVarInt(out, length + 1);
                     writeVarInt(out, 0);
-                    out.write(data);
+                    out.write(data, 0, length);
                 }
             } else {
-                writeVarInt(out, data.length);
-                out.write(data);
+                writeVarInt(out, length);
+                out.write(data, 0, length);
             }
             out.flush();
         }
@@ -125,45 +176,83 @@ public final class Connection implements AutoCloseable {
         if (length <= 0 || length > MAX_FRAME) {
             throw new IOException("Bad packet length " + length);
         }
-        byte[] frame = new byte[length];
-        readFully(in, frame);
-        if (compressionThreshold < 0) {
+        if (inboundCompressionThreshold < 0) {
+            byte[] frame = new byte[length];
+            readFully(in, frame);
             return PacketBuffer.wrap(frame);
         }
-        PacketBuffer header = PacketBuffer.wrap(frame);
+        byte[] frame = length <= 65_536 ? ensureReadScratch(length) : new byte[length];
+        readFully(in, frame, 0, length);
+        PacketBuffer header = new PacketBuffer(frame, 0, length);
         int dataLength = header.readVarInt();
         int offset = length - header.remaining();
         if (dataLength == 0) {
-            return new PacketBuffer(frame, offset, length - offset);
+            return PacketBuffer.wrap(Arrays.copyOfRange(frame, offset, length));
         }
         if (dataLength < 0 || dataLength > MAX_UNCOMPRESSED) {
             throw new IOException("Bad uncompressed length " + dataLength);
         }
         byte[] data = new byte[dataLength];
-        inflater.reset();
-        inflater.setInput(frame, offset, length - offset);
-        try {
-            int produced = 0;
-            while (produced < dataLength) {
-                int count = inflater.inflate(data, produced, dataLength - produced);
-                if (count == 0 && (inflater.finished() || inflater.needsInput())) {
-                    break;
+        synchronized (inflater) {
+            if (closed) {
+                throw new IOException("Connection closed");
+            }
+            inflater.reset();
+            inflater.setInput(frame, offset, length - offset);
+            try {
+                int produced = 0;
+                while (produced < dataLength) {
+                    int count = inflater.inflate(data, produced, dataLength - produced);
+                    if (count == 0) {
+                        // With room left in the output, no progress means the stream ended early, needs more input
+                        // than the frame holds, or asks for a preset dictionary (which the protocol never uses).
+                        if (inflater.needsDictionary()) {
+                            throw new IOException("Compressed packet asks for a preset dictionary.");
+                        }
+                        break;
+                    }
+                    produced += count;
                 }
-                produced += count;
+                if (produced != dataLength) {
+                    throw new IOException("Packet inflated to " + produced + " of " + dataLength + " bytes.");
+                }
+            } catch (DataFormatException malformed) {
+                throw new IOException("Corrupt compressed packet: " + malformed.getMessage(), malformed);
             }
-            if (produced != dataLength) {
-                throw new IOException("Packet inflated to " + produced + " of " + dataLength + " bytes.");
-            }
-        } catch (DataFormatException malformed) {
-            throw new IOException("Corrupt compressed packet: " + malformed.getMessage(), malformed);
         }
         return PacketBuffer.wrap(data);
+    }
+
+    private byte[] ensureReadScratch(int length) {
+        if (readScratch.length < length) {
+            int next = Math.min(65_536, Math.max(length, readScratch.length * 2));
+            readScratch = new byte[next];
+        }
+        return readScratch;
+    }
+
+    private static void readFully(InputStream in, byte[] target, int off, int length) throws IOException {
+        int remaining = length;
+        int offset = off;
+        while (remaining > 0) {
+            int read = in.read(target, offset, remaining);
+            if (read < 0) {
+                throw new EOFException("Connection closed");
+            }
+            offset += read;
+            remaining -= read;
+        }
     }
 
     public boolean isClosed() {
         return closed;
     }
 
+    /**
+     * Closes the socket (which also wakes a blocked reader) and frees the zlib state. The inflater and deflater
+     * are ended under the locks their users hold, so a read or send racing a disconnect fails with an
+     * {@link IOException} rather than touching freed native memory.
+     */
     @Override
     public void close() {
         closed = true;
@@ -172,8 +261,12 @@ public final class Connection implements AutoCloseable {
         } catch (IOException ignored) {
             // Closing is best effort.
         }
-        inflater.end();
-        deflater.end();
+        synchronized (inflater) {
+            inflater.end();
+        }
+        synchronized (sendLock) {
+            deflater.end();
+        }
     }
 
     private static void writeVarInt(OutputStream out, int value) throws IOException {

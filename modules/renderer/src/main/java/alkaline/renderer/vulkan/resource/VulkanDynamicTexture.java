@@ -24,7 +24,6 @@ import static org.lwjgl.vulkan.VK10.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
 import static org.lwjgl.vulkan.VK10.vkCmdCopyBufferToImage;
-import static org.lwjgl.vulkan.VK10.vkDestroySampler;
 
 /**
  * BGRA8 texture whose whole contents can be replaced every frame without stalling: each frame slot owns a
@@ -38,10 +37,10 @@ public final class VulkanDynamicTexture extends VulkanSampledImage implements Au
     private final VulkanImage image;
     private final VulkanBuffer staging;
     private final ByteBuffer stagingBytes;
-    private final long sampler;
     private final int width;
     private final int height;
     private final int frameBytes;
+    private final int[] fullBand;
 
     VulkanDynamicTexture(VulkanRenderer owner, VkPhysicalDevice physicalDevice, VkDevice device,
                          VulkanTextureDescriptors descriptors, long descriptorSetLayout, VulkanUploader uploader,
@@ -57,7 +56,6 @@ public final class VulkanDynamicTexture extends VulkanSampledImage implements Au
         this.frameBytes = Math.multiplyExact(Math.multiplyExact(width, height), 4);
         VulkanImage createdImage = null;
         VulkanBuffer createdStaging = null;
-        long createdSampler = 0;
         VulkanTextureDescriptors.Allocation createdDescriptor = null;
         ByteBuffer zeros = null;
         try {
@@ -68,7 +66,7 @@ public final class VulkanDynamicTexture extends VulkanSampledImage implements Au
                     Math.multiplyExact((long) frameBytes, framesInFlight), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            createdSampler = VulkanImage.createSampler(device, linear, false);
+            long createdSampler = owner.sharedSampler(linear, false, 1);
             createdDescriptor = descriptors.allocate(descriptorSetLayout);
             writeDescriptor(device, createdDescriptor.descriptorSet(), createdSampler, createdImage.view());
             // Start transparent and shader-readable so a frame can sample before the first update arrives.
@@ -77,9 +75,6 @@ public final class VulkanDynamicTexture extends VulkanSampledImage implements Au
         } catch (RuntimeException | Error failure) {
             if (createdDescriptor != null) {
                 descriptors.free(createdDescriptor);
-            }
-            if (createdSampler != 0) {
-                vkDestroySampler(device, createdSampler, null);
             }
             if (createdStaging != null) {
                 createdStaging.close();
@@ -96,8 +91,8 @@ public final class VulkanDynamicTexture extends VulkanSampledImage implements Au
         image = createdImage;
         staging = createdStaging;
         stagingBytes = createdStaging.map();
-        sampler = createdSampler;
         descriptor = createdDescriptor;
+        fullBand = new int[]{0, height};
     }
 
     @Override
@@ -126,22 +121,96 @@ public final class VulkanDynamicTexture extends VulkanSampledImage implements Au
      * so callers pass every row that differs from the frame last recorded.
      */
     void record(VkCommandBuffer command, int frameIndex, ByteBuffer bgra, int[] bands) {
+        record(command, frameIndex, bgra, bands, null);
+    }
+
+    /**
+     * Records an update of only the given 2D dirty rectangles ({@code x0, y0, x1, y1} 4-tuples, end exclusive) when
+     * {@code rects} is non-null, falling back to row {@code bands} or the full frame otherwise.
+     */
+    void record(VkCommandBuffer command, int frameIndex, ByteBuffer bgra, int[] bands, int[] rects) {
         ensureResourceOpen();
         if (bgra.remaining() != frameBytes) {
             throw new IllegalArgumentException("Dynamic texture update must contain exactly one packed frame.");
         }
-        int[] rows = bands == null ? new int[]{0, height} : bands;
+        long srcBase = MemoryUtil.memAddress(bgra);
+        long dstBase = MemoryUtil.memAddress(stagingBytes) + (long) frameIndex * frameBytes;
+        long offset = (long) frameIndex * frameBytes;
+        long rowBytes = (long) width * 4L;
+        if (rects != null) {
+            if (rects.length == 0) {
+                return;
+            }
+            int regions = rects.length / 4;
+            if (regions == 0) {
+                return;
+            }
+            for (int r = 0; r < regions; r++) {
+                int x0 = Math.max(0, rects[r * 4]);
+                int y0 = Math.max(0, rects[r * 4 + 1]);
+                int x1 = Math.min(width, rects[r * 4 + 2]);
+                int y1 = Math.min(height, rects[r * 4 + 3]);
+                if (x1 <= x0 || y1 <= y0) {
+                    continue;
+                }
+                if (x0 == 0 && x1 == width) {
+                    long byteOff = y0 * rowBytes;
+                    MemoryUtil.memCopy(srcBase + byteOff, dstBase + byteOff, (y1 - y0) * rowBytes);
+                } else {
+                    long spanBytes = (long) (x1 - x0) * 4L;
+                    long xOff = (long) x0 * 4L;
+                    for (int y = y0; y < y1; y++) {
+                        long byteOff = y * rowBytes + xOff;
+                        MemoryUtil.memCopy(srcBase + byteOff, dstBase + byteOff, spanBytes);
+                    }
+                }
+            }
+            // The previous frame may still be sampling the image; the barrier orders that read before this write.
+            image.transition(command, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(regions, stack);
+                int used = 0;
+                for (int r = 0; r < regions; r++) {
+                    int x0 = Math.max(0, rects[r * 4]);
+                    int y0 = Math.max(0, rects[r * 4 + 1]);
+                    int x1 = Math.min(width, rects[r * 4 + 2]);
+                    int y1 = Math.min(height, rects[r * 4 + 3]);
+                    if (x1 <= x0 || y1 <= y0) {
+                        continue;
+                    }
+                    long byteOff = y0 * rowBytes + (long) x0 * 4L;
+                    copy.get(used++)
+                            .bufferOffset(offset + byteOff)
+                            .bufferRowLength(width)
+                            .bufferImageHeight(0)
+                            .imageSubresource(s -> s.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0)
+                                    .baseArrayLayer(0).layerCount(1))
+                            .imageOffset(o -> o.set(x0, y0, 0))
+                            .imageExtent(e -> e.set(x1 - x0, y1 - y0, 1));
+                }
+                if (used > 0) {
+                    copy.limit(used);
+                    vkCmdCopyBufferToImage(command, staging.nativeHandle(), image.image(),
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copy);
+                }
+            }
+            image.transition(command, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            return;
+        }
+        int[] rows = bands == null ? fullBand : bands;
         if (rows.length == 0) {
             return;
         }
-        long offset = (long) frameIndex * frameBytes;
-        long rowBytes = (long) width * 4;
         for (int band = 0; band + 1 < rows.length; band += 2) {
             int start = Math.max(0, rows[band]);
             int end = Math.min(height, rows[band + 1]);
             if (end > start) {
-                MemoryUtil.memCopy(MemoryUtil.memAddress(bgra) + start * rowBytes,
-                        MemoryUtil.memAddress(stagingBytes) + offset + start * rowBytes, (end - start) * rowBytes);
+                MemoryUtil.memCopy(srcBase + start * rowBytes,
+                        dstBase + start * rowBytes, (end - start) * rowBytes);
             }
         }
         // The previous frame may still be sampling the image; the barrier orders that read before this write.
@@ -191,14 +260,9 @@ public final class VulkanDynamicTexture extends VulkanSampledImage implements Au
         owner.closeSampled(this);
     }
 
-    void release() {
-        requestRelease();
-    }
-
     @Override
     void releaseNative() {
         descriptors.free(descriptor);
-        vkDestroySampler(device, sampler, null);
         staging.close();
         image.destroy(device);
     }

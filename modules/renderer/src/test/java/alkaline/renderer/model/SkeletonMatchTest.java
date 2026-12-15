@@ -84,4 +84,18 @@ class SkeletonMatchTest {
             assertArrayEquals(expected, actual, 0f, "part " + part);
         }
     }
+
+    @Test
+    void zeroRotationFastPathMatchesGeneralTransform() {
+        ModelPose still = new ModelPose(EntityModels.model(EntityModels.Kind.PLAYER));
+        ModelPose tiny = new ModelPose(EntityModels.model(EntityModels.Kind.PLAYER));
+        tiny.rotation[EntityModels.BODY * 3] = 1e-30f;
+        float[] root = LivingTransforms.root(2f, 65f, -3f, 42f, 1f, new float[16]);
+        int floats = still.model().partCount() * PoseMath.FLOATS_PER_PART;
+        float[] fast = new float[floats];
+        float[] general = new float[floats];
+        PoseMath.resolveAll(still, root, fast);
+        PoseMath.resolveAll(tiny, root, general);
+        assertArrayEquals(general, fast, 1e-6f);
+    }
 }

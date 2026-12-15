@@ -1,5 +1,6 @@
 package alkaline.clientapp;
 
+import alkaline.client.hardware.HardwareTuning;
 import alkaline.client.settings.ClientSettings;
 import alkaline.config.ConfigSnapshot;
 import alkaline.game.entity.Entity;
@@ -56,6 +57,11 @@ import java.util.function.Supplier;
  * entities, particles, rain and snow, translucent terrain, clouds above, then the hand after a depth clear.
  */
 final class GameView implements MenuBackground {
+    /**
+     * GPU occlusion culling of terrain sections (decision 0027): {@code -Dalkaline.occlusionCulling=true}. Off by
+     * default until it is measured to pay on target hardware; ignored where the device lacks support.
+     */
+    private static final boolean OCCLUSION_CULLING = Boolean.getBoolean("alkaline.occlusionCulling");
     static final String ID = "game";
     /** Chunk.getPrecipitationHeight's stop: a material that blocks movement, or a liquid. */
     private static final IntPredicate STOPS_PRECIPITATION = id ->
@@ -116,6 +122,7 @@ final class GameView implements MenuBackground {
     private int[] damageStage = new int[8];
     private SectionStreamer streamer;
     private ClientWorld streamed;
+    private HardwareTuning activeTuning;
     private Weather weather;
     private RainSource rainSource;
     /**
@@ -193,6 +200,7 @@ final class GameView implements MenuBackground {
                 .offscreen(SCENE_FORMAT).sampledImage(true).build());
         try {
             world = new WorldRenderer(renderer, textures, SCENE_FORMAT);
+            world.setOcclusionCulling(OCCLUSION_CULLING);
         } catch (RuntimeException | Error failure) {
             blit.close();
             throw failure;
@@ -620,8 +628,10 @@ final class GameView implements MenuBackground {
                 streamer.close();
                 world.close();
                 world = new WorldRenderer(renderer, assets, palette.textures(), SCENE_FORMAT);
+                world.setOcclusionCulling(OCCLUSION_CULLING);
             }
             streamer = new SectionStreamer(new Source(current), palette, world);
+            applyTuningToWorld();
             weather = new Weather(current);
             rainSource = new RainSource(current);
             particles.clear();
@@ -632,19 +642,63 @@ final class GameView implements MenuBackground {
         OverworldBackground.Settings options = options(config.get());
         streamer.update(Math.floorDiv((int) Math.floor(player.x), 16), Math.floorDiv((int) Math.floor(player.z), 16),
                 options.renderDistanceChunks(), options.ambientOcclusion(), options.leaves());
-        current.drainChanged(key -> {
-            streamer.invalidate(ClientWorld.sectionKeyX(key), ClientWorld.sectionKeyY(key), ClientWorld.sectionKeyZ(key));
-            chestTracker.changed(key);
-        });
+        current.drainChanged(key -> streamer.invalidate(ClientWorld.sectionKeyX(key), ClientWorld.sectionKeyY(key),
+                ClientWorld.sectionKeyZ(key)));
+        // Only sections whose own blocks changed can gain or lose chests: light and halo changes need no scan.
+        current.drainBlockChanges(chestTracker::changed);
         chestTracker.update(current);
         entities.chests(chestTracker.chests(), current::state);
         world.prepareUploads();
+        particleRenderer.reserve(particles, renderer.framesInFlight());
         entities.beforeFrame();
     }
 
     @Override
     public void render(VulkanFrame frame, VulkanRenderTarget scene, float partialTick) {
         renderScene(frame, scene, partialTick);
+    }
+
+    /** Applies dynamic runtime budgets and effect quality from the hardware profile tuner. */
+    void applyTuning(HardwareTuning tuning) {
+        if (tuning == null || tuning.equals(this.activeTuning)) {
+            return;
+        }
+        this.activeTuning = tuning;
+        applyTuningToWorld();
+    }
+
+    private void applyTuningToWorld() {
+        HardwareTuning tuning = this.activeTuning;
+        if (tuning == null) {
+            return;
+        }
+        if (streamer != null) {
+            streamer.setWorkerCount(tuning.meshWorkers());
+        }
+        if (world != null) {
+            world.setUploadBudgetBytes(tuning.uploadBudgetBytes());
+            world.setSortBudgetQuads(tuning.sortBudgetQuads());
+            world.setWeatherRange(tuning.weatherRange());
+            world.setOcclusionCulling(OCCLUSION_CULLING && tuning.occlusionCulling());
+        }
+        particles.limit(tuning.particleLimit());
+        entities.uploadCap(tuning.entityUploadCap());
+    }
+
+    int meshPending() {
+        return streamer != null ? streamer.pendingCount() : 0;
+    }
+
+    int visibleSections() {
+        return world != null ? world.visibleSections() : 0;
+    }
+
+    int pendingUploads() {
+        return world != null ? world.pendingUploads() : 0;
+    }
+
+    String geometryStats() {
+        return world != null ? world.geometryStats() : null;
     }
 
     @Override
@@ -747,6 +801,12 @@ final class GameView implements MenuBackground {
         }
         world.prepare(frame, sceneWidth, sceneHeight, eyeX, eyeY, eyeZ, forward,
                 (float) Math.toRadians(fov), reach + 96f, eyeTransform);
+        cameraPosition[0] = eyeX;
+        cameraPosition[1] = eyeY;
+        cameraPosition[2] = eyeZ;
+        if (particleSheet != null) {
+            particleRenderer.prepare(frame, particles, cameraPosition);
+        }
         if (publishProjection) {
             projection = new Projection(world.viewProjection().clone(), eyeX, eyeY, eyeZ);
         }
@@ -798,6 +858,7 @@ final class GameView implements MenuBackground {
         viewer.refresh();
         entities.shadows(values.get(ClientSettings.WORLD_ENTITY_SHADOWS), sky.dimension,
                 Sky.skylightSubtracted(worldTime, rain, thunder), feetX, feetY, feetZ);
+        entities.culling(world, play.vehicle());
         entities.render(frame, play.entities().all(), play.players(), entityLight, lightmap,
                 fog, hitColor, partialTick, eyeX, eyeY, eyeZ, world.viewProjection(), cameraYaw, cameraPitch,
                 perspective > 0 ? selfModel : null);
@@ -1208,6 +1269,11 @@ final class GameView implements MenuBackground {
         public void fill(int sectionX, int sectionY, int sectionZ, char[] ids, byte[] light) {
             world.copy(sectionX * 16 - HALO, sectionY * 16 - HALO, sectionZ * 16 - HALO, PADDED, PADDED, PADDED, ids,
                     light);
+        }
+
+        @Override
+        public boolean empty(int sectionX, int sectionY, int sectionZ) {
+            return world.sectionAbsent(sectionX, sectionY, sectionZ);
         }
 
         @Override

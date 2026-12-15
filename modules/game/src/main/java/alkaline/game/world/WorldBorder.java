@@ -45,7 +45,7 @@ public final class WorldBorder {
         this.clock = clock;
     }
 
-    /** Applies a World Border packet (S44PacketWorldBorder.func_179788_a). */
+    /** Applies a World Border packet (0x44) by its action. */
     public void apply(ServerSession.WorldBorder packet) {
         switch (packet.action()) {
             case 0 -> transition(packet.newDiameter());

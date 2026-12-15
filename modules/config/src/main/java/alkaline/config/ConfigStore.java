@@ -14,9 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -69,7 +68,7 @@ public final class ConfigStore implements AutoCloseable {
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
     private final List<SaveListener> saveListeners = new CopyOnWriteArrayList<>();
     private volatile SaveState saveState = SaveState.SAVED;
-    private final ScheduledExecutorService io;
+    private final ScheduledThreadPoolExecutor io;
     private final Object writeLock = new Object();
     private volatile ConfigSnapshot current;
     private volatile boolean readOnly;
@@ -81,11 +80,14 @@ public final class ConfigStore implements AutoCloseable {
         this.schema = Objects.requireNonNull(schema, "schema");
         this.file = Objects.requireNonNull(file, "file").toAbsolutePath();
         current = ConfigSnapshot.defaults(schema);
-        io = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, runnable -> {
             Thread thread = new Thread(runnable, "alkaline-config-io");
             thread.setDaemon(true);
             return thread;
         });
+        executor.setKeepAliveTime(10, TimeUnit.SECONDS);
+        executor.allowCoreThreadTimeOut(true);
+        io = executor;
     }
 
     public ConfigSchema schema() {

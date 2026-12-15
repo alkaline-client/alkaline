@@ -4,12 +4,22 @@ import alkaline.client.servers.ServerAddress
 import alkaline.client.servers.ServerEntry
 import alkaline.client.servers.ServerList
 import alkaline.client.servers.ServerStatus
+import alkaline.renderer.vulkan.ui.LocalUiPost
+import alkaline.ui.foundation.EmptyState
+import alkaline.ui.foundation.PagePanelMaxHeight
+import alkaline.ui.foundation.PillField
+import alkaline.ui.foundation.PixelImage
+import alkaline.ui.foundation.SegmentedToggleGroup
+import alkaline.ui.foundation.backdropAlpha
+import alkaline.ui.foundation.hoverColors
+import alkaline.ui.foundation.pngBitmap
 import alkaline.ui.theme.AlkalineIcons
+import alkaline.ui.theme.AlkalineMotion
+import alkaline.ui.theme.AlkalineSpacing
+import alkaline.ui.theme.tabular
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -21,26 +31,26 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroup
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -67,10 +77,8 @@ import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
 
 /**
- * Multiplayer. One field does three jobs vanilla splits across screens: it searches saved servers, and when
- * it holds an address that is not saved yet, a live card pings it (direct connect) with Save beside it. Saved
- * servers are cards with favicon, formatted MOTD, players and latency; the selected card opens its actions in
- * place (Join, reorder, edit, remove) instead of a row of buttons under the list.
+ * Multiplayer: one search/direct-connect bar above saved server cards. Unsaved addresses spawn a
+ * live direct-connect card; selecting a saved card reveals Join, reorder, edit, and remove in place.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -78,8 +86,9 @@ internal fun MultiplayerPage(controller: MenuController) {
     val services = controller.services
     val list = services.servers()
     var servers by remember { mutableStateOf(list.servers()) }
-    DisposableEffect(list) {
-        val listener = ServerList.Listener { servers = it }
+    val post = LocalUiPost.current
+    DisposableEffect(list, post) {
+        val listener = ServerList.Listener { next -> post { servers = next } }
         list.addListener(listener)
         servers = list.servers()
         onDispose { list.removeListener(listener) }
@@ -117,8 +126,12 @@ internal fun MultiplayerPage(controller: MenuController) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 BackHeader(controller, "Multiplayer")
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = { statuses.clear(); servers.forEach { ping(it.address()) }; direct?.let(::ping) }) {
-                    Icon(AlkalineIcons.Refresh, "Refresh")
+                FilledTonalIconButton(
+                    onClick = { statuses.clear(); servers.forEach { ping(it.address()) }; direct?.let(::ping) },
+                    shapes = IconButtonDefaults.shapes(),
+                    modifier = Modifier.size(AlkalineSpacing.touchTarget),
+                ) {
+                    Icon(AlkalineIcons.Refresh, "Refresh", Modifier.size(20.dp))
                 }
             }
             controller.playError?.let { reason ->
@@ -126,7 +139,7 @@ internal fun MultiplayerPage(controller: MenuController) {
                     "Disconnected from ${controller.playAddress}: $reason",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(bottom = 8.dp),
+                    modifier = Modifier.padding(bottom = AlkalineSpacing.sm),
                 )
             }
             PillField(
@@ -138,13 +151,17 @@ internal fun MultiplayerPage(controller: MenuController) {
                 onSubmit = { if (direct != null) { list.add(ServerEntry("", direct)); query = "" } },
             ) {
                 if (direct != null) {
-                    FilledTonalButton(onClick = { list.add(ServerEntry("", direct)); query = "" }) {
+                    FilledTonalButton(
+                        onClick = { list.add(ServerEntry("", direct)); query = "" },
+                        shapes = ButtonDefaults.shapes(),
+                    ) {
                         Icon(AlkalineIcons.Add, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Save")
                     }
                 }
             }
+            val swapTransition = AlkalineMotion.cardSwap()
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -155,43 +172,59 @@ internal fun MultiplayerPage(controller: MenuController) {
                         ServerCard(
                             entry = entry, status = statuses[direct], pinging = statuses.containsKey(direct) && statuses[direct] == null,
                             selected = true, unsaved = true,
+                            modifier = Modifier.animateItem(),
                             onClick = {},
                             actions = { ServerActions(entry, unsaved = true, list = list, onJoin = controller::join, onEdit = {}, onSaved = { query = "" }) },
                         )
                     }
                 }
                 items(shown, key = { "${it.name()}\u0000${it.address()}" }) { entry ->
-                    if (editing == entry) {
-                        EditCard(entry, onDone = { updated ->
-                            if (updated != null && updated != entry) {
-                                list.replace(entry, updated)
-                                if (updated.address() != entry.address()) ping(updated.address())
-                                selected = updated
-                            }
-                            editing = null
-                        })
-                    } else {
-                        ServerCard(
-                            entry = entry,
-                            status = statuses[entry.address()],
-                            pinging = statuses.containsKey(entry.address()) && statuses[entry.address()] == null,
-                            selected = selected == entry,
-                            unsaved = false,
-                            onClick = { selected = if (selected == entry) null else entry },
-                            actions = {
-                                ServerActions(entry, unsaved = false, list = list, onJoin = controller::join, onEdit = { editing = entry }, onSaved = {})
-                            },
-                        )
+                    AnimatedContent(
+                        targetState = editing == entry,
+                        transitionSpec = { swapTransition },
+                        modifier = Modifier.animateItem(),
+                        label = "server-card-swap",
+                    ) { isEditing ->
+                        if (isEditing) {
+                            EditCard(entry, onDone = { updated ->
+                                if (updated != null && updated != entry) {
+                                    list.replace(entry, updated)
+                                    if (updated.address() != entry.address()) ping(updated.address())
+                                    selected = updated
+                                }
+                                editing = null
+                            })
+                        } else {
+                            ServerCard(
+                                entry = entry,
+                                status = statuses[entry.address()],
+                                pinging = statuses.containsKey(entry.address()) && statuses[entry.address()] == null,
+                                selected = selected == entry,
+                                unsaved = false,
+                                onClick = { selected = if (selected == entry) null else entry },
+                                actions = {
+                                    ServerActions(entry, unsaved = false, list = list, onJoin = controller::join, onEdit = { editing = entry }, onSaved = {})
+                                },
+                            )
+                        }
                     }
                 }
                 if (shown.isEmpty() && direct == null) {
-                    item(key = "empty") { EmptyServers(trimmed.isNotEmpty()) }
+                    item(key = "empty") {
+                        EmptyState(
+                            icon = AlkalineIcons.Globe,
+                            title = if (trimmed.isNotEmpty()) "No saved server matches" else "No servers yet",
+                            body = "Type an address above, like play.example.net, to ping it and save it.",
+                            modifier = Modifier.fillMaxWidth().height(260.dp),
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ServerCard(
     entry: ServerEntry,
@@ -199,6 +232,7 @@ private fun ServerCard(
     pinging: Boolean,
     selected: Boolean,
     unsaved: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
     actions: @Composable () -> Unit,
 ) {
@@ -207,13 +241,13 @@ private fun ServerCard(
     val (container, content) = hoverColors(hovered && !selected, selected)
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(24.dp),
+        shape = MaterialTheme.shapes.large,
         color = container.value,
         contentColor = content.value,
         interactionSource = interaction,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(12.dp)) {
+        Column(Modifier.padding(AlkalineSpacing.md)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Favicon(status)
                 Spacer(Modifier.width(14.dp))
@@ -225,21 +259,29 @@ private fun ServerCard(
                             modifier = Modifier.weight(1f, fill = false),
                         )
                         if (unsaved) {
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(AlkalineSpacing.sm))
                             Tag("Not saved", MaterialTheme.colorScheme.tertiary)
                         }
-                        if (status != null && status.online && !status.compatible()) {
-                            Spacer(Modifier.width(8.dp))
+                        if (status != null && status.preview()) {
+                            Spacer(Modifier.width(AlkalineSpacing.sm))
+                            val label = if (status.protocol > 777) "Modern" else status.versionName().ifBlank { "Modern" }
+                            Tag(label, MaterialTheme.colorScheme.tertiary)
+                        } else if (status != null && status.online && !status.compatible()) {
+                            Spacer(Modifier.width(AlkalineSpacing.sm))
                             Tag(status.versionName().ifBlank { "Other version" }, MaterialTheme.colorScheme.error)
                         }
                     }
                     StatusLine(status, pinging, content.value, highlighted = hovered && !selected)
                 }
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(AlkalineSpacing.md))
                 Vitals(status, pinging, content.value)
             }
-            AnimatedVisibility(selected, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Box(Modifier.padding(top = 12.dp)) { actions() }
+            AnimatedVisibility(
+                selected,
+                enter = AlkalineMotion.expandVertically(),
+                exit = AlkalineMotion.shrinkVertically(),
+            ) {
+                Box(Modifier.padding(top = AlkalineSpacing.md)) { actions() }
             }
         }
     }
@@ -254,7 +296,7 @@ private fun StatusLine(status: ServerStatus?, pinging: Boolean, content: Color, 
         )
         !status.online() -> Text(
             "Can't reach the server · ${status.error()}", style = MaterialTheme.typography.bodySmall,
-            // Error red loses contrast on the bright hover container; the card's own text color keeps it legible.
+            // Error red loses contrast on the bright hover container; use the card content color instead.
             color = if (highlighted) content else scheme.error,
         )
         else -> {
@@ -279,20 +321,20 @@ private fun Vitals(status: ServerStatus?, pinging: Boolean, content: Color) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (status.latencyMillis() >= 0) "${status.latencyMillis()} ms" else "—",
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                style = MaterialTheme.typography.labelMedium.tabular(),
                 color = content.copy(alpha = 0.8f),
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(AlkalineSpacing.sm))
             SignalBars(status.latencyMillis())
         }
         Text(
             "${status.playersOnline()} / ${status.playersMax()}",
-            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+            style = MaterialTheme.typography.labelLargeEmphasized.tabular(),
         )
     }
 }
 
-/** Five bars like vanilla's thresholds: 150, 300, 600 and 1000 ms. */
+/** Five signal bars using vanilla's latency thresholds: 150, 300, 600, and 1000 ms. */
 @Composable
 private fun SignalBars(latency: Long) {
     val bars = when {
@@ -322,7 +364,7 @@ private fun SignalBars(latency: Long) {
 
 @Composable
 private fun Favicon(status: ServerStatus?) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = MaterialTheme.shapes.medium
     val bytes = status?.favicon()
     val bitmap = remember(bytes) { bytes?.let(::pngBitmap) }
     if (bitmap != null) {
@@ -338,12 +380,12 @@ private fun Favicon(status: ServerStatus?) {
 
 @Composable
 private fun Tag(text: String, color: Color) {
-    Surface(shape = RoundedCornerShape(8.dp), color = color.copy(alpha = 0.16f), contentColor = color) {
+    Surface(shape = MaterialTheme.shapes.extraSmall, color = color.copy(alpha = 0.16f), contentColor = color) {
         Text(text, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
     }
 }
 
-/** Join is the one primary action; saved servers add reorder, edit and remove, unsaved ones Save. */
+/** Join is the primary action; saved servers add reorder, edit, and remove; unsaved ones add Save. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ServerActions(
@@ -355,68 +397,94 @@ private fun ServerActions(
     onSaved: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Button(onClick = { onJoin(entry.address()) }) {
+        Button(onClick = { onJoin(entry.address()) }, shapes = ButtonDefaults.shapes()) {
             Icon(AlkalineIcons.Play, null, Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(AlkalineSpacing.sm))
             Text("Join")
         }
         Spacer(Modifier.weight(1f))
         if (unsaved) {
-            FilledTonalButton(onClick = { list.add(entry); onSaved() }) {
+            FilledTonalButton(onClick = { list.add(entry); onSaved() }, shapes = ButtonDefaults.shapes()) {
                 Icon(AlkalineIcons.Add, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Save")
             }
         } else {
-            IconButton(onClick = { list.move(entry, -1) }) { Icon(AlkalineIcons.ChevronUp, "Move up") }
-            IconButton(onClick = { list.move(entry, 1) }) { Icon(AlkalineIcons.ChevronDown, "Move down") }
-            IconButton(onClick = onEdit) { Icon(AlkalineIcons.Edit, "Edit") }
-            IconButton(onClick = { list.remove(entry) }) {
-                Icon(AlkalineIcons.Delete, "Remove", tint = MaterialTheme.colorScheme.error)
+            ButtonGroup(
+                overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) },
+                horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+            ) {
+                val actions = listOf(
+                    Triple(AlkalineIcons.ChevronUp, "Move up") { list.move(entry, -1) },
+                    Triple(AlkalineIcons.ChevronDown, "Move down") { list.move(entry, 1) },
+                    Triple(AlkalineIcons.Edit, "Edit", onEdit),
+                )
+                for (action in actions) {
+                    customItem(
+                        buttonGroupContent = {
+                            FilledTonalIconButton(
+                                onClick = action.third,
+                                shapes = IconButtonDefaults.shapes(),
+                                modifier = Modifier.size(AlkalineSpacing.touchTarget),
+                            ) { Icon(action.first, action.second, Modifier.size(18.dp)) }
+                        },
+                        menuContent = { state ->
+                            DropdownMenuItem(text = { Text(action.second) }, onClick = { action.third(); state.dismiss() })
+                        },
+                    )
+                }
+                customItem(
+                    buttonGroupContent = {
+                        FilledTonalIconButton(
+                            onClick = { list.remove(entry) },
+                            shapes = IconButtonDefaults.shapes(),
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                            modifier = Modifier.size(AlkalineSpacing.touchTarget),
+                        ) { Icon(AlkalineIcons.Delete, "Remove", Modifier.size(18.dp)) }
+                    },
+                    menuContent = { state ->
+                        DropdownMenuItem(text = { Text("Remove") }, onClick = { list.remove(entry); state.dismiss() })
+                    },
+                )
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun EditCard(entry: ServerEntry, onDone: (ServerEntry?) -> Unit) {
     var name by remember { mutableStateOf(entry.name()) }
     var address by remember { mutableStateOf(entry.address()) }
     var packs by remember { mutableStateOf(entry.packs()) }
     val valid = ServerAddress.isValid(address)
+    val scheme = MaterialTheme.colorScheme
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f),
+        shape = MaterialTheme.shapes.large,
+        color = scheme.surfaceContainerHigh.copy(alpha = backdropAlpha(0.86f)),
+        border = BorderStroke(1.dp, scheme.primary.copy(alpha = 0.45f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding(AlkalineSpacing.lg), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             PillField(name, { name = it }, "Name", AlkalineIcons.Edit, Modifier.fillMaxWidth())
-            PillField(address, { address = it }, "Address", AlkalineIcons.Globe, Modifier.fillMaxWidth(),
-                onSubmit = { if (valid) onDone(ServerEntry(name, address, packs)) })
+            PillField(
+                address, { address = it }, "Address", AlkalineIcons.Globe, Modifier.fillMaxWidth(),
+                onSubmit = { if (valid) onDone(ServerEntry(name, address, packs)) },
+            )
             PackChoice(packs) { packs = it }
             Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = { onDone(null) }) { Text("Cancel") }
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = { onDone(ServerEntry(name, address, packs)) }, enabled = valid) { Text("Save") }
+                TextButton(onClick = { onDone(null) }, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
+                Spacer(Modifier.width(AlkalineSpacing.sm))
+                Button(
+                    onClick = { onDone(ServerEntry(name, address, packs)) },
+                    enabled = valid,
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text("Save") }
             }
         }
-    }
-}
-
-@Composable
-private fun EmptyServers(searching: Boolean) {
-    Column(
-        Modifier.fillMaxWidth().height(260.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(AlkalineIcons.Globe, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(12.dp))
-        Text(if (searching) "No saved server matches" else "No servers yet", style = MaterialTheme.typography.titleMedium)
-        Text(
-            "Type an address above, like play.example.net, to ping it and save it.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
@@ -424,25 +492,18 @@ private fun EmptyServers(searching: Boolean) {
 private fun looksLikeAddress(text: String): Boolean =
     ServerAddress.isValid(text) && (text.contains('.') || text.contains(':') || text.equals("localhost", true))
 
-/** What the server's resource pack offers do: ask each time, use them, or decline them (vanilla's edit screen). */
+/** Server resource pack preference: ask each time, always use, or never use. */
 @Composable
 private fun PackChoice(packs: ServerEntry.Packs, onChange: (ServerEntry.Packs) -> Unit) {
-    val choices = listOf(ServerEntry.Packs.PROMPT to "Ask", ServerEntry.Packs.ENABLED to "Use", ServerEntry.Packs.DISABLED to "Never")
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(start = 4.dp)) {
+    val choices = remember {
+        listOf(
+            ServerEntry.Packs.PROMPT to "Ask",
+            ServerEntry.Packs.ENABLED to "Use",
+            ServerEntry.Packs.DISABLED to "Never",
+        )
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(start = AlkalineSpacing.xs)) {
         Text("Server resource packs", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        SingleChoiceSegmentedButtonRow {
-            for ((index, choice) in choices.withIndex()) {
-                SegmentedButton(
-                    selected = packs == choice.first,
-                    onClick = { onChange(choice.first) },
-                    shape = SegmentedButtonDefaults.itemShape(index, choices.size),
-                    colors = SegmentedButtonDefaults.colors(
-                        activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ),
-                    label = { Text(choice.second) },
-                )
-            }
-        }
+        SegmentedToggleGroup(choices, packs, onChange)
     }
 }

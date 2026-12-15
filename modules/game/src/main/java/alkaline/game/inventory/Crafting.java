@@ -1,6 +1,6 @@
 package alkaline.game.inventory;
 
-import alkaline.game.data.nbt.NBTTagCompound;
+import alkaline.game.data.nbt.NbtCompound;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -607,12 +607,12 @@ public final class Crafting {
         red = (int) (red * average / peak);
         green = (int) (green * average / peak);
         blue = (int) (blue * average / peak);
-        NBTTagCompound tag = armor.tag() == null ? new NBTTagCompound() : (NBTTagCompound) armor.tag().copy();
-        NBTTagCompound display = tag.getCompoundTag("display");
-        if (!tag.hasKey("display", 10)) {
-            tag.setTag("display", display);
+        NbtCompound tag = armor.tag() == null ? new NbtCompound() : armor.tag().copy();
+        NbtCompound display = tag.getCompound("display");
+        if (!tag.contains("display", 10)) {
+            tag.put("display", display);
         }
-        display.setInteger("color", (red << 16) + (green << 8) + blue);
+        display.putInt("color", (red << 16) + (green << 8) + blue);
         return new ItemStack(armor.id(), 1, armor.damage(), tag);
     }
 }

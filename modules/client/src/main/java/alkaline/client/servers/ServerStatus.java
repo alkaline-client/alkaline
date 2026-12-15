@@ -1,5 +1,7 @@
 package alkaline.client.servers;
 
+import alkaline.version.Family;
+import alkaline.version.VersionData;
 import java.util.List;
 
 /**
@@ -18,8 +20,16 @@ public record ServerStatus(boolean online, String error, long latencyMillis, Str
         return new ServerStatus(false, error, -1, "", -1, 0, 0, "", null, List.of());
     }
 
-    /** True when the server reports the same protocol as this client, so a join would be accepted. */
+    /** True when the server speaks a supported protocol (1.8.9 or any registered modern release). */
     public boolean compatible() {
-        return online && protocol == CLIENT_PROTOCOL;
+        return online && (protocol == CLIENT_PROTOCOL || VersionData.release(Family.MODERN, protocol) != null);
+    }
+
+    /**
+     * True when the server speaks a modern release the version store carries (26.3 on). Alkaline joins it as a
+     * preview: chat and the HUD only, with no world drawn, until 26.3 is playable (decision 0029).
+     */
+    public boolean preview() {
+        return online && VersionData.release(Family.MODERN, protocol) != null;
     }
 }

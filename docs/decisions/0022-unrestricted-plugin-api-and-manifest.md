@@ -3,6 +3,8 @@
 Status: accepted. Implemented 2026-10-31. Supersedes the capability model of
 [decision 0021](0021-page-morph-world-hand-off-notifications-and-plugins.md#plugins).
 
+> Amended 2026-11-10: Plugin ABI v2 in [decision 0029](0029-multi-version-1-8-9-and-26-3.md) replaces `minecraft: "1.8.9"` with a list of versions and numeric ids with names.
+
 ## Context
 
 Decision 0021 drafted a narrow plugin API, with:

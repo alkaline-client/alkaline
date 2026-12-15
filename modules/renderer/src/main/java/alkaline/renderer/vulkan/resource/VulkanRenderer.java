@@ -7,6 +7,7 @@ import alkaline.renderer.api.Renderer;
 import alkaline.renderer.image.ImageSampling;
 import alkaline.renderer.image.RgbaImage;
 import alkaline.renderer.texture.TexturedMeshData;
+import alkaline.renderer.vulkan.GpuInfo;
 import alkaline.renderer.vulkan.QueueFamilies;
 import alkaline.renderer.vulkan.SwapchainSelection;
 import alkaline.renderer.vulkan.VulkanApiSupport;
@@ -254,8 +255,18 @@ public final class VulkanRenderer implements Renderer {
     private final Set<VulkanSampledImage> sampledImages = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<VulkanStaticBuffer> staticBuffers = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<VulkanPipeline> pipelines = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<VulkanComputePipeline> computePipelines = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<VulkanTrackedResource> trackedResources = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final List<VulkanTrackedResource> releasingResources = new ArrayList<>();
+    private final java.util.Map<Integer, Long> samplerCache = new java.util.HashMap<>();
     private final FrameSlot[] frames = new FrameSlot[FRAMES_IN_FLIGHT];
+    /** The Vulkan format of {@link RenderTargetFormat#RGBA8_SRGB} targets and pipelines; see the constructor. */
+    private int sceneRgbaFormat = org.lwjgl.vulkan.VK10.VK_FORMAT_R8G8B8A8_SRGB;
+    /** Frame submissions so far; each slot remembers the number of its last one. */
+    private long submittedFrames;
+    private final long[] slotSubmission = new long[FRAMES_IN_FLIGHT];
+    /** Every frame submission up to this number has finished on the GPU (queue order: a fence covers earlier work). */
+    private long completedFrames;
     private VulkanDeviceContext context;
     private VulkanSwapchain swapchain;
     private VulkanGraphicsPipeline graphicsPipeline;
@@ -274,6 +285,7 @@ public final class VulkanRenderer implements Renderer {
     private boolean recreationFailed;
     private VulkanUploader uploader;
     private VulkanTextureDescriptors textureDescriptors;
+    private VulkanPipelineCache pipelineCache;
     private VulkanStreamBuffer stream;
     private VulkanFrame frame;
     private VulkanImage depthImage;
@@ -302,6 +314,30 @@ public final class VulkanRenderer implements Renderer {
     private final int[] slotMarkCount = new int[FRAMES_IN_FLIGHT];
     private final long[] gpuSectionNanos = new long[MAX_GPU_SECTIONS + 1];
     private long gpuSectionFrames;
+    private static final java.util.concurrent.atomic.AtomicInteger VK_ALLOC_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicLong VK_ALLOC_BYTES =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    static void recordVkMemoryAllocated(long bytes) {
+        VK_ALLOC_COUNT.incrementAndGet();
+        VK_ALLOC_BYTES.addAndGet(bytes);
+    }
+
+    static void recordVkMemoryFreed(long bytes) {
+        VK_ALLOC_COUNT.decrementAndGet();
+        VK_ALLOC_BYTES.addAndGet(-bytes);
+    }
+
+    /** Current live {@code vkAllocateMemory} allocation count across buffers and images. */
+    public static int vkMemoryAllocationCount() {
+        return VK_ALLOC_COUNT.get();
+    }
+
+    /** Current live {@code vkAllocateMemory} bytes across buffers and images. */
+    public static long vkMemoryAllocatedBytes() {
+        return VK_ALLOC_BYTES.get();
+    }
 
     public VulkanRenderer(SdlWindow window) {
         this(window, PresentMode.MAILBOX, false);
@@ -312,6 +348,15 @@ public final class VulkanRenderer implements Renderer {
      * @param validation  enables the Khronos validation layer when installed (instance-level, fixed for life)
      */
     public VulkanRenderer(SdlWindow window, PresentMode presentMode, boolean validation) {
+        this(window, presentMode, validation, null);
+    }
+
+    /**
+     * @param pipelineCacheFile where compiled pipelines persist between runs (loaded now, saved on close), or null
+     *                          to keep them for this run only
+     */
+    public VulkanRenderer(SdlWindow window, PresentMode presentMode, boolean validation,
+                          java.nio.file.Path pipelineCacheFile) {
         this.window = Objects.requireNonNull(window, "window");
         this.presentMode = Objects.requireNonNull(presentMode, "presentMode");
         ownerThread = Thread.currentThread();
@@ -319,6 +364,7 @@ public final class VulkanRenderer implements Renderer {
         try {
             allocateNativeBuffers();
             context = new VulkanDeviceContext(window, validation);
+            pipelineCache = VulkanPipelineCache.open(context.physicalDevice(), context.device(), pipelineCacheFile);
             for (int index = 0; index < FRAMES_IN_FLIGHT; index++) {
                 frames[index] = new FrameSlot(context.frames[index]);
             }
@@ -328,6 +374,13 @@ public final class VulkanRenderer implements Renderer {
                     context.graphicsFamily(), context.presentFamily(), presentMode,
                     context.swapchainMutableFormat(), context.presentWait());
             swapchain.create(currentWindowWidth(), currentWindowHeight());
+            // RGBA8 sRGB targets take the swapchain's channel order (decided once: targets and pipelines made
+            // later depend on it). Shaders see the same RGBA either way, and the B8G8R8A8 formats carry the same
+            // mandatory sampling, filtering, attachment and blending support; but with a BGRA swapchain (Mesa's
+            // Intel and AMD drivers offer no RGBA one) a scene in RGBA could never be drawn into the swapchain
+            // image itself, so every frame paid a full-screen copy of it.
+            sceneRgbaFormat = swapchain.format() == org.lwjgl.vulkan.VK10.VK_FORMAT_B8G8R8A8_SRGB && !Boolean.getBoolean("alkaline.scene.rgba")
+                    ? org.lwjgl.vulkan.VK10.VK_FORMAT_B8G8R8A8_SRGB : org.lwjgl.vulkan.VK10.VK_FORMAT_R8G8B8A8_SRGB;
             depthAspect = VulkanImage.depthBarrierAspect(context.depthFormat());
             createDepthImage();
             graphicsPipeline = new VulkanGraphicsPipeline(context.device());
@@ -389,6 +442,7 @@ public final class VulkanRenderer implements Renderer {
             return null;
         }
         requireSuccess(fenceStatus, "vkWaitForFences");
+        slotCompleted(currentFrame);
         completeTrackedFrame(currentFrame);
         readTimestamps(currentFrame);
         acquiredImage.put(0, 0);
@@ -480,7 +534,12 @@ public final class VulkanRenderer implements Renderer {
      * UNORM alias for gamma-space segments.
      */
     public boolean swapchainScene(RenderTargetFormat format) {
-        return swapchain != null && swapchain.format() == format.vulkanFormat() && swapchain.gammaView(0) != 0;
+        return swapchain != null && swapchain.format() == vulkanFormat(format) && swapchain.gammaView(0) != 0;
+    }
+
+    /** The Vulkan format this renderer creates targets and pipelines of {@code format} with. */
+    int vulkanFormat(RenderTargetFormat format) {
+        return format == RenderTargetFormat.RGBA8_SRGB ? sceneRgbaFormat : format.vulkanFormat();
     }
 
     int mainColorFormat() {
@@ -619,6 +678,23 @@ public final class VulkanRenderer implements Renderer {
         return createTexture(TextureData.array(layers, options), start);
     }
 
+    /** Creates an initially blank mutable 2D array texture whose individual layers update via {@link VulkanTexture#uploadLayer}. */
+    public VulkanTexture createMutableTextureArray(int width, int height, int layers, TextureOptions options) {
+        requireOwnerAndOpen();
+        requireOutsideFrame("Mutable texture arrays");
+        VulkanTexture texture = new VulkanTexture(this, context.physicalDevice(), context.device(), textureDescriptors,
+                graphicsPipeline.textureDescriptorSetLayout(), width, height, layers, options, uploader);
+        sampledImages.add(texture);
+        trackedResources.add(texture);
+        return texture;
+    }
+
+    void uploadTextureLayer(VulkanTexture texture, int layer, RgbaImage source) {
+        requireOwnerAndOpen();
+        requireOutsideFrame("Texture layer uploads");
+        texture.recordLayerUpload(layer, source);
+    }
+
     /**
      * Creates an immutable sampled texture from pixels prepared on any thread, outside frame recording. Only the
      * image, its upload and its descriptor are made here; decoding and mip generation belong to the caller.
@@ -644,6 +720,17 @@ public final class VulkanRenderer implements Renderer {
         return texture;
     }
 
+    long sharedSampler(boolean linear, boolean repeat, int mipLevels) {
+        int key = (linear ? 1 : 0) | (repeat ? 2 : 0) | (Math.max(1, mipLevels) << 2);
+        Long cached = samplerCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        long created = VulkanImage.createSampler(context.device(), linear, repeat, Math.max(1, mipLevels));
+        samplerCache.put(key, created);
+        return created;
+    }
+
     /** Creates a fixed-size offscreen color target that later passes can sample. */
     public VulkanRenderTarget createRenderTarget(int width, int height, RenderTargetFormat format, boolean linear,
                                                  boolean repeat) {
@@ -653,11 +740,17 @@ public final class VulkanRenderer implements Renderer {
     /** As above; with {@code depth}, passes into the target also get a private depth attachment. */
     public VulkanRenderTarget createRenderTarget(int width, int height, RenderTargetFormat format, boolean linear,
                                                  boolean repeat, boolean depth) {
+        return createRenderTarget(width, height, format, linear, repeat, depth, 1);
+    }
+
+    /** As above; with {@code mipLevels > 1}, the target supports {@link VulkanFrame#generateMipmaps}. */
+    public VulkanRenderTarget createRenderTarget(int width, int height, RenderTargetFormat format, boolean linear,
+                                                 boolean repeat, boolean depth, int mipLevels) {
         requireOwnerAndOpen();
         requireOutsideFrame("Render target creation");
         VulkanRenderTarget target = new VulkanRenderTarget(this, context.physicalDevice(), context.device(),
-                textureDescriptors, graphicsPipeline.textureDescriptorSetLayout(), width, height, format, linear,
-                repeat, depth ? context.depthFormat() : 0);
+                textureDescriptors, graphicsPipeline.textureDescriptorSetLayout(), width, height, format,
+                vulkanFormat(format), linear, repeat, depth ? context.depthFormat() : 0, mipLevels);
         sampledImages.add(target);
         trackedResources.add(target);
         return target;
@@ -758,15 +851,50 @@ public final class VulkanRenderer implements Renderer {
         }
     }
 
+    /** Frame-in-flight slots: {@link VulkanFrame#index()} runs from 0 to this minus one. */
+    public int framesInFlight() {
+        return FRAMES_IN_FLIGHT;
+    }
+
+    /** The pipeline cache every pipeline is created through. */
+    long pipelineCache() {
+        return pipelineCache == null ? 0L : pipelineCache.handle();
+    }
+
     /** Builds a pipeline for the main pass (color + depth) or an offscreen format named by the spec. */
     public VulkanPipeline createPipeline(PipelineSpec spec) {
         requireOwnerAndOpen();
         Objects.requireNonNull(spec, "spec");
         requireOutsideFrame("Pipeline creation");
         VulkanPipeline pipeline = new VulkanPipeline(this, context.device(), spec,
-                graphicsPipeline.textureDescriptorSetLayout(), swapchain.format(), context.depthFormat());
+                graphicsPipeline.textureDescriptorSetLayout(),
+                spec.offscreenFormat() == null ? 0 : vulkanFormat(spec.offscreenFormat()),
+                swapchain.format(), context.depthFormat());
         pipelines.add(pipeline);
         return pipeline;
+    }
+
+    /**
+     * Builds a compute pipeline from a packaged {@code .comp} shader that takes only push constants (its data comes
+     * through buffer device addresses). Call outside a frame.
+     */
+    public VulkanComputePipeline createComputePipeline(String shader, int pushConstantBytes) {
+        requireOwnerAndOpen();
+        Objects.requireNonNull(shader, "shader");
+        requireOutsideFrame("Pipeline creation");
+        VulkanComputePipeline pipeline = new VulkanComputePipeline(this, context.device(), shader, pushConstantBytes);
+        computePipelines.add(pipeline);
+        return pipeline;
+    }
+
+    void closeComputePipeline(VulkanComputePipeline pipeline) {
+        requireOwnerThread();
+        if (closed || !computePipelines.remove(pipeline)) {
+            return;
+        }
+        requireOutsideFrame("Pipeline destruction");
+        requireSuccess(vkDeviceWaitIdle(context.device()), "vkDeviceWaitIdle before pipeline destruction");
+        pipeline.destroy();
     }
 
     /**
@@ -823,10 +951,8 @@ public final class VulkanRenderer implements Renderer {
             return;
         }
         requireOutsideFrame("Static buffer release");
-        buffer.release();
-        if (buffer.isResourceReleased()) {
-            trackedResources.remove(buffer);
-        }
+        buffer.release(completedFrames);
+        finishRelease(buffer);
     }
 
     int depthAspect() {
@@ -1069,7 +1195,7 @@ public final class VulkanRenderer implements Renderer {
                 }
             }
             for (VulkanMesh mesh : meshes.toArray(VulkanMesh[]::new)) {
-                mesh.release();
+                mesh.release(Long.MAX_VALUE);
             }
             meshes.clear();
             for (OwnedBuffer buffer : buffers.toArray(OwnedBuffer[]::new)) {
@@ -1112,10 +1238,8 @@ public final class VulkanRenderer implements Renderer {
             throw new IllegalStateException("Cannot release a mesh during frame recording.");
         }
         meshes.remove(mesh);
-        mesh.release();
-        if (mesh.isResourceReleased()) {
-            trackedResources.remove(mesh);
-        }
+        mesh.release(completedFrames);
+        finishRelease(mesh);
     }
 
     void closeTexturedMesh(VulkanTexturedMesh mesh) {
@@ -1131,10 +1255,8 @@ public final class VulkanRenderer implements Renderer {
             throw new IllegalStateException("Cannot release a mesh during frame recording.");
         }
         texturedMeshes.remove(mesh);
-        mesh.release();
-        if (mesh.isResourceReleased()) {
-            trackedResources.remove(mesh);
-        }
+        mesh.release(completedFrames);
+        finishRelease(mesh);
     }
 
     void closeSampled(VulkanSampledImage image) {
@@ -1150,9 +1272,15 @@ public final class VulkanRenderer implements Renderer {
             throw new IllegalStateException("Cannot release an image during frame recording.");
         }
         sampledImages.remove(image);
-        image.requestRelease();
-        if (image.isResourceReleased()) {
-            trackedResources.remove(image);
+        image.requestRelease(completedFrames);
+        finishRelease(image);
+    }
+
+    private void finishRelease(VulkanTrackedResource resource) {
+        if (resource.isResourceReleased()) {
+            trackedResources.remove(resource);
+        } else {
+            releasingResources.add(resource);
         }
     }
 
@@ -1272,6 +1400,7 @@ public final class VulkanRenderer implements Renderer {
         requireSuccess(vkResetFences(context.device(), frame.fence), "vkResetFences");
         frame.signalSemaphores.put(0, swapchain.renderFinishedSemaphore(currentImage));
         requireSuccess(vkQueueSubmit(context.graphicsQueue(), frame.submitInfo, frame.fence), "vkQueueSubmit frame");
+        slotSubmission[currentFrame] = ++submittedFrames;
         if (capture != null) {
             deliverCapture(frame.fence, captureWidth, captureHeight, capture);
         }
@@ -1406,12 +1535,12 @@ public final class VulkanRenderer implements Renderer {
     }
 
     private void completeTrackedFrame(int frameIndex) {
-        // Iterates in place (releaseNative never touches these sets), so a frame copies no array.
-        for (java.util.Iterator<VulkanTrackedResource> iterator = trackedResources.iterator(); iterator.hasNext(); ) {
-            VulkanTrackedResource resource = iterator.next();
-            resource.frameCompleted(frameIndex);
+        for (int i = releasingResources.size() - 1; i >= 0; i--) {
+            VulkanTrackedResource resource = releasingResources.get(i);
+            resource.frameCompleted(completedFrames);
             if (resource.isResourceReleased()) {
-                iterator.remove();
+                releasingResources.remove(i);
+                trackedResources.remove(resource);
                 sampledImages.remove(resource);
                 staticBuffers.remove(resource);
                 meshes.remove(resource);
@@ -1441,9 +1570,19 @@ public final class VulkanRenderer implements Renderer {
                 hostImageCopy() ? " (host image copy)" : " (staging copy)");
     }
 
+    /** Whether fragment shaders may write storage buffers through buffer references (fragmentStoresAndAtomics). */
+    public boolean supportsFragmentStores() {
+        return context.fragmentStores();
+    }
+
     /** Whether pipelines may clamp depth ({@link PipelineSpec.Builder#depthClamp}). */
     public boolean depthClamp() {
         return context.depthClamp();
+    }
+
+    /** Hardware details and capability flags of the selected physical device. */
+    public GpuInfo gpuInfo() {
+        return context.gpuInfo();
     }
 
     /** Whether static textures upload through Vulkan 1.4 host image copy (no staging submit, no queue wait). */
@@ -1500,7 +1639,26 @@ public final class VulkanRenderer implements Renderer {
             return false;
         }
         requireSuccess(result, "vkWaitForFences");
+        slotCompleted(currentFrame);
         return true;
+    }
+
+    private void slotCompleted(int slot) {
+        completedFrames = Math.max(completedFrames, slotSubmission[slot]);
+    }
+
+    /**
+     * The number the next frame submission will carry. Anything a frame being recorded now (or any earlier frame)
+     * reads is safe to overwrite once {@link #completedFrames()} reaches this; frames that are acquired but never
+     * submitted (a minimized window, a failed acquire) do not advance either count.
+     */
+    public long nextFrameSubmission() {
+        return submittedFrames + 1;
+    }
+
+    /** Every frame submission up to this number has finished on the GPU. */
+    public long completedFrames() {
+        return completedFrames;
     }
 
     /**
@@ -1624,7 +1782,7 @@ public final class VulkanRenderer implements Renderer {
 
     private void trackResource(VulkanTrackedResource resource, int frameIndex) {
         trackedResources.add(resource);
-        resource.markFrameInFlight(frameIndex);
+        resource.markFrameSubmission(nextFrameSubmission());
     }
 
     private void allocateNativeBuffers() {
@@ -1651,14 +1809,28 @@ public final class VulkanRenderer implements Renderer {
                 resource.releaseAfterDeviceIdle();
             }
             trackedResources.clear();
+            releasingResources.clear();
             sampledImages.clear();
             staticBuffers.clear();
             meshes.clear();
             texturedMeshes.clear();
+            for (long sampler : samplerCache.values()) {
+                org.lwjgl.vulkan.VK10.vkDestroySampler(context.device(), sampler, null);
+            }
+            samplerCache.clear();
             for (VulkanPipeline pipeline : pipelines) {
                 pipeline.destroy();
             }
             pipelines.clear();
+            for (VulkanComputePipeline pipeline : computePipelines) {
+                pipeline.destroy();
+            }
+            computePipelines.clear();
+        }
+        if (pipelineCache != null) {
+            pipelineCache.save();
+            pipelineCache.close();
+            pipelineCache = null;
         }
         if (stream != null) {
             stream.close();

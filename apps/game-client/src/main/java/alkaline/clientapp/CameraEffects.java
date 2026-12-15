@@ -31,18 +31,24 @@ final class CameraEffects {
      * @param zoomFactor magnification while the zoom key is held, or 1
      */
     void tick(LocalPlayer player, float zoomFactor, boolean smoothZoom, int nauseaTicks) {
+        tick(player.flying, player.walkSpeed, player.groundSpeed(), player.usingItem && player.itemInUse == 261,
+                player.itemUseTicks, zoomFactor, smoothZoom, nauseaTicks);
+    }
+
+    /** Version-neutral tick for both 1.8.9 and modern sessions. */
+    void tick(boolean flying, float walkSpeed, double groundSpeed, boolean drawingBow, int bowUseTicks,
+              float zoomFactor, boolean smoothZoom, int nauseaTicks) {
         ticks++;
         previousFovModifier = fovModifier;
         // EntityPlayerSP.getFovModifier: flying 1.1x, the movement speed (Speed, Slowness and sprinting included)
         // over the walk speed averaged with 1, and a drawn bow narrowing it by up to 15%.
-        float target = player.flying ? 1.1f : 1f;
-        float walk = player.walkSpeed;
-        target = (float) (target * ((player.groundSpeed() / walk + 1.0) / 2.0));
-        if (walk == 0f || Float.isNaN(target) || Float.isInfinite(target)) {
+        float target = flying ? 1.1f : 1f;
+        target = (float) (target * ((groundSpeed / walkSpeed + 1.0) / 2.0));
+        if (walkSpeed == 0f || Float.isNaN(target) || Float.isInfinite(target)) {
             target = 1f;
         }
-        if (player.usingItem && player.itemInUse == 261) {
-            float drawn = player.itemUseTicks / 20f;
+        if (drawingBow) {
+            float drawn = bowUseTicks / 20f;
             drawn = drawn > 1f ? 1f : drawn * drawn;
             target *= 1f - drawn * 0.15f;
         }
@@ -80,19 +86,30 @@ final class CameraEffects {
      * multiply); {@link #hand()} holds the hand's.
      */
     float[] update(LocalPlayer player, ClientSettings.ViewBobbing bobbing, boolean hurtShake, float partialTick) {
+        return update(player.hurtTime, 0f, player.previousDistanceWalked, player.distanceWalked,
+                player.previousCameraYaw, player.cameraYaw, player.previousCameraPitch, player.cameraPitch,
+                bobbing, hurtShake, partialTick);
+    }
+
+    /** Version-neutral eye and hand transforms for both 1.8.9 and modern sessions. */
+    float[] update(int hurtTime, float hurtYaw, float previousDistanceWalked, float distanceWalked,
+                   float previousCameraYaw, float cameraYaw, float previousCameraPitch, float cameraPitch,
+                   ClientSettings.ViewBobbing bobbing, boolean hurtShake, float partialTick) {
         Mat4.identity(world);
         Mat4.identity(hand);
         boolean any = false;
         if (hurtShake) {
-            any |= hurt(player, partialTick, world);
-            hurt(player, partialTick, hand);
+            any |= hurt(hurtTime, hurtYaw, partialTick, world);
+            hurt(hurtTime, hurtYaw, partialTick, hand);
         }
         if (bobbing != ClientSettings.ViewBobbing.OFF) {
             if (bobbing == ClientSettings.ViewBobbing.FULL) {
-                bob(player, partialTick, world);
+                bob(previousDistanceWalked, distanceWalked, previousCameraYaw, cameraYaw,
+                        previousCameraPitch, cameraPitch, partialTick, world);
                 any = true;
             }
-            bob(player, partialTick, hand);
+            bob(previousDistanceWalked, distanceWalked, previousCameraYaw, cameraYaw,
+                    previousCameraPitch, cameraPitch, partialTick, hand);
         }
         any |= distort(partialTick, world);
         return any ? world : null;
@@ -102,16 +119,21 @@ final class CameraEffects {
         return hand;
     }
 
-    /** hurtCameraEffect: a roll of up to 14 degrees, sin((t / 10)^4 * pi) over the 10 hurt ticks. */
-    private static boolean hurt(LocalPlayer player, float partialTick, float[] out) {
-        float time = player.hurtTime - partialTick;
+    /** hurtCameraEffect: a roll of up to 14 degrees, sin((t / 10)^4 * pi) over the 10 hurt ticks, oriented by hurtYaw. */
+    private static boolean hurt(int hurtTime, float hurtYaw, float partialTick, float[] out) {
+        float time = hurtTime - partialTick;
         if (time < 0f) {
             return false;
         }
         time /= 10f;
         time = (float) Math.sin(Math.pow(time, 4) * Math.PI);
-        // The server never tells the client where an attack came from (attackedAtYaw stays 0).
+        if (hurtYaw != 0f) {
+            Mat4.rotate(out, (float) Math.toRadians(-hurtYaw), 0f, 1f, 0f, out);
+        }
         Mat4.rotate(out, (float) Math.toRadians(-time * 14f), 0f, 0f, 1f, out);
+        if (hurtYaw != 0f) {
+            Mat4.rotate(out, (float) Math.toRadians(hurtYaw), 0f, 1f, 0f, out);
+        }
         return true;
     }
 
@@ -136,11 +158,14 @@ final class CameraEffects {
     }
 
     /** setupViewBobbing. */
-    private static void bob(LocalPlayer player, float partialTick, float[] out) {
-        float step = player.distanceWalked - player.previousDistanceWalked;
-        float phase = -(player.distanceWalked + step * partialTick);
-        float yaw = player.previousCameraYaw + (player.cameraYaw - player.previousCameraYaw) * partialTick;
-        float pitch = player.previousCameraPitch + (player.cameraPitch - player.previousCameraPitch) * partialTick;
+    private static void bob(float previousDistanceWalked, float distanceWalked,
+                            float previousCameraYaw, float cameraYaw,
+                            float previousCameraPitch, float cameraPitch,
+                            float partialTick, float[] out) {
+        float step = distanceWalked - previousDistanceWalked;
+        float phase = -(distanceWalked + step * partialTick);
+        float yaw = previousCameraYaw + (cameraYaw - previousCameraYaw) * partialTick;
+        float pitch = previousCameraPitch + (cameraPitch - previousCameraPitch) * partialTick;
         float sin = (float) Math.sin(phase * Math.PI);
         float cos = (float) Math.cos(phase * Math.PI);
         Mat4.translate(out, sin * yaw * 0.5f, -Math.abs(cos * yaw), 0f, out);

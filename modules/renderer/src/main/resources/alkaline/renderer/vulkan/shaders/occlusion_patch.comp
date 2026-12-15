@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: CC0-1.0
+// Original Alkaline shader; authored for this renderer on 2026-11-06.
+// Dedicated to the public domain under CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+// Patches the instance counts (0 or 1) of the terrain's indirect draws; draw records are five words, the instance
+// count second and the draw slot last. Every error is toward drawing: a section is skipped only when no box
+// fragment of it passed the depth test this frame, against terrain that is a subset of the final frame's.
+//
+// mode 0, before the pass: a section seen last frame (stamp - 1) or forced is drawn in phase 1; flags remember it.
+// mode 1, after the box pass: phase 2 draws the solid records of sections seen now and not drawn in phase 1;
+//         translucent records draw when the section was drawn in either phase.
+#include "occlusion_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Patch {
+    Words commands;     // solid records [0, solidCount), then translucent records up to commandCount
+    Words phase2;       // a copy of the solid records, drawn after the box pass
+    Origins origins;
+    Words visibility;   // per grid slot
+    Words flags;        // per draw slot: drawn in phase 1
+    uint solidCount;
+    uint commandCount;
+    uint visibleCount;
+    uint stamp;
+    uint mode;
+} pc;
+
+uint gridWord(uint drawSlot) {
+    return floatBitsToUint(pc.origins.values[drawSlot].w);
+}
+
+bool firstPhase(uint drawSlot) {
+    uint word = gridWord(drawSlot);
+    return (word & 0x80000000u) != 0u || pc.visibility.values[word & 0x7FFFFFFFu] == pc.stamp - 1u;
+}
+
+bool seenNow(uint drawSlot) {
+    return pc.visibility.values[gridWord(drawSlot) & 0x7FFFFFFFu] == pc.stamp;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (pc.mode == 0u) {
+        if (index < pc.visibleCount) {
+            pc.flags.values[index] = firstPhase(index) ? 1u : 0u;
+        }
+        if (index < pc.solidCount) {
+            pc.commands.values[index * 5u + 1u] = firstPhase(pc.commands.values[index * 5u + 4u]) ? 1u : 0u;
+        }
+    } else if (index < pc.commandCount) {
+        uint drawSlot = pc.commands.values[index * 5u + 4u];
+        bool drawnFirst = pc.flags.values[drawSlot] != 0u;
+        if (index < pc.solidCount) {
+            pc.phase2.values[index * 5u + 1u] = !drawnFirst && seenNow(drawSlot) ? 1u : 0u;
+        } else {
+            pc.commands.values[index * 5u + 1u] = drawnFirst || seenNow(drawSlot) ? 1u : 0u;
+        }
+    }
+}

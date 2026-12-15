@@ -1,5 +1,6 @@
 package alkaline.client.settings;
 
+import alkaline.client.hardware.HardwareProfile;
 import alkaline.config.ConfigSchema;
 import alkaline.config.Setting;
 
@@ -41,6 +42,13 @@ public final class ClientSettings {
         }
     }
 
+    /**
+     * The material of glass surfaces. Frosted blurs what lies behind them. Liquid is a lens: a squircle bezel bends
+     * the light at the rim (Snell refraction, faint dispersion), a highlight runs along the edge facing the light,
+     * and a soft shadow follows what is behind; the surfaces on top grow clearer so the lensing shows.
+     */
+    public enum GlassStyle { FROSTED, LIQUID }
+
     /** Vanilla's view bobbing, plus Minimal: the hand bobs while the camera stays level. */
     public enum ViewBobbing { OFF, MINIMAL, FULL }
 
@@ -80,6 +88,10 @@ public final class ClientSettings {
     // belong with, and tuning knobs live under Advanced.
 
     // Video
+    public static final Setting.EnumSetting<HardwareProfile> HARDWARE_PROFILE = BUILDER.add(Setting.choice(
+            "video.hardware_profile", "Video", "Performance profile",
+            "Tunes worker threads, upload budgets, particles, and effects for your CPU and GPU. Auto adapts live.",
+            HardwareProfile.class, HardwareProfile.AUTO));
     public static final Setting.BooleanSetting VIDEO_VSYNC = BUILDER.add(Setting.bool(
             "video.vsync", "Video", "V-Sync",
             "Locks the frame rate to the display. Off draws as fast as the computer can, without tearing where the "
@@ -150,8 +162,12 @@ public final class ClientSettings {
             "menu.background", "Interface", "Menu background", "Animated scene behind the menus.",
             Background.class, Background.FLUID));
     public static final Setting.BooleanSetting MENU_GLASS = BUILDER.add(Setting.bool(
-            "menu.glass", "Interface", "Frosted surfaces",
-            "Blur the scene behind menu panels and buttons. HUD elements have their own Blur option.", true));
+            "menu.glass", "Interface", "Glass surfaces",
+            "Glass behind menu panels and buttons. HUD elements have their own Blur option.", true));
+    public static final Setting.EnumSetting<GlassStyle> GLASS_STYLE = BUILDER.add(Setting.choice(
+            "interface.glass_style", "Interface", "Glass",
+            "Frosted blurs the scene behind surfaces. Liquid also bends light at their edges, like a lens.",
+            GlassStyle.class, GlassStyle.LIQUID));
     /** The HUD's redraw cap, in Hz; {@link #HUD_RATE_DISPLAY} follows the display's refresh rate. */
     public static final Setting.IntSetting HUD_RATE = BUILDER.add(Setting.integer(
             "interface.hud_rate", "Interface", "HUD frame rate",
@@ -195,6 +211,8 @@ public final class ClientSettings {
             "controls.inventory.inventory", "Controls", "Open inventory", "", "key:E"));
     public static final Setting.KeySetting KEY_DROP = BUILDER.add(Setting.key(
             "controls.inventory.drop", "Controls", "Drop item", "", "key:Q"));
+    public static final Setting.KeySetting KEY_SWAP_HANDS = BUILDER.add(Setting.key(
+            "controls.inventory.swap_hands", "Controls", "Swap item with offhand", "", "key:F"));
     public static final Setting.KeySetting KEY_HOTBAR_1 = BUILDER.add(Setting.key(
             "controls.inventory.hotbar_1", "Controls", "Hotbar slot 1", "", "key:1"));
     public static final Setting.KeySetting KEY_HOTBAR_2 = BUILDER.add(Setting.key(

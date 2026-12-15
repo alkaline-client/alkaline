@@ -51,9 +51,23 @@ public final class MicrosoftAuth {
     private static final long BROWSER_WAIT_MINUTES = 5;
 
     private final OAuthClient client;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(TIMEOUT)
-            .followRedirects(HttpClient.Redirect.NORMAL).build();
+    private volatile HttpClient http;
     private final SecureRandom random = new SecureRandom();
+
+    private HttpClient http() {
+        HttpClient existing = http;
+        if (existing == null) {
+            synchronized (this) {
+                existing = http;
+                if (existing == null) {
+                    existing = HttpClient.newBuilder().connectTimeout(TIMEOUT)
+                            .followRedirects(HttpClient.Redirect.NORMAL).build();
+                    http = existing;
+                }
+            }
+        }
+        return existing;
+    }
 
     /** Result of a completed sign-in: the session and the refresh token to persist for the next launch. */
     public record Result(MinecraftSession session, String refreshToken) {
@@ -300,7 +314,7 @@ public final class MicrosoftAuth {
 
     private HttpResponse<String> send(HttpRequest request) throws AuthException {
         try {
-            return http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            return http().send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (IOException failure) {
             throw new AuthException("Network error during sign-in: " + failure.getMessage(), failure);
         } catch (InterruptedException interrupted) {

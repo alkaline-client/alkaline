@@ -374,7 +374,7 @@ public final class PlaySession implements AutoCloseable {
                 if (player.critical(world::state)) {
                     view.critical(target, false);
                 }
-                // EnchantmentHelper.func_152377_a: Sharpness counts against any creature.
+                // Sharpness counts against any creature (vanilla's extra-damage-against-creature rule).
                 if (weapon != null && weapon.enchantment(16) > 0) {
                     view.critical(target, true);
                 }
@@ -941,8 +941,31 @@ public final class PlaySession implements AutoCloseable {
         return new int[]{spawnX, spawnY, spawnZ};
     }
 
+    /** The replay this session records into, or null; closed with the session. */
+    private alkaline.game.replay.ReplayWriter replay;
+
+    /** Records this session (its packets already flow to {@code writer}): adds the local player each tick. */
+    void replay(alkaline.game.replay.ReplayWriter writer) {
+        replay = writer;
+    }
+
     /** One game tick; {@code controls} is false while the pause card or a menu has the input. */
     void tick(boolean controls, ConfigSnapshot settings, boolean[] keys, boolean[] buttons) {
+        try {
+            tickGame(controls, settings, keys, buttons);
+        } finally {
+            if (replay != null && spawned) {
+                replay.self(System.nanoTime(), new alkaline.game.replay.SelfState(player.x, player.y, player.z,
+                        player.yaw, player.pitch, player.swingProgress, inventory.selected(),
+                        (player.onGround ? alkaline.game.replay.SelfState.ON_GROUND : 0)
+                                | (player.sneaking ? alkaline.game.replay.SelfState.SNEAKING : 0)
+                                | (player.sprinting ? alkaline.game.replay.SelfState.SPRINTING : 0)
+                                | (player.usingItem ? alkaline.game.replay.SelfState.USING_ITEM : 0)));
+            }
+        }
+    }
+
+    private void tickGame(boolean controls, ConfigSnapshot settings, boolean[] keys, boolean[] buttons) {
         ticks++;
         damage.tick();
         session.drainEvents(this::handle);
@@ -979,6 +1002,14 @@ public final class PlaySession implements AutoCloseable {
             player.itemInUse = -1;
             player.itemUseTicks = 0;
         }
+        ClientWorld world = session.world();
+        if (!world.isLoaded(Math.floorDiv((int) Math.floor(player.x), 16), Math.floorDiv((int) Math.floor(player.z), 16))) {
+            // EntityPlayerSP.onUpdate (1.8.9 bew.t_) returns at once while the chunk under the player is missing:
+            // the player does not update and sends nothing, not even the per-tick movement packet. Sending anyway
+            // turned the ticks a join's stall leaves behind into a burst of movement packets, which Grim's Timer
+            // checks flag (measured 2026-11-06 against Grim 2.3.74).
+            return;
+        }
         player.jumpDelay = settings.get(ClientSettings.JUMP_DELAY);
         applyEffects();
         LocalPlayer.Input input = movementFilter.apply(controls ? input(settings, keys, buttons) : LocalPlayer.Input.NONE);
@@ -990,11 +1021,8 @@ public final class PlaySession implements AutoCloseable {
             session.sendSteerVehicle(input.strafe() * 0.98F, input.forward() * 0.98F, input.jump(), input.sneak());
             return;
         }
-        ClientWorld world = session.world();
-        boolean loaded = world.isLoaded(Math.floorDiv((int) Math.floor(player.x), 16),
-                Math.floorDiv((int) Math.floor(player.z), 16));
         player.border = world.border();
-        player.tick(input, world::state, loaded);
+        player.tick(input, world::state, true);
         pointed = gameMode == 3 ? null : picker.pick(entities, world::state, player.x, player.eyeY(1f), player.z,
                 player.yaw, player.pitch, gameMode == 1 ? 6.0 : 3.0);
         if (sounds != null) {
@@ -1497,5 +1525,13 @@ public final class PlaySession implements AutoCloseable {
     @Override
     public void close() {
         session.close();
+        if (replay != null) {
+            try {
+                replay.close();
+            } catch (java.io.IOException failure) {
+                System.err.println("Alkaline: the replay could not be finished: " + failure.getMessage());
+            }
+            replay = null;
+        }
     }
 }

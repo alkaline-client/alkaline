@@ -55,6 +55,8 @@ public final class BlockPalette {
     final float[] modelBounds;
     final int[] modelQuadStart;
     final int[] modelQuadCount;
+    /** Per cube model and face (model * 6 + face): absolute quad index of its base face quad, or -1 for non-cubes. */
+    final int[] modelCubeFaceQuad;
     final float[] quadPositions;
     final float[] quadUvs;
     final int[] quadLayer;
@@ -129,6 +131,7 @@ public final class BlockPalette {
         modelBounds = compiler.modelBounds.toFloats();
         modelQuadStart = compiler.modelQuadStart.toArray();
         modelQuadCount = compiler.modelQuadCount.toArray();
+        modelCubeFaceQuad = compiler.modelCubeFaceQuad.toArray();
         quadPositions = compiler.quadPositions.toFloats();
         quadUvs = compiler.quadUvs.toFloats();
         quadLayer = compiler.quadLayer.toArray();
@@ -311,6 +314,7 @@ public final class BlockPalette {
         final Floats modelBounds = new Floats();
         final Ints modelQuadStart = new Ints();
         final Ints modelQuadCount = new Ints();
+        final Ints modelCubeFaceQuad = new Ints();
         final Floats quadPositions = new Floats();
         final Floats quadUvs = new Floats();
         final Ints quadLayer = new Ints();
@@ -734,6 +738,10 @@ public final class BlockPalette {
             int[] faces = cube(model);
             cubeFaces.add(faces);
             modelCube.add(faces != null ? 1 : 0);
+            int qStart = modelQuadStart.get(index);
+            for (int face = 0; face < 6; face++) {
+                modelCubeFaceQuad.add(faces != null ? qStart + faces[face * 4] : -1);
+            }
             return index;
         }
 

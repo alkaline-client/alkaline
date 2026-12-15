@@ -1,9 +1,9 @@
 package alkaline.client.servers;
 
 import alkaline.config.Json;
-import alkaline.game.data.nbt.CompressedStreamTools;
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtIo;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -16,8 +16,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The player's saved servers, persisted as Alkaline JSON. On first use the list is seeded from vanilla's
@@ -37,8 +38,15 @@ public final class ServerList implements AutoCloseable {
 
     private final Path file;
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final ExecutorService writer = Executors.newSingleThreadExecutor(
-            Thread.ofPlatform().name("alkaline-server-list").daemon().factory());
+    private final ThreadPoolExecutor writer = createWriter();
+
+    private static ThreadPoolExecutor createWriter() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1, 1, 10L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                Thread.ofPlatform().name("alkaline-server-list").daemon().factory());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
     private volatile List<ServerEntry> servers;
 
     /**
@@ -204,17 +212,17 @@ public final class ServerList implements AutoCloseable {
             return result;
         }
         try {
-            NBTTagCompound root = CompressedStreamTools.read(vanillaServers.toFile());
+            NbtCompound root = NbtIo.readFile(vanillaServers);
             if (root == null) {
                 return result;
             }
-            NBTTagList list = root.getTagList("servers", 10);
-            for (int index = 0; index < list.tagCount() && result.size() < MAX_SERVERS; index++) {
-                NBTTagCompound server = list.getCompoundTagAt(index);
+            NbtList list = root.getList("servers", 10);
+            for (int index = 0; index < list.size() && result.size() < MAX_SERVERS; index++) {
+                NbtCompound server = list.getCompound(index);
                 String address = server.getString("ip");
                 if (!address.isBlank()) {
-                    // ServerData.getNBTCompound: acceptTextures is absent while the player has not chosen.
-                    ServerEntry.Packs packs = !server.hasKey("acceptTextures") ? ServerEntry.Packs.PROMPT
+                    // Vanilla leaves acceptTextures out while the player has not chosen.
+                    ServerEntry.Packs packs = !server.contains("acceptTextures") ? ServerEntry.Packs.PROMPT
                             : server.getBoolean("acceptTextures") ? ServerEntry.Packs.ENABLED : ServerEntry.Packs.DISABLED;
                     result.add(new ServerEntry(server.getString("name"), address, packs));
                 }

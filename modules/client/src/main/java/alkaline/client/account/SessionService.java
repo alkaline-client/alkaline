@@ -18,7 +18,21 @@ import java.util.Objects;
  */
 public final class SessionService {
     private static final URI JOIN = URI.create("https://sessionserver.mojang.com/session/minecraft/join");
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    private volatile HttpClient http;
+
+    private HttpClient http() {
+        HttpClient client = http;
+        if (client == null) {
+            synchronized (this) {
+                client = http;
+                if (client == null) {
+                    client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+                    http = client;
+                }
+            }
+        }
+        return client;
+    }
 
     /** Records the join for {@code session} at the server identified by {@code serverHash}. */
     public void join(MinecraftSession session, String serverHash) throws IOException {
@@ -31,7 +45,7 @@ public final class SessionService {
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(Json.write(body))).build();
         try {
-            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = http().send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() / 100 != 2) {
                 throw new IOException(switch (response.statusCode()) {
                     case 401, 403 -> "The session service rejected the sign-in; sign in again.";

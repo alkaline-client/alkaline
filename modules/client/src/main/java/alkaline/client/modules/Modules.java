@@ -25,23 +25,23 @@ public final class Modules {
     // ---- HUD: readouts ------------------------------------------------------------------------------------
 
     public static final Module FPS = hud("fps", "FPS", "Frames per second.", true,
-            HudAnchor.TOP_LEFT, 6, 6);
+            HudAnchor.TOP_LEFT, 12, 12);
     public static final Setting.BooleanSetting FPS_BLUR = blur(FPS, true);
     public static final Module COORDINATES = hud("coordinates", "Coordinates", "Your block position.", false,
-            HudAnchor.TOP_LEFT, 6, 34);
+            HudAnchor.TOP_LEFT, 12, 52);
     public static final Setting.BooleanSetting COORDINATES_BLUR = blur(COORDINATES, true);
     public static final Setting.BooleanSetting COORDINATES_FACING = option(COORDINATES, Setting.bool(
             "coordinates.facing", COORDINATES.title(), "Facing", "The direction you look, as N, NE, E…", true));
     public static final Module CPS = hud("cps", "CPS", "Clicks per second over the last second.", false,
-            HudAnchor.TOP_LEFT, 6, 62);
+            HudAnchor.TOP_LEFT, 12, 92);
     public static final Setting.BooleanSetting CPS_BLUR = blur(CPS, true);
     public static final Setting.BooleanSetting CPS_RIGHT = option(CPS, Setting.bool(
             "cps.right_button", CPS.title(), "Right button", "Counts right clicks beside left clicks.", true));
     public static final Module SPEED = hud("speed", "Speed", "How fast you move, in blocks per second.", false,
-            HudAnchor.TOP_LEFT, 6, 90);
+            HudAnchor.TOP_LEFT, 12, 132);
     public static final Setting.BooleanSetting SPEED_BLUR = blur(SPEED, true);
     public static final Module KEYSTROKES = hud("keystrokes", "Keystrokes",
-            "Movement keys and mouse buttons, lit while held.", false, HudAnchor.TOP_LEFT, 6, 118);
+            "Movement keys and mouse buttons, lit while held.", false, HudAnchor.TOP_LEFT, 12, 172);
     public static final Setting.BooleanSetting KEYSTROKES_BLUR = blur(KEYSTROKES, true);
     public static final Setting.BooleanSetting KEYSTROKES_MOUSE = option(KEYSTROKES, Setting.bool(
             "keystrokes.mouse", KEYSTROKES.title(), "Mouse buttons", "Left and right buttons below the keys.", true));
@@ -50,27 +50,27 @@ public final class Modules {
     public static final Setting.BooleanSetting KEYSTROKES_CPS = option(KEYSTROKES, Setting.bool(
             "keystrokes.cps", KEYSTROKES.title(), "Clicks per second", "Shown on the mouse buttons.", true));
     public static final Module PING = hud("ping", "Ping", "Your latency as the server reports it.", false,
-            HudAnchor.TOP_RIGHT, -6, 6);
+            HudAnchor.TOP_RIGHT, -12, 12);
     public static final Setting.BooleanSetting PING_BLUR = blur(PING, true);
     public static final Module CLOCK = hud("clock", "Clock", "The time on this computer.", false,
-            HudAnchor.TOP_RIGHT, -6, 34);
+            HudAnchor.TOP_RIGHT, -12, 52);
     public static final Setting.BooleanSetting CLOCK_BLUR = blur(CLOCK, true);
     public static final Setting.BooleanSetting CLOCK_24_HOUR = option(CLOCK, Setting.bool(
             "clock.twenty_four_hour", CLOCK.title(), "24-hour clock", "Off shows AM and PM.", true));
     public static final Module SERVER = hud("server", "Server", "The address you joined.", false,
-            HudAnchor.TOP_RIGHT, -6, 62);
+            HudAnchor.TOP_RIGHT, -12, 92);
     public static final Setting.BooleanSetting SERVER_BLUR = blur(SERVER, true);
     public static final Module MUSIC = hud("music", "Now playing", "The track the music player plays, with its progress.",
-            false, HudAnchor.TOP_RIGHT, -6, 90);
+            false, HudAnchor.TOP_RIGHT, -12, 132);
     public static final Setting.BooleanSetting MUSIC_BLUR = blur(MUSIC, true);
     public static final Setting.BooleanSetting MUSIC_COVER = option(MUSIC, Setting.bool(
             "music.cover", MUSIC.title(), "Cover", "Shows the track's cover beside its title.", true));
     public static final Module POTIONS = hud("potions", "Potion effects", "Active effects and their time left.", false,
-            HudAnchor.TOP_RIGHT, -6, 90);
+            HudAnchor.TOP_RIGHT, -12, 204);
     public static final Setting.BooleanSetting POTIONS_BLUR = blur(POTIONS, true);
     public static final Module NOTIFICATIONS = hud("notifications", "Notifications",
             "Short messages from Alkaline and your plugins, such as a resource pack finishing.", true,
-            HudAnchor.BOTTOM_RIGHT, -6, -6);
+            HudAnchor.BOTTOM_RIGHT, -12, -12);
     public static final Setting.BooleanSetting NOTIFICATIONS_BLUR = blur(NOTIFICATIONS, true);
     public static final Setting.IntSetting NOTIFICATIONS_SECONDS = option(NOTIFICATIONS, Setting.integer(
             "notifications.seconds", NOTIFICATIONS.title(), "Duration", "Seconds each notification stays.", 5, 2, 15));
@@ -90,6 +90,9 @@ public final class Modules {
             "chat.lines", CHAT.title(), "Lines", "Recent messages shown at once.", 10, 3, 20));
     public static final Setting.IntSetting CHAT_FADE_SECONDS = option(CHAT, Setting.integer(
             "chat.fade_seconds", CHAT.title(), "Fade after", "Seconds a message stays. Vanilla uses 10.", 10, 3, 60));
+    public static final Setting.BooleanSetting CHAT_STACK = option(CHAT, Setting.bool(
+            "chat.stack", CHAT.title(), "Stack repeats", "A message sent again right away counts up instead of repeating.",
+            true));
     public static final Module STATUS = hud("status", "Health & hunger",
             "Health, armor, hunger, air and experience above the hotbar.", true, HudAnchor.BOTTOM, 0, -50);
     public static final Module HOTBAR = hud("hotbar", "Hotbar", "Your nine hotbar slots.", true,

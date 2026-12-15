@@ -7,7 +7,7 @@ plugins {
 
 // Alkaline's version is <year>.<drop>.<update>[.<hotfix>], for example 2026.1.0, 2026.1.2 or 2026.1.2.1; see
 // decision 0025. Builds between releases carry the next update's number with -dev.
-val alkalineVersion = "2026.1.2-dev"
+val alkalineVersion = "2026.2.1"
 
 // The platform whose natives a build bundles: the host's, or another for a release with
 // -Palkaline.platform=linux-x64|windows-x64.
@@ -56,5 +56,5 @@ tasks.named("assemble") {
 tasks.wrapper {
     gradleVersion = "9.7.0"
     distributionType = Wrapper.DistributionType.BIN
-    distributionSha256Sum = "84fbba45c7f4c64abc77460e1c00f541e9f960e3c7ed2538f1ede19eacd873ae7"
+    distributionSha256Sum = "84fbba45c7f4c64abc77460e1c00f541e9f960e3c7ed2538f1ede19eacd873ae"
 }

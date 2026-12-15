@@ -22,8 +22,13 @@ public final class Json {
     }
 
     public static Object parse(String source) {
-        if (source.length() > MAX_CHARS) {
-            throw new JsonException("JSON document exceeds " + MAX_CHARS + " characters.");
+        return parse(source, MAX_CHARS);
+    }
+
+    /** Parses a trusted, larger document (bundled version data) with its own size bound. */
+    public static Object parse(String source, int maxChars) {
+        if (source.length() > maxChars) {
+            throw new JsonException("JSON document exceeds " + maxChars + " characters.");
         }
         Json parser = new Json(source);
         parser.skipWhitespace();

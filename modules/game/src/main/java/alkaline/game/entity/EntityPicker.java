@@ -40,8 +40,17 @@ public final class EntityPicker {
             }
             double half = EntityTypes.width(entity) / 2.0 + 0.1;
             double height = EntityTypes.height(entity) + 0.1;
-            double distance = intersect(eyeX, eyeY, eyeZ, dirX, dirY, dirZ, entity.x - half, entity.y - 0.1,
-                    entity.z - half, entity.x + half, entity.y + height, entity.z + half);
+            double minX = entity.x - half;
+            double minY = entity.y - 0.1;
+            double minZ = entity.z - half;
+            double maxX = entity.x + half;
+            double maxY = entity.y + height;
+            double maxZ = entity.z + half;
+            // Most tracked entities are far beyond the 3-6 block reach: reject them before the ray test.
+            if (distanceSquared(eyeX, eyeY, eyeZ, minX, minY, minZ, maxX, maxY, maxZ) > bestDistance * bestDistance) {
+                continue;
+            }
+            double distance = intersect(eyeX, eyeY, eyeZ, dirX, dirY, dirZ, minX, minY, minZ, maxX, maxY, maxZ);
             if (distance >= 0 && distance <= bestDistance) {
                 best = entity;
                 bestDistance = distance;
@@ -98,32 +107,37 @@ public final class EntityPicker {
     /** Slab test: the distance where the ray enters the box (0 when it starts inside), or -1 for a miss. */
     static double intersect(double x, double y, double z, double dirX, double dirY, double dirZ, double minX,
                             double minY, double minZ, double maxX, double maxY, double maxZ) {
-        double near = 0;
-        double far = Double.MAX_VALUE;
-        double[] origin = {x, y, z};
-        double[] direction = {dirX, dirY, dirZ};
-        double[] low = {minX, minY, minZ};
-        double[] high = {maxX, maxY, maxZ};
-        for (int axis = 0; axis < 3; axis++) {
-            if (Math.abs(direction[axis]) < 1e-12) {
-                if (origin[axis] < low[axis] || origin[axis] > high[axis]) {
-                    return -1;
-                }
-                continue;
-            }
-            double t0 = (low[axis] - origin[axis]) / direction[axis];
-            double t1 = (high[axis] - origin[axis]) / direction[axis];
-            if (t0 > t1) {
-                double swap = t0;
-                t0 = t1;
-                t1 = swap;
-            }
-            near = Math.max(near, t0);
-            far = Math.min(far, t1);
-            if (near > far) {
-                return -1;
-            }
+        double[] range = {0, Double.MAX_VALUE};
+        if (!slab(x, dirX, minX, maxX, range) || !slab(y, dirY, minY, maxY, range)
+                || !slab(z, dirZ, minZ, maxZ, range)) {
+            return -1;
         }
-        return near;
+        return range[0];
+    }
+
+    /** Narrows {@code range} (near, far) to one axis's slab; false once the ray misses. */
+    private static boolean slab(double origin, double direction, double low, double high, double[] range) {
+        if (Math.abs(direction) < 1e-12) {
+            return origin >= low && origin <= high;
+        }
+        double t0 = (low - origin) / direction;
+        double t1 = (high - origin) / direction;
+        if (t0 > t1) {
+            double swap = t0;
+            t0 = t1;
+            t1 = swap;
+        }
+        range[0] = Math.max(range[0], t0);
+        range[1] = Math.min(range[1], t1);
+        return range[0] <= range[1];
+    }
+
+    /** The squared distance from a point to a box (0 inside): no ray from the point enters the box any nearer. */
+    static double distanceSquared(double x, double y, double z, double minX, double minY, double minZ, double maxX,
+                                  double maxY, double maxZ) {
+        double gapX = Math.max(0, Math.max(minX - x, x - maxX));
+        double gapY = Math.max(0, Math.max(minY - y, y - maxY));
+        double gapZ = Math.max(0, Math.max(minZ - z, z - maxZ));
+        return gapX * gapX + gapY * gapY + gapZ * gapZ;
     }
 }

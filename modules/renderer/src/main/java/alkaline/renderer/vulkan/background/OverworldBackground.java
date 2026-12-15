@@ -45,12 +45,13 @@ public final class OverworldBackground implements MenuBackground {
     private final VulkanRenderer renderer;
     private final WorldRenderer world;
     private final SectionStreamer streamer;
-    private final VulkanPipeline blit;
+    private VulkanPipeline blit;
     private final Supplier<Settings> settings;
     private final double eyeY;
     private final float[] forward = new float[3];
     private final double[] eye = new double[3];
-    private VulkanRenderTarget target;
+    private VulkanRenderTarget ownTarget;
+    private boolean needsOwnTarget;
     private long ticks;
     private boolean ready;
 
@@ -66,24 +67,27 @@ public final class OverworldBackground implements MenuBackground {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.eyeY = eyeY;
         world = new WorldRenderer(renderer, textures, SCENE_FORMAT);
-        VulkanPipeline createdBlit = null;
         try {
-            createdBlit = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "blit.frag")
-                    .offscreen(SCENE_FORMAT).sampledImage(true).build());
             streamer = new SectionStreamer(source, palette, world);
         } catch (RuntimeException | Error failure) {
-            if (createdBlit != null) {
-                createdBlit.close();
-            }
             world.close();
             throw failure;
         }
-        blit = createdBlit;
     }
 
     @Override
     public String id() {
         return ID;
+    }
+
+    @Override
+    public boolean needsDepth() {
+        return true;
+    }
+
+    @Override
+    public boolean rendersToSwapchain() {
+        return true;
     }
 
     @Override
@@ -98,11 +102,12 @@ public final class OverworldBackground implements MenuBackground {
 
     @Override
     public void beforeFrame(int width, int height) {
-        if (width > 0 && height > 0 && (target == null || target.width() != width || target.height() != height)) {
-            if (target != null) {
-                target.close();
+        if (needsOwnTarget && width > 0 && height > 0
+                && (ownTarget == null || ownTarget.width() != width || ownTarget.height() != height)) {
+            if (ownTarget != null) {
+                ownTarget.close();
             }
-            target = renderer.createRenderTarget(width, height, SCENE_FORMAT, true, false, true);
+            ownTarget = renderer.createRenderTarget(width, height, SCENE_FORMAT, true, false, true);
         }
         Settings current = settings.get();
         eye(ticks / 20.0);
@@ -123,13 +128,30 @@ public final class OverworldBackground implements MenuBackground {
     }
 
     @Override
+    public void renderToSwapchain(VulkanFrame frame, float partialTick) {
+        renderScene(frame, null, partialTick);
+    }
+
+    @Override
     public void render(VulkanFrame frame, VulkanRenderTarget scene, float partialTick) {
+        renderScene(frame, scene, partialTick);
+    }
+
+    private void renderScene(VulkanFrame frame, VulkanRenderTarget scene, float partialTick) {
         world.animate(ticks);
-        if (target == null) {
+        boolean swapchain = scene == null;
+        boolean direct = swapchain || scene.hasDepth();
+        needsOwnTarget = !direct;
+        VulkanRenderTarget target = swapchain ? null : direct ? scene
+                : ownTarget != null && ownTarget.width() == scene.width() && ownTarget.height() == scene.height()
+                ? ownTarget : null;
+        if (!swapchain && target == null) {
             frame.beginRendering(scene, true, 0.52f, 0.70f, 1f, 1f);
             frame.endRendering();
             return;
         }
+        int width = swapchain ? frame.width() : target.width();
+        int height = swapchain ? frame.height() : target.height();
         double seconds = (ticks + partialTick) / 20.0;
         double angle = seconds / ORBIT_SECONDS * Math.PI * 2;
         eye(seconds);
@@ -144,16 +166,26 @@ public final class OverworldBackground implements MenuBackground {
         current.applyTo(world.sky());
         world.sky().update(6000L, 0f, 0f, 0f, 0.8f, forward[0], forward[1], forward[2], eye[1],
                 current.renderDistanceChunks(), Sky.Medium.AIR);
-        world.prepare(frame, target.width(), target.height(), eye[0], eye[1], eye[2], forward, FOV, reach + 96f);
-        frame.beginRendering(target, true, 0f, 0f, 0f, 1f);
+        world.prepare(frame, width, height, eye[0], eye[1], eye[2], forward, FOV, reach + 96f);
+        if (swapchain) {
+            frame.beginSwapchainScene(SCENE_FORMAT, 0f, 0f, 0f, 1f);
+        } else {
+            frame.beginRendering(target, true, 0f, 0f, 0f, 1f);
+        }
         world.render(frame, current.fog());
         frame.endRendering();
 
-        frame.beginRendering(scene, false, 0f, 0f, 0f, 1f);
-        frame.bindPipeline(blit);
-        frame.bindImage(target);
-        frame.draw(3, 1, 0, 0);
-        frame.endRendering();
+        if (!direct) {
+            if (blit == null) {
+                blit = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "blit.frag")
+                        .offscreen(SCENE_FORMAT).sampledImage(true).build());
+            }
+            frame.beginRendering(scene, false, 0f, 0f, 0f, 1f);
+            frame.bindPipeline(blit);
+            frame.bindImage(target);
+            frame.draw(3, 1, 0, 0);
+            frame.endRendering();
+        }
     }
 
     /** Terrain statistics for diagnostics. */
@@ -171,10 +203,12 @@ public final class OverworldBackground implements MenuBackground {
     @Override
     public void close() {
         streamer.close();
-        if (target != null) {
-            target.close();
+        if (ownTarget != null) {
+            ownTarget.close();
         }
-        blit.close();
+        if (blit != null) {
+            blit.close();
+        }
         world.close();
     }
 }

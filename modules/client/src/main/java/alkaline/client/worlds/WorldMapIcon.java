@@ -1,8 +1,8 @@
 package alkaline.client.worlds;
 
-import alkaline.game.data.nbt.CompressedStreamTools;
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtIo;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 import alkaline.game.world.MapColors;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
@@ -39,14 +39,14 @@ final class WorldMapIcon {
     }
 
     /** The picture as straight-alpha ARGB, or null when none of its chunks exist. */
-    static int[] render(Path folder, NBTTagCompound data) {
-        int centerX = data.getInteger("SpawnX");
-        int centerZ = data.getInteger("SpawnZ");
-        NBTTagCompound player = data.getCompoundTag("Player");
-        NBTTagList position = player.getTagList("Pos", 6);
-        if (position.tagCount() == 3 && player.getInteger("Dimension") == 0) {
-            centerX = (int) Math.floor(position.getDoubleAt(0));
-            centerZ = (int) Math.floor(position.getDoubleAt(2));
+    static int[] render(Path folder, NbtCompound data) {
+        int centerX = data.getInt("SpawnX");
+        int centerZ = data.getInt("SpawnZ");
+        NbtCompound player = data.getCompound("Player");
+        NbtList position = player.getList("Pos", 6);
+        if (position.size() == 3 && player.getInt("Dimension") == 0) {
+            centerX = (int) Math.floor(position.getDouble(0));
+            centerZ = (int) Math.floor(position.getDouble(2));
         }
         Chunks chunks = new Chunks(folder.resolve("region"));
         int left = centerX - SIZE / 2;
@@ -85,13 +85,13 @@ final class WorldMapIcon {
 
     /** The top block of every column of one chunk: its height, its map color and the water's depth. */
     private record Chunk(int[] height, byte[] color, byte[] depth) {
-        static Chunk read(NBTTagCompound level) {
+        static Chunk read(NbtCompound level) {
             byte[][] blocks = new byte[16][];
             byte[][] add = new byte[16][];
             byte[][] meta = new byte[16][];
-            NBTTagList sections = level.getTagList("Sections", 10);
-            for (int i = 0; i < sections.tagCount(); i++) {
-                NBTTagCompound section = sections.getCompoundTagAt(i);
+            NbtList sections = level.getList("Sections", 10);
+            for (int i = 0; i < sections.size(); i++) {
+                NbtCompound section = sections.getCompound(i);
                 int y = section.getByte("Y");
                 byte[] ids = section.getByteArray("Blocks");
                 if (y < 0 || y > 15 || ids.length != 4096) {
@@ -175,8 +175,8 @@ final class WorldMapIcon {
             }
             Chunk chunk;
             try {
-                NBTTagCompound root = read(chunkX, chunkZ);
-                chunk = root == null ? null : Chunk.read(root.getCompoundTag("Level"));
+                NbtCompound root = read(chunkX, chunkZ);
+                chunk = root == null ? null : Chunk.read(root.getCompound("Level"));
             } catch (IOException | RuntimeException unreadable) {
                 chunk = null;
             }
@@ -185,7 +185,7 @@ final class WorldMapIcon {
         }
 
         /** One chunk's NBT from {@code r.<x>.<z>.mca} (RegionFile): a sector table, then length-prefixed zlib data. */
-        private NBTTagCompound read(int chunkX, int chunkZ) throws IOException {
+        private NbtCompound read(int chunkX, int chunkZ) throws IOException {
             Path file = regions.resolve("r." + (chunkX >> 5) + "." + (chunkZ >> 5) + ".mca");
             if (!Files.isRegularFile(file)) {
                 return null;
@@ -218,7 +218,7 @@ final class WorldMapIcon {
                     return null;
                 }
                 try (DataInputStream input = new DataInputStream(new BufferedInputStream(inflated))) {
-                    return CompressedStreamTools.read(input);
+                    return NbtIo.read(input);
                 }
             }
         }

@@ -59,13 +59,33 @@ public final class AccountManager implements AutoCloseable {
 
     private final Path file;
     private final MicrosoftAuth auth;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
-            .followRedirects(HttpClient.Redirect.NORMAL).build();
+    private volatile HttpClient http;
+
+    private HttpClient http() {
+        HttpClient client = http;
+        if (client == null) {
+            synchronized (this) {
+                client = http;
+                if (client == null) {
+                    client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+                            .followRedirects(HttpClient.Redirect.NORMAL).build();
+                    http = client;
+                }
+            }
+        }
+        return client;
+    }
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
     private volatile State state = new State.SignedOut(null);
     private volatile MinecraftSession session;
     private volatile MicrosoftAuth.Authorization pending;
     private volatile Thread worker;
+    /**
+     * Bumped (under this object's lock) by every sign-out, cancel and new account; a background sign-in that
+     * finishes after its generation has passed is dropped, so it can neither save its refresh token nor show the
+     * player as signed in after they signed out.
+     */
+    private long generation;
 
     public AccountManager(Path file, OAuthClient client) {
         this.file = Objects.requireNonNull(file, "file");
@@ -90,30 +110,55 @@ public final class AccountManager implements AutoCloseable {
     }
 
     /**
-     * Signs in with the account a launcher (Sulfur) handed over in {@code environment}: a Microsoft account with
-     * its Minecraft access token, or an offline name without one. Nothing is saved: the launcher keeps the refresh
-     * token and hands over a renewed session on every launch. False when the environment names no player.
+     * Signs in with the account a launcher handed over via environment variables. See
+     * {@link #useLauncherAccount(String, String, String, String)}.
      */
     public synchronized boolean useLauncherAccount(Map<String, String> environment) {
-        String name = environment.getOrDefault(NAME_VARIABLE, "").strip();
-        if (name.isEmpty()) {
+        if (environment == null) {
             return false;
         }
-        String uuid = environment.getOrDefault(UUID_VARIABLE, "").strip().replace("-", "");
-        String token = environment.getOrDefault(TOKEN_VARIABLE, "").strip();
-        MinecraftProfile handed = new MinecraftProfile(uuid, name, null);
+        return useLauncherAccount(
+                environment.get(NAME_VARIABLE),
+                environment.get(UUID_VARIABLE),
+                environment.get(TOKEN_VARIABLE),
+                null);
+    }
+
+    /**
+     * Signs in with the account a launcher handed over (via CLI flags or environment variables): a Microsoft account
+     * with its Minecraft access token, or an offline name without one (or with a placeholder token such as
+     * {@code "0"} or {@code "legacy"} userType). Nothing is saved: the launcher keeps the refresh token and hands
+     * over a renewed session on every launch. False when {@code name} is empty.
+     */
+    public synchronized boolean useLauncherAccount(String name, String uuid, String token, String userType) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String cleanName = name.strip();
+        String cleanUuid = uuid == null ? "" : uuid.strip().replace("-", "");
+        String cleanToken = token == null ? "" : token.strip();
+        String cleanUserType = userType == null ? "" : userType.strip();
+        boolean offlineToken = cleanToken.isEmpty()
+                || "0".equals(cleanToken)
+                || "null".equalsIgnoreCase(cleanToken)
+                || "offline".equalsIgnoreCase(cleanToken)
+                || "demo".equalsIgnoreCase(cleanToken)
+                || "legacy".equalsIgnoreCase(cleanUserType);
+        String effectiveToken = offlineToken ? "" : cleanToken;
+        MinecraftProfile handed = new MinecraftProfile(cleanUuid, cleanName, null);
+        generation++;
         // Launchers renew tokens shortly before handing them over; Minecraft's last a day.
-        session = new MinecraftSession(handed, token, System.currentTimeMillis() + 86_400_000L);
+        session = new MinecraftSession(handed, effectiveToken, System.currentTimeMillis() + 86_400_000L);
         publish(new State.SignedIn(handed, null));
-        if (!token.isEmpty()) {
+        if (!effectiveToken.isEmpty()) {
             Thread.ofVirtual().name("alkaline-account").start(() -> {
                 try {
                     // The token's own profile carries the skin, and proves the token still works.
-                    MinecraftProfile profile = auth.profile(token);
+                    MinecraftProfile profile = auth.profile(effectiveToken);
                     int[] face = fetchFace(profile.skinUrl());
                     synchronized (this) {
-                        if (session != null && session.accessToken().equals(token)) {
-                            session = new MinecraftSession(profile, token, session.expiresAtMillis());
+                        if (session != null && session.accessToken().equals(effectiveToken)) {
+                            session = new MinecraftSession(profile, effectiveToken, session.expiresAtMillis());
                             publish(new State.SignedIn(profile, face));
                         }
                     }
@@ -132,14 +177,19 @@ public final class AccountManager implements AutoCloseable {
             return;
         }
         publish(new State.SigningIn(null, "Signing in as " + stored.name()));
+        long started = generation;
         worker = Thread.ofVirtual().name("alkaline-account").start(() -> {
             try {
-                complete(auth.refresh(stored.refreshToken()));
+                complete(auth.refresh(stored.refreshToken()), started);
             } catch (AuthException failure) {
-                session = null;
-                publish(new State.SignedOut(failure.getMessage()));
+                synchronized (this) {
+                    if (generation == started) {
+                        session = null;
+                        publish(new State.SignedOut(failure.getMessage()));
+                    }
+                }
             } finally {
-                worker = null;
+                finished();
             }
         });
     }
@@ -162,21 +212,33 @@ public final class AccountManager implements AutoCloseable {
         pending = authorization;
         publish(new State.SigningIn(authorization.url(), "Continue in your browser"));
         openUrl.accept(authorization.url());
+        long started = generation;
         worker = Thread.ofVirtual().name("alkaline-account").start(() -> {
             try {
                 MicrosoftAuth.Result result = auth.finish(authorization);
-                complete(result);
+                complete(result, started);
             } catch (AuthException failure) {
-                publish(new State.SignedOut(pending == null ? null : failure.getMessage()));
+                synchronized (this) {
+                    if (generation == started) {
+                        publish(new State.SignedOut(pending == null ? null : failure.getMessage()));
+                    }
+                }
             } finally {
-                pending = null;
-                worker = null;
+                synchronized (this) {
+                    if (pending == authorization) {
+                        pending = null;
+                    }
+                }
+                finished();
             }
         });
     }
 
-    /** Stops a sign-in that is waiting on the browser. */
-    public void cancel() {
+    /** Stops a sign-in that is waiting on the browser, or the restoring of a saved one. */
+    public synchronized void cancel() {
+        generation++;
+        // The superseded worker may still be running; a new sign-in need not wait for it.
+        worker = null;
         MicrosoftAuth.Authorization authorization = pending;
         pending = null;
         if (authorization != null) {
@@ -196,15 +258,36 @@ public final class AccountManager implements AutoCloseable {
         publish(new State.SignedOut(null));
     }
 
-    private void complete(MicrosoftAuth.Result result) {
-        session = result.session();
-        MinecraftProfile profile = result.session().profile();
-        write(new Stored(profile.uuid(), profile.name(), result.refreshToken()));
-        publish(new State.SignedIn(profile, null));
-        int[] face = fetchFace(profile.skinUrl());
-        if (face != null && state instanceof State.SignedIn signedIn && signedIn.profile().equals(profile)) {
-            publish(new State.SignedIn(profile, face));
+    /** Clears {@link #worker} when the calling worker is still the current one (not superseded). */
+    private synchronized void finished() {
+        if (worker == Thread.currentThread()) {
+            worker = null;
         }
+    }
+
+    /** Applies a finished sign-in unless the player signed out or cancelled since it {@code started}. */
+    void complete(MicrosoftAuth.Result result, long started) {
+        MinecraftProfile profile = result.session().profile();
+        synchronized (this) {
+            if (generation != started) {
+                return;
+            }
+            session = result.session();
+            write(new Stored(profile.uuid(), profile.name(), result.refreshToken()));
+            publish(new State.SignedIn(profile, null));
+        }
+        int[] face = fetchFace(profile.skinUrl());
+        synchronized (this) {
+            if (generation == started && face != null && state instanceof State.SignedIn signedIn
+                    && signedIn.profile().equals(profile)) {
+                publish(new State.SignedIn(profile, face));
+            }
+        }
+    }
+
+    /** The current generation; for tests. */
+    synchronized long generation() {
+        return generation;
     }
 
     /** Downloads the skin and cuts out the face; null when there is no skin or it cannot be read. */
@@ -213,7 +296,7 @@ public final class AccountManager implements AutoCloseable {
             return null;
         }
         try {
-            HttpResponse<InputStream> response = http.send(HttpRequest.newBuilder(URI.create(url))
+            HttpResponse<InputStream> response = http().send(HttpRequest.newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(10)).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
             if (response.statusCode() != 200) {
                 return null;

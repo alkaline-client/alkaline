@@ -2,10 +2,9 @@ package alkaline.platform.linux;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Locale;
 
@@ -35,6 +34,8 @@ public final class LibinputClickFix {
     static final String MARKER = "# >>> Alkaline click fix >>>";
     private static final Path QUIRKS_DATABASE = Path.of("/usr/share/libinput");
     private static final String SCRIPT = "alkaline-click-fix.sh";
+    /** The launcher's access token variable (AccountManager.TOKEN_VARIABLE in the client module). */
+    private static final String ACCESS_TOKEN_VARIABLE = "ALKALINE_ACCESS_TOKEN";
 
     private LibinputClickFix() {
     }
@@ -60,26 +61,36 @@ public final class LibinputClickFix {
      * Installs ({@code true}) or removes the quirk through {@code pkexec}, which asks for an administrator's
      * password in the desktop's own dialog. Blocks until the script exits; returns its exit code (126 or 127 when
      * the request was dismissed or polkit is unavailable). Output goes to this process's standard streams.
+     *
+     * <p>The script reaches the root shell on its standard input, never through a file: a file the user owns could
+     * be rewritten by any of the user's processes while the password dialog is open, and would then run as root.
      */
     public static int apply(boolean install) throws IOException, InterruptedException {
-        Path script = Files.createTempFile("alkaline-click-fix", ".sh",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-        try {
-            try (InputStream input = LibinputClickFix.class.getResourceAsStream(SCRIPT)) {
-                if (input == null) {
-                    throw new IOException("The click fix script is missing from the build.");
-                }
-                Files.copy(input, script, StandardCopyOption.REPLACE_EXISTING);
+        byte[] script;
+        try (InputStream input = LibinputClickFix.class.getResourceAsStream(SCRIPT)) {
+            if (input == null) {
+                throw new IOException("The click fix script is missing from the build.");
             }
-            Process process = new ProcessBuilder(command(script, install)).inheritIO().start();
-            return process.waitFor();
-        } finally {
-            Files.deleteIfExists(script);
+            script = input.readAllBytes();
         }
+        ProcessBuilder builder = new ProcessBuilder(command(install))
+                .redirectInput(ProcessBuilder.Redirect.PIPE)
+                .redirectOutput(ProcessBuilder.Redirect.INHERIT)
+                .redirectError(ProcessBuilder.Redirect.INHERIT);
+        // The launcher's Minecraft access token has no business in a root shell (pkexec clears it too).
+        builder.environment().remove(ACCESS_TOKEN_VARIABLE);
+        Process process = builder.start();
+        // The script is far smaller than a pipe's buffer, so this returns before the password is entered.
+        try (OutputStream stdin = process.getOutputStream()) {
+            stdin.write(script);
+        } catch (IOException dismissed) {
+            // pkexec exited (dismissed or unavailable) before taking the script; its exit code says so.
+        }
+        return process.waitFor();
     }
 
-    /** The privileged command line: the system shell runs the script, never a user-writable interpreter. */
-    static List<String> command(Path script, boolean install) {
-        return List.of("pkexec", "/bin/sh", script.toAbsolutePath().toString(), install ? "install" : "remove");
+    /** The privileged command line: the system shell runs the script it reads from standard input. */
+    static List<String> command(boolean install) {
+        return List.of("pkexec", "/bin/sh", "-s", install ? "install" : "remove");
     }
 }

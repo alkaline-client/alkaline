@@ -103,7 +103,10 @@ class YtDlp(private val tools: Path, private val configured: () -> String? = { n
             command += listOf("--js-runtimes", "node")
         }
         command += arguments
-        val process = ProcessBuilder(command).redirectInput(ProcessBuilder.Redirect.from(NULL_INPUT)).start()
+        val builder = ProcessBuilder(command).redirectInput(ProcessBuilder.Redirect.from(NULL_INPUT))
+        // yt-dlp loads its own plugins; the launcher's Minecraft access token must not reach them.
+        builder.environment().remove(ACCESS_TOKEN_VARIABLE)
+        val process = builder.start()
         // Read both pipes on their own threads, so neither fills up and stalls the program.
         val output = StringBuilder()
         val errors = StringBuilder()
@@ -146,6 +149,9 @@ class YtDlp(private val tools: Path, private val configured: () -> String? = { n
         private const val INSPECT_SECONDS = 60L
         private const val STREAM_SECONDS = 45L
         private val NULL_INPUT = File(if (System.getProperty("os.name").startsWith("Windows")) "NUL" else "/dev/null")
+
+        /** The launcher's access token variable (AccountManager.TOKEN_VARIABLE in the client module). */
+        private const val ACCESS_TOKEN_VARIABLE = "ALKALINE_ACCESS_TOKEN"
 
         /**
          * Audio FFmpeg can stream: progressive HTTP first, then HLS; DASH segment lists last, since FFmpeg cannot read

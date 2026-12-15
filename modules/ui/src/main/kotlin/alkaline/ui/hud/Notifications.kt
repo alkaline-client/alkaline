@@ -1,11 +1,11 @@
 package alkaline.ui.hud
 
 import alkaline.renderer.vulkan.ui.glass
-import alkaline.ui.menu.FadingGlass
+import alkaline.ui.foundation.FadingGlass
 import alkaline.ui.theme.AlkalineIcons
+import alkaline.ui.theme.AlkalineSpacing
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,7 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -33,6 +33,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
@@ -81,13 +83,11 @@ class Notifications {
 /** The client's notifications, for the HUD element; null where there are none (previews). */
 val LocalNotifications = staticCompositionLocalOf<Notifications?> { null }
 
-private val CardShape = RoundedCornerShape(16.dp)
-
 /**
- * The notification stack: each card slides in from the side it is anchored to, stays [seconds], and folds away.
- * [newestAtBottom] puts the newest card at the bottom (a stack anchored low) rather than at the top. [blur]
- * frosts the scene behind each card; [hud] marks the glass as a HUD element's.
+ * The notification stack: each card slides in from the side it is anchored to on M3E spatial springs,
+ * stays [seconds], and folds away. [newestAtBottom] puts the newest card at the bottom (a stack anchored low).
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun NotificationStack(
     notifications: Notifications,
@@ -99,7 +99,12 @@ internal fun NotificationStack(
     modifier: Modifier = Modifier,
 ) {
     val items = notifications.items
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = alignment) {
+    val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntSize>()
+    val slideSpatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+    val effects = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
+    val fastEffects = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    val fastSpatial = MaterialTheme.motionScheme.fastSpatialSpec<IntSize>()
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(AlkalineSpacing.sm), horizontalAlignment = alignment) {
         val ordered = if (newestAtBottom) items.toList() else items.asReversed().toList()
         for (notification in ordered) {
             key(notification.id) {
@@ -114,11 +119,11 @@ internal fun NotificationStack(
                 val fromRight = alignment != Alignment.Start
                 AnimatedVisibility(
                     visibleState = visibility,
-                    enter = fadeIn(tween(220)) + expandVertically(tween(260)) +
-                        slideInHorizontally(tween(320)) { if (fromRight) it / 3 else -it / 3 },
-                    exit = fadeOut(tween(200)) + shrinkVertically(tween(260, delayMillis = 120)),
+                    enter = fadeIn(effects) + expandVertically(spatial) +
+                        slideInHorizontally(slideSpatial) { if (fromRight) it / 3 else -it / 3 },
+                    exit = fadeOut(fastEffects) + shrinkVertically(fastSpatial),
                 ) {
-                    FadingGlass(220, 0, 200) { NotificationCard(notification, blur, hud) }
+                    FadingGlass(inSpec = effects, outSpec = fastEffects) { NotificationCard(notification, blur, hud) }
                 }
             }
         }
@@ -129,12 +134,13 @@ internal fun NotificationStack(
 @Composable
 internal fun NotificationCard(notification: Notification, blur: Boolean, hud: Boolean) {
     val scheme = MaterialTheme.colorScheme
+    val shape = MaterialTheme.shapes.medium
     Surface(
-        shape = CardShape,
-        // In the menus without Frosted surfaces nothing blurs behind the card; it goes nearly solid instead.
+        shape = shape,
+        // In the menus without Glass surfaces nothing blurs behind the card; it goes nearly solid instead.
         color = scheme.surfaceContainer.copy(alpha = if (blur || hud) 0.72f else 0.94f),
         contentColor = scheme.onSurface,
-        modifier = Modifier.width(300.dp).glass(16.dp, enabled = blur, hud = hud),
+        modifier = Modifier.width(300.dp).glass(shape, enabled = blur, hud = hud),
     ) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             val (icon, container, content) = when (notification.kind) {

@@ -1,7 +1,8 @@
 package alkaline.game.world;
 
-import java.util.HashMap;
-import java.util.Map;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
 /**
  * The client's relighting after a block change, as vanilla's World.checkLightFor does it: when a block's opacity or
@@ -22,8 +23,22 @@ final class Relighter {
     private final ClientWorld world;
     private final ClientWorld.LightRules rules;
     private final int[] queue = new int[CAPACITY];
-    /** Section copies with light written this batch, by section key; their arrays are private until published. */
-    private final Map<Long, ClientWorld.Section> copies = new HashMap<>();
+    /**
+     * Section copies with light written this batch, by section key; their arrays are private until published.
+     * Looked up for every cell the flood fill touches, so the keys stay unboxed.
+     */
+    private final Long2ObjectOpenHashMap<ClientWorld.Section> copies = new Long2ObjectOpenHashMap<>();
+    /**
+     * The local box of cells whose light changed in each copy, packed as min x, y, z then max x, y, z (four bits
+     * each): publishing re-meshes only the neighbors whose two-block halo reaches it.
+     */
+    private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap touched = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+    /** One-entry read/write section cache across contiguous BFS neighbors (cleared on publish). */
+    private long cachedCopyKey = Long.MIN_VALUE;
+    private ClientWorld.Section cachedCopy;
+    private boolean cachedCopyFound;
+    private long cachedTouchedKey = Long.MIN_VALUE;
+    private int cachedTouchedBox = -1;
 
     Relighter(ClientWorld world, ClientWorld.LightRules rules) {
         this.world = world;
@@ -56,12 +71,25 @@ final class Relighter {
 
     /** Publishes every section copy written since the last call and queues the sections for re-meshing. */
     void publish() {
-        for (Map.Entry<Long, ClientWorld.Section> entry : copies.entrySet()) {
-            long key = entry.getKey();
+        flushTouched();
+        for (Long2ObjectMap.Entry<ClientWorld.Section> entry : Long2ObjectMaps.fastIterable(copies)) {
+            long key = entry.getLongKey();
             world.publishLight(ClientWorld.sectionKeyX(key), ClientWorld.sectionKeyY(key),
-                    ClientWorld.sectionKeyZ(key), entry.getValue());
+                    ClientWorld.sectionKeyZ(key), entry.getValue(), touched.get(key));
         }
         copies.clear();
+        touched.clear();
+        cachedCopyKey = Long.MIN_VALUE;
+        cachedCopy = null;
+        cachedCopyFound = false;
+    }
+
+    private void flushTouched() {
+        if (cachedTouchedKey != Long.MIN_VALUE) {
+            touched.put(cachedTouchedKey, cachedTouchedBox);
+            cachedTouchedKey = Long.MIN_VALUE;
+            cachedTouchedBox = -1;
+        }
     }
 
     /** World.checkLightFor at one cell: removal, then refill, both relative to the cell. */
@@ -170,7 +198,16 @@ final class Relighter {
         if (y > 255) {
             return sky ? 15 : 0;
         }
-        ClientWorld.Section copy = copies.get(ClientWorld.sectionKey(x >> 4, y >> 4, z >> 4));
+        long key = ClientWorld.sectionKey(x >> 4, y >> 4, z >> 4);
+        ClientWorld.Section copy;
+        if (key == cachedCopyKey) {
+            copy = cachedCopyFound ? cachedCopy : null;
+        } else {
+            copy = copies.get(key);
+            cachedCopyKey = key;
+            cachedCopy = copy;
+            cachedCopyFound = copy != null;
+        }
         if (copy != null) {
             return ClientWorld.nibble(sky ? copy.skyLight() : copy.blockLight(), ClientWorld.cell(x, y, z));
         }
@@ -183,17 +220,40 @@ final class Relighter {
             return;
         }
         long key = ClientWorld.sectionKey(x >> 4, y >> 4, z >> 4);
-        ClientWorld.Section copy = copies.get(key);
-        if (copy == null) {
-            ClientWorld.Section section = world.sectionForLight(x >> 4, y >> 4, z >> 4);
-            if (section == null) {
-                return;
+        ClientWorld.Section copy;
+        if (key == cachedCopyKey && cachedCopyFound) {
+            copy = cachedCopy;
+        } else {
+            copy = copies.get(key);
+            if (copy == null) {
+                ClientWorld.Section section = world.sectionForLight(x >> 4, y >> 4, z >> 4);
+                if (section == null) {
+                    return;
+                }
+                copy = new ClientWorld.Section(section.states(), section.blockLight().clone(), section.skyLight().clone());
+                copies.put(key, copy);
             }
-            copy = new ClientWorld.Section(section.states(), section.blockLight().clone(), section.skyLight().clone());
-            copies.put(key, copy);
+            cachedCopyKey = key;
+            cachedCopy = copy;
+            cachedCopyFound = true;
         }
         byte[] array = sky ? copy.skyLight() : copy.blockLight();
         int cell = ClientWorld.cell(x, y, z);
+        int lx = x & 15;
+        int ly = y & 15;
+        int lz = z & 15;
+        int box;
+        if (key == cachedTouchedKey) {
+            box = cachedTouchedBox;
+        } else {
+            flushTouched();
+            cachedTouchedKey = key;
+            box = touched.getOrDefault(key, -1);
+        }
+        cachedTouchedBox = box == -1 ? lx | ly << 4 | lz << 8 | lx << 12 | ly << 16 | lz << 20
+                : Math.min(box & 15, lx) | Math.min(box >> 4 & 15, ly) << 4 | Math.min(box >> 8 & 15, lz) << 8
+                | Math.max(box >> 12 & 15, lx) << 12 | Math.max(box >> 16 & 15, ly) << 16
+                | Math.max(box >> 20 & 15, lz) << 20;
         int index = cell >> 1;
         array[index] = (byte) ((cell & 1) == 0 ? (array[index] & 0xF0) | level : (array[index] & 0x0F) | level << 4);
     }

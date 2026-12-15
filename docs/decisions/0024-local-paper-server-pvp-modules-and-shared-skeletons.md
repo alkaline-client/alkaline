@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-31.
 
+> Amended 2026-11-10: Singleplayer here is the legacy family's; [decision 0029](0029-multi-version-1-8-9-and-26-3.md) plans a vanilla 26.3 server for the modern family.
+
 ## Context
 
 The user asked for four things:

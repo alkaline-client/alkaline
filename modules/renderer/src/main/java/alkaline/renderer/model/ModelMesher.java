@@ -73,13 +73,65 @@ public final class ModelMesher {
 
     /** Vertex bytes followed by uint32 indices, in native order; returns layout info for drawing. */
     public static BakedModel bake(CuboidModel model) {
+        return bake(model, new long[0]);
+    }
+
+    /**
+     * Bakes a cuboid model along with pre-filtered index lists for {@code commonMasks} (at most
+     * {@link BakedModel#MAX_VARIANTS}), sharing the same vertex buffer and preserving primitive order inside
+     * each variant so hidden parts never enter the vertex shader.
+     */
+    public static BakedModel bake(CuboidModel model, long... commonMasks) {
+        int partCount = model.partCount();
+        int[] partQuadStart = new int[partCount];
+        int[] partQuadCount = new int[partCount];
         int quadCount = 0;
-        for (ModelPart part : model.parts()) {
-            quadCount += part.boxes().size() * 6;
+        for (int p = 0; p < partCount; p++) {
+            partQuadStart[p] = quadCount;
+            int count = model.parts().get(p).boxes().size() * 6;
+            partQuadCount[p] = count;
+            quadCount += count;
         }
+        long fullMask = partCount >= 64 ? -1L : (1L << partCount) - 1L;
+        long[] masks = new long[BakedModel.MAX_VARIANTS];
+        int[] variantQuads = new int[BakedModel.MAX_VARIANTS];
+        int variantCount = 0;
+        int extraIndices = 0;
+        if (commonMasks != null) {
+            for (long rawMask : commonMasks) {
+                long mask = rawMask & fullMask;
+                if (mask == 0L || mask == fullMask || variantCount >= BakedModel.MAX_VARIANTS) {
+                    continue;
+                }
+                boolean duplicate = false;
+                for (int i = 0; i < variantCount; i++) {
+                    if (masks[i] == mask) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    continue;
+                }
+                int quads = 0;
+                for (int p = 0; p < partCount; p++) {
+                    if ((mask & (1L << p)) != 0L) {
+                        quads += partQuadCount[p];
+                    }
+                }
+                if (quads > 0 && quads < quadCount) {
+                    masks[variantCount] = mask;
+                    variantQuads[variantCount] = quads;
+                    variantCount++;
+                    extraIndices += quads * 6;
+                }
+            }
+        }
+
         int vertexBytes = quadCount * 4 * VERTEX_BYTES;
         int indexCount = quadCount * 6;
-        ByteBuffer data = ByteBuffer.allocateDirect(vertexBytes + indexCount * 4).order(ByteOrder.nativeOrder());
+        ByteBuffer data = ByteBuffer.allocateDirect(vertexBytes + (indexCount + extraIndices) * 4)
+                .order(ByteOrder.nativeOrder());
         int[] vertex = {0};
         faces(model, (part, positions, uvs, nx, ny, nz) -> {
             for (int corner = 0; corner < 4; corner++) {
@@ -99,17 +151,38 @@ public final class ModelMesher {
         });
         int indexOffset = vertexBytes;
         for (int quad = 0; quad < quadCount; quad++) {
-            int base = quad * 4;
-            data.putInt(indexOffset, base);
-            data.putInt(indexOffset + 4, base + 1);
-            data.putInt(indexOffset + 8, base + 2);
-            data.putInt(indexOffset + 12, base);
-            data.putInt(indexOffset + 16, base + 2);
-            data.putInt(indexOffset + 20, base + 3);
-            indexOffset += 24;
+            indexOffset = putQuadIndices(data, indexOffset, quad * 4);
+        }
+        java.util.List<BakedModel.IndexVariant> variants = variantCount == 0
+                ? java.util.List.of()
+                : new java.util.ArrayList<>(variantCount);
+        for (int i = 0; i < variantCount; i++) {
+            int startByte = indexOffset;
+            long mask = masks[i];
+            for (int p = 0; p < partCount; p++) {
+                if ((mask & (1L << p)) == 0L) {
+                    continue;
+                }
+                int qStart = partQuadStart[p];
+                int qEnd = qStart + partQuadCount[p];
+                for (int quad = qStart; quad < qEnd; quad++) {
+                    indexOffset = putQuadIndices(data, indexOffset, quad * 4);
+                }
+            }
+            variants.add(new BakedModel.IndexVariant(mask, startByte, variantQuads[i] * 6));
         }
         data.clear();
-        return new BakedModel(model.id(), data, vertexBytes, indexCount, model.partCount());
+        return new BakedModel(model.id(), data, vertexBytes, indexCount, partCount, variants);
+    }
+
+    private static int putQuadIndices(ByteBuffer data, int indexOffset, int base) {
+        data.putInt(indexOffset, base);
+        data.putInt(indexOffset + 4, base + 1);
+        data.putInt(indexOffset + 8, base + 2);
+        data.putInt(indexOffset + 12, base);
+        data.putInt(indexOffset + 16, base + 2);
+        data.putInt(indexOffset + 20, base + 3);
+        return indexOffset + 24;
     }
 
     private static void face(FaceSink sink, CuboidModel model, int part, boolean flip, float[][] corners,

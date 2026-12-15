@@ -36,7 +36,7 @@ class LibinputClickFixTest {
 
     @Test
     void privilegedCommandUsesTheSystemShell() {
-        assertEquals(List.of("pkexec", "/bin/sh", "/tmp/fix.sh", "remove"),
-                LibinputClickFix.command(Path.of("/tmp/fix.sh"), false));
+        // The script arrives on standard input: no user-writable file is ever run as root.
+        assertEquals(List.of("pkexec", "/bin/sh", "-s", "remove"), LibinputClickFix.command(false));
     }
 }

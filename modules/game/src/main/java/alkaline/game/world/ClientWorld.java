@@ -4,6 +4,7 @@ import alkaline.game.net.PacketBuffer;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongConsumer;
 
 /**
@@ -20,13 +21,31 @@ public final class ClientWorld {
 
     /** One immutable section snapshot. Light arrays hold one nibble per cell, the even cell in the low nibble. */
     record Section(char[] states, byte[] blockLight, byte[] skyLight) {
-        static final Section EMPTY_LIT = new Section(new char[SECTION_CELLS], new byte[2048], filled((byte) 0xFF));
-        static final Section EMPTY_DARK = new Section(new char[SECTION_CELLS], new byte[2048], new byte[2048]);
+        static final byte[] ZERO_LIGHT = new byte[2048];
+        static final byte[] FULL_LIGHT = filled((byte) 0xFF);
+        static final Section EMPTY_LIT = new Section(new char[SECTION_CELLS], ZERO_LIGHT, FULL_LIGHT);
+        static final Section EMPTY_DARK = new Section(new char[SECTION_CELLS], ZERO_LIGHT, ZERO_LIGHT);
 
         private static byte[] filled(byte value) {
             byte[] light = new byte[2048];
             Arrays.fill(light, value);
             return light;
+        }
+
+        static byte[] internLight(byte[] raw) {
+            if (raw == null || raw.length != 2048) {
+                return raw;
+            }
+            byte first = raw[0];
+            if (first != 0 && first != (byte) 0xFF) {
+                return raw;
+            }
+            for (int i = 1; i < raw.length; i++) {
+                if (raw[i] != first) {
+                    return raw;
+                }
+            }
+            return first == 0 ? ZERO_LIGHT : FULL_LIGHT;
         }
     }
 
@@ -34,10 +53,25 @@ public final class ClientWorld {
         final Section[] sections = new Section[SECTIONS];
         /** Biome id per (z << 4 | x); plains until the server sends biomes. */
         volatile byte[] biomes = DEFAULT_BIOMES;
-        /** Cached precipitation heights per (z << 4 | x); null after a change. */
-        volatile short[] precipitation;
-        /** Cached light heights per (z << 4 | x): one above the top block with any opacity; null after a change. */
-        volatile short[] heights;
+        /**
+         * Bumped after every change to the sections' blocks. A height cache is valid only at the version it was
+         * computed from: a reader computing from old sections while the network thread changes them stores a
+         * cache that is already stale, and the version tells the next reader so.
+         */
+        final AtomicInteger blocksVersion = new AtomicInteger();
+        /** Cached precipitation heights per (z << 4 | x). */
+        volatile Heights precipitation;
+        /** Cached light heights per (z << 4 | x): one above the top block with any opacity. */
+        volatile Heights heights;
+
+        /** Call after publishing changed sections. */
+        void blocksChanged() {
+            blocksVersion.incrementAndGet();
+        }
+    }
+
+    /** A per-column height table and the {@link Column#blocksVersion} it was computed from. */
+    private record Heights(int version, short[] values, Object rule) {
     }
 
     /** 1.8.9's light properties of a block id, for relighting: Block.getLightOpacity (0..255) and getLightValue. */
@@ -75,6 +109,11 @@ public final class ClientWorld {
      * relighting touches the same few sections cell after cell, so a queue would hand most of them out many times.
      */
     private final java.util.Set<Long> changed = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /**
+     * Sections whose block states changed (not their light, not a neighbor's halo), for consumers that read only
+     * a section's own blocks, such as chest discovery ({@link #drainBlockChanges}).
+     */
+    private final java.util.Set<Long> blockChanged = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final boolean skyLight;
     private final WorldBorder border = new WorldBorder();
     /** Relights after block changes once {@link #lightRules} are set; null until then. */
@@ -235,6 +274,15 @@ public final class ClientWorld {
         return true;
     }
 
+    /** Whether a section holds no blocks at all: outside 0..15, in an unloaded column, or never sent. */
+    public boolean sectionAbsent(int sectionX, int sectionY, int sectionZ) {
+        if (sectionY < 0 || sectionY >= SECTIONS) {
+            return true;
+        }
+        Column column = column(sectionX, sectionZ);
+        return column == null || column.sections[sectionY] == null;
+    }
+
     static int cell(int x, int y, int z) {
         return (y & 15) << 8 | (z & 15) << 4 | x & 15;
     }
@@ -259,8 +307,13 @@ public final class ClientWorld {
         if (column == null) {
             return 0;
         }
-        short[] heights = column.precipitation;
-        if (heights == null) {
+        Heights cached = column.precipitation;
+        int version = column.blocksVersion.get();
+        short[] heights;
+        if (cached != null && cached.version() == version && cached.rule() == stops) {
+            heights = cached.values();
+        } else {
+            // Read the version before the sections: a change racing this computation bumps it past `version`.
             heights = new short[256];
             for (int cell = 0; cell < 256; cell++) {
                 int localX = cell & 15;
@@ -278,7 +331,7 @@ public final class ClientWorld {
                 }
                 heights[cell] = (short) height;
             }
-            column.precipitation = heights;
+            column.precipitation = new Heights(version, heights, stops);
         }
         return heights[(z & 15) << 4 | x & 15];
     }
@@ -309,10 +362,10 @@ public final class ClientWorld {
             states[index] = section;
         }
         for (int index = 0; index < count; index++) {
-            blockLight[index] = data.readBytes(2048);
+            blockLight[index] = Section.internLight(data.readBytes(2048));
         }
         for (int index = 0; index < count; index++) {
-            sky[index] = skyLight ? data.readBytes(2048) : new byte[2048];
+            sky[index] = skyLight ? Section.internLight(data.readBytes(2048)) : Section.ZERO_LIGHT;
         }
         byte[] biomes = groundUp && data.remaining() >= 256 ? data.readBytes(256) : null;
         Column column = groundUp ? new Column() : columns.computeIfAbsent(key, ignored -> new Column());
@@ -336,12 +389,12 @@ public final class ClientWorld {
         for (int y = 0; y < SECTIONS; y++) {
             if (groundUp || (mask >> y & 1) != 0) {
                 markAround(chunkX, y, chunkZ);
+                blockChanged.add(sectionKey(chunkX, y, chunkZ));
             }
         }
     }
 
     private void fillSections(Column column, int mask, char[][] states, byte[][] blockLight, byte[][] sky) {
-        column.precipitation = null;
         int index = 0;
         for (int y = 0; y < SECTIONS; y++) {
             if ((mask >> y & 1) != 0) {
@@ -349,6 +402,7 @@ public final class ClientWorld {
                 index++;
             }
         }
+        column.blocksChanged();
     }
 
     public void unload(int chunkX, int chunkZ) {
@@ -356,88 +410,167 @@ public final class ClientWorld {
             columnVersion++;
             for (int y = 0; y < SECTIONS; y++) {
                 markAround(chunkX, y, chunkZ);
+                blockChanged.add(sectionKey(chunkX, y, chunkZ));
             }
         }
     }
 
-    /** One block change. Light is left as the server last sent it (the client does not relight yet). */
+    /** One block change, relit as vanilla's Chunk.setBlockState and World.checkLight do. */
     public void setBlock(int x, int y, int z, int state) {
-        if (y < 0 || y > 255) {
+        if (change(x, y, z, state, null)) {
+            changedAt(x, y, z);
+            Relighter light = relighter;
+            if (light != null) {
+                light.publish();
+            }
+        }
+    }
+
+    /**
+     * Several changes in one column, as Multi Block Change carries them: (x | z << 4 | y << 8, state) pairs.
+     * Applied in order, each relit before the next as vanilla's handleMultiBlockChange does; light is published
+     * once.
+     */
+    public void setBlocks(int chunkX, int chunkZ, int[] positions, int[] states, int count) {
+        if (columns.get(columnKey(chunkX, chunkZ)) == null) {
             return;
+        }
+        Batch batch = new Batch();
+        for (int index = 0; index < count; index++) {
+            int x = chunkX * 16 + (positions[index] & 15);
+            int y = positions[index] >> 8 & 255;
+            int z = chunkZ * 16 + (positions[index] >> 4 & 15);
+            if (change(x, y, z, states[index], batch)) {
+                changedAt(x, y, z);
+            }
+        }
+        Relighter light = relighter;
+        if (light != null) {
+            light.publish();
+        }
+    }
+
+    /**
+     * Sets each (x, y, z) triple to air, in order, as Explosion.doExplosionB does on the client: each change is
+     * relit before the next, identical states are skipped, each touched section is copied once.
+     */
+    public void clearBlocks(int[] positions) {
+        Batch batch = new Batch();
+        for (int index = 0; index + 2 < positions.length; index += 3) {
+            int x = positions[index];
+            int y = positions[index + 1];
+            int z = positions[index + 2];
+            if (change(x, y, z, 0, batch)) {
+                changedAt(x, y, z);
+            }
+        }
+        Relighter light = relighter;
+        if (light != null) {
+            light.publish();
+        }
+    }
+
+    /**
+     * Sections copied by one batch of changes. A copy is published at its first change and the batch's later
+     * changes write into it in place: each is one whole char, so a reader sees the world between two of the
+     * batch's changes, as it would between two packets, and the cells it reads are re-meshed afterwards.
+     */
+    private static final class Batch {
+        private final java.util.IdentityHashMap<Section, Boolean> owned = new java.util.IdentityHashMap<>();
+    }
+
+    /**
+     * Applies one change and its relighting (not published); false when nothing changed (outside the world, an
+     * unloaded column, or the state it already had: Chunk.setBlockState returns before relighting then).
+     */
+    private boolean change(int x, int y, int z, int state, Batch batch) {
+        if (y < 0 || y > 255) {
+            return false;
         }
         Column column = column(x >> 4, z >> 4);
         if (column == null) {
-            return;
+            return false;
         }
         Relighter light = relighter;
-        int oldId = state(x, y, z) >> 4;
-        int oldHeight = light == null ? 0 : height(x, z, light.rules());
+        int cell = cell(x, y, z);
+        int oldId;
+        int oldHeight;
         synchronized (column) {
             Section section = column.sections[y >> 4];
-            if (section == null) {
-                section = empty();
+            int old = section == null ? 0 : section.states[cell];
+            if (old == state) {
+                return false;
             }
-            char[] states = section.states.clone();
-            states[cell(x, y, z)] = (char) state;
-            column.sections[y >> 4] = new Section(states, section.blockLight, section.skyLight);
-            column.precipitation = null;
-            column.heights = null;
+            oldId = old >> 4;
+            oldHeight = light == null ? 0 : height(x, z, light.rules());
+            if (section != null && batch != null && batch.owned.containsKey(section)) {
+                section.states[cell] = (char) state;
+            } else {
+                Section base = section == null ? empty() : section;
+                char[] states = base.states.clone();
+                states[cell] = (char) state;
+                Section copy = new Section(states, base.blockLight, base.skyLight);
+                column.sections[y >> 4] = copy;
+                if (batch != null) {
+                    batch.owned.put(copy, Boolean.TRUE);
+                }
+            }
+            int version = column.blocksVersion.get();
+            column.blocksChanged();
+            updateHeights(column, version, x & 15, y, z & 15, state >> 4);
         }
-        changedAt(x, y, z);
         if (light != null) {
             light.changed(x, y, z, oldId, state >> 4, oldHeight);
-            light.publish();
+        }
+        return true;
+    }
+
+    /**
+     * Carries the column's height caches across one block change instead of letting the next reader rebuild all
+     * 256 entries: a block at or above the top raises it; removing the top block scans only that column down.
+     * Runs under the column's lock, right after the change moved the version from {@code version}.
+     */
+    private void updateHeights(Column column, int version, int localX, int y, int localZ, int newId) {
+        Heights heights = column.heights;
+        if (heights != null && heights.version() == version && heights.rule() instanceof LightRules rules) {
+            column.heights = moved(column, heights, version + 1, localX, y, localZ,
+                    rules.opacity(newId) != 0, id -> rules.opacity(id) != 0);
+        }
+        Heights precipitation = column.precipitation;
+        if (precipitation != null && precipitation.version() == version
+                && precipitation.rule() instanceof java.util.function.IntPredicate stops) {
+            column.precipitation = moved(column, precipitation, version + 1, localX, y, localZ, stops.test(newId),
+                    stops);
         }
     }
 
-    /** Several changes in one column, as Multi Block Change carries them: (x | z << 4 | y << 8, state) pairs. */
-    public void setBlocks(int chunkX, int chunkZ, int[] positions, int[] states, int count) {
-        Column column = columns.get(columnKey(chunkX, chunkZ));
-        if (column == null) {
-            return;
-        }
-        Relighter light = relighter;
-        int[] oldIds = new int[count];
-        int[] oldHeights = new int[count];
-        for (int index = 0; light != null && index < count; index++) {
-            int x = chunkX * 16 + (positions[index] & 15);
-            int z = chunkZ * 16 + (positions[index] >> 4 & 15);
-            oldIds[index] = state(x, positions[index] >> 8 & 255, z) >> 4;
-            oldHeights[index] = height(x, z, light.rules());
-        }
-        synchronized (column) {
-            Section[] copies = new Section[SECTIONS];
-            for (int index = 0; index < count; index++) {
-                int y = positions[index] >> 8 & 255;
-                int sectionY = y >> 4;
-                if (copies[sectionY] == null) {
-                    Section section = column.sections[sectionY] == null ? empty() : column.sections[sectionY];
-                    copies[sectionY] = new Section(section.states.clone(), section.blockLight, section.skyLight);
+    private static Heights moved(Column column, Heights heights, int version, int localX, int y, int localZ,
+                                 boolean stopsHere, java.util.function.IntPredicate stops) {
+        int cell = localZ << 4 | localX;
+        int height = heights.values()[cell];
+        int moved = height;
+        if (stopsHere && y + 1 > height) {
+            moved = y + 1;
+        } else if (!stopsHere && y + 1 == height) {
+            moved = 0;
+            for (int below = y - 1; below >= 0; below--) {
+                Section section = column.sections[below >> 4];
+                if (section == null) {
+                    below &= ~15;
+                    continue;
                 }
-                int x = positions[index] & 15;
-                int z = positions[index] >> 4 & 15;
-                copies[sectionY].states[cell(x, y, z)] = (char) states[index];
-            }
-            for (int y = 0; y < SECTIONS; y++) {
-                if (copies[y] != null) {
-                    column.sections[y] = copies[y];
+                if (stops.test(section.states[(below & 15) << 8 | cell] >> 4)) {
+                    moved = below + 1;
+                    break;
                 }
             }
-            column.precipitation = null;
-            column.heights = null;
         }
-        for (int index = 0; index < count; index++) {
-            changedAt(chunkX * 16 + (positions[index] & 15), positions[index] >> 8 & 255,
-                    chunkZ * 16 + (positions[index] >> 4 & 15));
+        if (moved == height) {
+            return new Heights(version, heights.values(), heights.rule());
         }
-        if (light != null) {
-            for (int index = 0; index < count; index++) {
-                light.changed(chunkX * 16 + (positions[index] & 15), positions[index] >> 8 & 255,
-                        chunkZ * 16 + (positions[index] >> 4 & 15), oldIds[index], states[index] >> 4,
-                        oldHeights[index]);
-            }
-            light.publish();
-        }
+        short[] values = heights.values().clone();
+        values[cell] = (short) moved;
+        return new Heights(version, values, heights.rule());
     }
 
     /** A section of air for a block set where none was: lit by the sky where the dimension has one. */
@@ -468,8 +601,12 @@ public final class ClientWorld {
         if (column == null) {
             return 0;
         }
-        short[] heights = column.heights;
-        if (heights == null) {
+        Heights cached = column.heights;
+        int version = column.blocksVersion.get();
+        short[] heights;
+        if (cached != null && cached.version() == version && cached.rule() == rules) {
+            heights = cached.values();
+        } else {
             heights = new short[256];
             for (int cell = 0; cell < 256; cell++) {
                 int height = 0;
@@ -485,7 +622,7 @@ public final class ClientWorld {
                 }
                 heights[cell] = (short) height;
             }
-            column.heights = heights;
+            column.heights = new Heights(version, heights, rules);
         }
         return heights[(z & 15) << 4 | x & 15];
     }
@@ -500,8 +637,11 @@ public final class ClientWorld {
         return section != null ? section : empty();
     }
 
-    /** Publishes relit light for a section, keeping its current states. */
-    void publishLight(int chunkX, int sectionY, int chunkZ, Section lit) {
+    /**
+     * Publishes relit light for a section, keeping its current states. {@code box} is the local box of changed
+     * cells (min x, y, z, max x, y, z, four bits each): only sections whose two-block halo reaches it re-mesh.
+     */
+    void publishLight(int chunkX, int sectionY, int chunkZ, Section lit, int box) {
         Column column = column(chunkX, chunkZ);
         if (column == null) {
             return;
@@ -511,12 +651,30 @@ public final class ClientWorld {
             column.sections[sectionY] = new Section(current != null ? current.states : lit.states, lit.blockLight,
                     lit.skyLight);
         }
-        markAround(chunkX, sectionY, chunkZ);
+        int x = chunkX * 16;
+        int y = sectionY * 16;
+        int z = chunkZ * 16;
+        markRange(x + (box & 15) - 2, y + (box >> 4 & 15) - 2, z + (box >> 8 & 15) - 2,
+                x + (box >> 12 & 15) + 2, y + (box >> 16 & 15) + 2, z + (box >> 20 & 15) + 2);
+    }
+
+    /** Every section holding a cell of the box (block coordinates, inclusive), for re-meshing. */
+    private void markRange(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        int lowY = Math.max(0, minY >> 4);
+        int highY = Math.min(SECTIONS - 1, maxY >> 4);
+        for (int cz = minZ >> 4; cz <= maxZ >> 4; cz++) {
+            for (int cy = lowY; cy <= highY; cy++) {
+                for (int cx = minX >> 4; cx <= maxX >> 4; cx++) {
+                    changed.add(sectionKey(cx, cy, cz));
+                }
+            }
+        }
     }
 
     public void clear() {
         columns.clear();
         changed.clear();
+        blockChanged.clear();
     }
 
     /** Sections whose meshes depend on a cell: its own, and neighbors whose halo (two blocks) reaches it. */
@@ -524,6 +682,7 @@ public final class ClientWorld {
         int sectionX = x >> 4;
         int sectionY = y >> 4;
         int sectionZ = z >> 4;
+        blockChanged.add(sectionKey(sectionX, sectionY, sectionZ));
         int lowX = (x - 2) >> 4;
         int highX = (x + 2) >> 4;
         int lowY = Math.max(0, (y - 2) >> 4);
@@ -550,6 +709,15 @@ public final class ClientWorld {
                 for (int dx = -1; dx <= 1; dx++) {
                     changed.add(sectionKey(chunkX + dx, y, chunkZ + dz));
                 }
+            }
+        }
+    }
+
+    /** Hands every section whose own block states changed since the last call to {@code consumer}, once each. */
+    public void drainBlockChanges(LongConsumer consumer) {
+        for (Long key : blockChanged) {
+            if (blockChanged.remove(key)) {
+                consumer.accept(key);
             }
         }
     }

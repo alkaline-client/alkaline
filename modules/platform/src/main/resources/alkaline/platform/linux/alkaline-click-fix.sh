@@ -8,7 +8,7 @@
 # script adds that quirk for all mice to the administrator's override file, inside markers so it can be removed
 # again without touching anything else in the file.
 #
-# Usage, as root (for example: pkexec /bin/sh alkaline-click-fix.sh install):
+# Usage, as root (Alkaline runs: pkexec /bin/sh -s install < alkaline-click-fix.sh):
 #   install   add the quirk          remove   take it out again          status   report whether it is there
 # Takes effect when the mouse is reconnected or after logging out and back in.
 set -eu

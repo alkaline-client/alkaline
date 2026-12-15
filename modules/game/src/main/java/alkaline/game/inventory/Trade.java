@@ -5,7 +5,7 @@ package alkaline.game.inventory;
  * gives, and whether it is used up for now.
  */
 public record Trade(ItemStack first, ItemStack second, ItemStack result, boolean disabled, int uses, int maxUses) {
-    /** MerchantRecipeList.func_181078_a: the same item and damage, and the offered tag holds the wanted one. */
+    /** Whether an offered stack pays for a wanted one: the same item and damage, and the offered tag holds the wanted one. */
     static boolean pays(ItemStack offered, ItemStack wanted) {
         if (offered == null || wanted == null || offered.id() != wanted.id() || offered.damage() != wanted.damage()) {
             return false;

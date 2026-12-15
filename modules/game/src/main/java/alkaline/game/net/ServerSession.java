@@ -1,17 +1,19 @@
 package alkaline.game.net;
 
-import alkaline.game.data.nbt.NBTTagCompound;
+import alkaline.game.data.nbt.NbtCompound;
 import alkaline.game.entity.Metadata;
 import alkaline.game.inventory.ItemStack;
 import alkaline.game.inventory.Trade;
 import alkaline.game.world.ClientWorld;
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -154,7 +156,7 @@ public final class ServerSession implements AutoCloseable {
     }
 
     /** Update Entity NBT (vanilla's client only reads it for the camera entity; nothing sends it in practice). */
-    public record EntityNbt(int entityId, NBTTagCompound nbt) implements Event {
+    public record EntityNbt(int entityId, NbtCompound nbt) implements Event {
     }
 
     public record Experience(float progress, int level, int total) implements Event {
@@ -259,7 +261,7 @@ public final class ServerSession implements AutoCloseable {
     }
 
     /** A tile entity's data: action 1 spawner, 2 command block, 3 beacon, 4 skull, 5 flower pot, 6 banner. */
-    public record BlockEntity(int x, int y, int z, int action, NBTTagCompound nbt) implements Event {
+    public record BlockEntity(int x, int y, int z, int action, NbtCompound nbt) implements Event {
     }
 
     /** A sign's four lines (chat components). */
@@ -332,17 +334,47 @@ public final class ServerSession implements AutoCloseable {
     public static final int DIG_START = 0, DIG_ABORT = 1, DIG_FINISH = 2, DROP_STACK = 3, DROP_ITEM = 4,
             RELEASE_USE_ITEM = 5;
 
+    /** How long a play connection may stay silent before it counts as lost (vanilla: 30 s). */
+    static final int PLAY_READ_TIMEOUT_MILLIS = 30_000;
+    /** Undrained events past which the session disconnects; far above any healthy backlog. */
+    static final int MAX_QUEUED_EVENTS = 1 << 18;
+    /** The client brand announced on join (MC|Brand); servers' rules may require it to be truthful. */
+    static final String CLIENT_BRAND = "alkaline";
+
     private final Connection connection;
     private final Login.Result profile;
+    /**
+     * Events the game thread has not drained yet. Bounded: a game thread that stops draining (a stall, a hang)
+     * must not let a server grow it without limit, so past {@link #MAX_QUEUED_EVENTS} the session disconnects.
+     */
     private final ConcurrentLinkedQueue<Event> events = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger queuedEvents = new AtomicInteger();
     private final Thread reader;
     private volatile ClientWorld world = new ClientWorld(true);
     /** The block light rules every world of this session relights with; null: no relighting. */
     private volatile ClientWorld.LightRules lightRules;
     private volatile boolean closed;
-    private int entityId;
+    /** Written by the network thread on Join Game, read by the game thread. */
+    private volatile int entityId;
     private volatile String locale = "en_US";
     private volatile int viewDistance = 8;
+    /** Sees every play packet as received, before it is handled (replay recording); null for none. */
+    private volatile PacketTap tap;
+
+    /** Something that keeps the server's play packets (a replay recorder); called on the network thread. */
+    public interface PacketTap {
+        /**
+         * One packet as received, its id first; read it without consuming (see {@link PacketBuffer#copyRemaining}).
+         *
+         * @param nanos {@link System#nanoTime} when it was read
+         */
+        void received(long nanos, PacketBuffer packet);
+    }
+
+    /** Hands every play packet from now on to {@code value} (null stops); it runs on the network thread. */
+    public void tap(PacketTap value) {
+        tap = value;
+    }
 
     private ServerSession(Connection connection, Login.Result profile) {
         this.connection = connection;
@@ -358,12 +390,24 @@ public final class ServerSession implements AutoCloseable {
      */
     public static ServerSession connect(String host, int port, String typedHost, String username,
                                         Login.SessionJoin session) throws IOException {
+        return connect(host, port, typedHost, username, session, null);
+    }
+
+    /**
+     * As {@link #connect(String, int, String, String, Login.SessionJoin)}, with {@code tap} seeing every play packet
+     * from the first (Join Game and the first chunks arrive before this method could return).
+     */
+    public static ServerSession connect(String host, int port, String typedHost, String username,
+                                        Login.SessionJoin session, PacketTap tap) throws IOException {
         Connection connection = Connection.open(host, port, 10_000);
         try {
             connection.readTimeout(30_000);
             Login.Result profile = Login.login(connection, typedHost, port, username, session);
             ServerSession result = new ServerSession(connection, profile);
-            connection.readTimeout(0);
+            // Vanilla's ReadTimeoutHandler drops a connection after 30 s of silence; servers send keep-alives far
+            // more often, so a longer gap means a half-open connection (router drop, frozen server).
+            connection.readTimeout(PLAY_READ_TIMEOUT_MILLIS);
+            result.tap = tap;
             result.reader.start();
             return result;
         } catch (IOException | RuntimeException failure) {
@@ -393,6 +437,7 @@ public final class ServerSession implements AutoCloseable {
     public void drainEvents(Consumer<Event> consumer) {
         Event event;
         while ((event = events.poll()) != null) {
+            queuedEvents.decrementAndGet();
             consumer.accept(event);
         }
     }
@@ -405,7 +450,8 @@ public final class ServerSession implements AutoCloseable {
         }
         try {
             connection.send(packetId, body);
-        } catch (IOException failure) {
+        } catch (IOException | RuntimeException failure) {
+            // A send racing a disconnect fails here; it must never reach the game thread as an exception.
             fail("Connection lost: " + failure.getMessage());
         }
     }
@@ -607,8 +653,14 @@ public final class ServerSession implements AutoCloseable {
         try {
             while (!closed) {
                 PacketBuffer packet = connection.read();
+                PacketTap listener = tap;
+                if (listener != null) {
+                    listener.received(System.nanoTime(), packet);
+                }
                 handle(packet.readVarInt(), packet);
             }
+        } catch (SocketTimeoutException silent) {
+            fail("Timed out: the server sent nothing for " + PLAY_READ_TIMEOUT_MILLIS / 1000 + " seconds.");
         } catch (IOException | RuntimeException failure) {
             if (!closed) {
                 fail(failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage());
@@ -643,8 +695,8 @@ public final class ServerSession implements AutoCloseable {
                 world = newWorld(dimension == 0);
                 // As vanilla's handleJoinGame does: the server decodes play packets only after sending this one.
                 writeClientSettings();
-                connection.send(0x17, new PacketBuffer().writeString("MC|Brand").writeString("vanilla"));
-                events.add(new JoinGame(entityId, gameMode, dimension, difficulty, levelType));
+                connection.send(0x17, new PacketBuffer().writeString("MC|Brand").writeString(CLIENT_BRAND));
+                enqueue(new JoinGame(entityId, gameMode, dimension, difficulty, levelType));
             }
             case 0x07 -> {
                 int dimension = in.readInt();
@@ -652,7 +704,7 @@ public final class ServerSession implements AutoCloseable {
                 int gameMode = in.readUnsignedByte();
                 String levelType = in.readString();
                 world = newWorld(dimension == 0);
-                events.add(new Respawn(dimension, difficulty, gameMode, levelType));
+                enqueue(new Respawn(dimension, difficulty, gameMode, levelType));
             }
             case 0x21 -> {
                 int chunkX = in.readInt();
@@ -724,17 +776,15 @@ public final class ServerSession implements AutoCloseable {
                     positions[index + 2] = in.readByte() + (int) z;
                 }
                 // NetHandlerPlayClient.handleExplosion: Explosion.doExplosionB clears the blocks client-side.
-                for (int index = 0; index < positions.length; index += 3) {
-                    world.setBlock(positions[index], positions[index + 1], positions[index + 2], 0);
-                }
-                events.add(new Explosion(x, y, z, strength, in.readFloat(), in.readFloat(), in.readFloat()));
+                world.clearBlocks(positions);
+                enqueue(new Explosion(x, y, z, strength, in.readFloat(), in.readFloat(), in.readFloat()));
             }
             case 0x40 -> fail(in.readString());
             case 0x46 -> connection.compression(in.readVarInt());
             default -> {
                 Event event = decode(id, in);
                 if (event != null) {
-                    events.add(event);
+                    enqueue(event);
                 }
             }
         }
@@ -1156,10 +1206,19 @@ public final class ServerSession implements AutoCloseable {
         return value * 360.0F / 256.0F;
     }
 
+    private void enqueue(Event event) {
+        if (queuedEvents.incrementAndGet() > MAX_QUEUED_EVENTS) {
+            queuedEvents.decrementAndGet();
+            fail("The game stopped handling server packets (" + MAX_QUEUED_EVENTS + " waiting).");
+            return;
+        }
+        events.add(event);
+    }
+
     private void fail(String reason) {
         if (!closed) {
             closed = true;
-            events.add(new Disconnected(reason));
+            events.add(new Disconnected(reason)); // past the bound: it must always arrive
             connection.close();
         }
     }

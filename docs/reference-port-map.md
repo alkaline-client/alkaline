@@ -28,3 +28,22 @@ Keep renderer calls out of game logic. Game logic provides state or frame data; 
 ## Ported client-oriented foundations
 
 The current `modules/game` ports cover block/vector geometry and collision, NBT data, deterministic terrain-noise generators, camera mouse smoothing, and frame-time sample storage. These are reusable foundations, not a complete Minecraft client. Keep future ports client-oriented and add deterministic tests before connecting them to the running client.
+
+## 26.x reference (modern family)
+
+[Decision 0029](decisions/0029-multi-version-1-8-9-and-26-3.md) approves porting 26.x behaviour and geometry from
+Mojang's unobfuscated jars. The reference is a local decompile in the ignored `reference/<id>/` directory (for
+example `reference/26.3/`). It is read-only: never compile it or commit the raw tree. Ports written with it as reference, and the Minecraft
+assets Alkaline needs, are committed under the decision's porting policy.
+
+| Reference area (26.3 package) | Alkaline location | Port policy |
+| --- | --- | --- |
+| `net/minecraft/network/protocol/**` | `modules/protocol-modern` | Port codecs; packet ids come from the version bundle, release-to-release structure changes are variants keyed by protocol number |
+| `net/minecraft/world/level/chunk` (paletted containers), `world/level/lighting` | `modules/game`, `modules/protocol-modern` | Port wire decoding into the shared `char` state cells and nibble light |
+| `net/minecraft/world/entity/**` movement and combat (`LivingEntity`, `Player`, attributes) | `modules/game` | Port client-side prediction exactly; test against recorded server corrections |
+| `net/minecraft/client/model/**`, `client/renderer/entity/**`, `client/renderer/blockentity/**` | Entity geometry in the version store plus `modules/renderer` scene inputs | Convert cuboid geometry to data; port animation code only where data cannot express it |
+| `net/minecraft/world/level/block/**` shapes, light, flags | Version store, through `tools/version-extract`'s block probe; overlays in `tools/version-extract/sources/overlays/` | Probe through public API where it exposes the fact; otherwise an overlay naming its source class |
+| `net/minecraft/data/**` (server jar) | `tools/version-extract` | Run as a child process for reports; do not port |
+| `com/mojang/renderpearl` (Mojang's Vulkan renderer) | none | Behavioural reference only; Alkaline keeps its own renderer architecture |
+
+Name the reference class in each port's commit and, where the origin is not obvious, in a source comment.

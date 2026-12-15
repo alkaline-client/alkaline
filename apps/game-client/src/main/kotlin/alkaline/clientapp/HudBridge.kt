@@ -1,5 +1,6 @@
 package alkaline.clientapp
 
+import alkaline.client.modules.Modules
 import alkaline.client.settings.ClientSettings
 import alkaline.config.ConfigSnapshot
 import alkaline.game.inventory.Inventory
@@ -11,6 +12,7 @@ import alkaline.ui.hud.ContainerView
 import alkaline.ui.hud.EnchantOffer
 import alkaline.ui.hud.HudChat
 import alkaline.ui.hud.HudChatAction
+import alkaline.ui.hud.HudCount
 import alkaline.ui.hud.HudEffect
 import alkaline.ui.hud.HudFrame
 import alkaline.ui.hud.HudItem
@@ -18,6 +20,8 @@ import alkaline.ui.hud.HudPlayer
 import alkaline.ui.hud.HudScore
 import alkaline.ui.hud.HudSprites
 import alkaline.ui.hud.TradeOffer
+import kotlin.math.floor
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -31,18 +35,118 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
 
     private var chatOwner: PlaySession? = null
     private var chatVersion = -1
+    private var chatStacked = false
     private var chatCache = emptyList<HudChat>()
 
-    /** Every kept chat line, rebuilt only when one arrives: the open chat scrolls through all of them. */
-    private fun chatLines(play: PlaySession): List<HudChat> {
-        if (play !== chatOwner || play.chatVersion() != chatVersion) {
+    // HUD rows derived from the scoreboard and player list, rebuilt only when their owners' versions move
+    private var sidebarSource: alkaline.game.state.Scoreboard.Sidebar? = null
+    private var sidebarRows = emptyList<HudScore>()
+    private var playersSource: List<alkaline.game.state.PlayerList.Player>? = null
+    private var playersBoardVersion = -1
+    private var playerRows = emptyList<HudPlayer>()
+
+    private var cachedSettings: ConfigSnapshot? = null
+    private var cachedKeyLabels = emptyList<String>()
+    private var lastPublishedTick = 0L
+    private var hadFadingChat = false
+
+    private var invOwner: Inventory? = null
+    private val lastInvSlots = arrayOfNulls<ItemStack>(Inventory.SLOTS)
+    private var lastInvSelected = -1
+    private var lastInvNeedsIcons = false
+    private var lastShowItems = false
+    private var cachedHotbar: List<HudItem?> = List(9) { null }
+    private var cachedArmor: List<HudItem?> = List(4) { null }
+    private var cachedHeld: HudItem? = null
+    private var cachedCounts: List<HudCount> = emptyList()
+
+    private var tooltipContainer: Any? = null
+    private var tooltipHovered = -1
+    private var tooltipStack: ItemStack? = null
+    private var tooltipCursor: ItemStack? = null
+    private var cachedTooltip: List<String> = emptyList()
+
+    private fun cachedKeyLabels(settings: ConfigSnapshot): List<String> {
+        if (settings !== cachedSettings) {
+            cachedSettings = settings
+            cachedKeyLabels = keyLabels(settings)
+        }
+        return cachedKeyLabels
+    }
+
+    /**
+     * Advances the published HUD tick only when a visible tick-driven animation is active (fading chat, hurt
+     * flash, regeneration wave, low-health heart shake, or starving hunger shake) or on the exact tick the last
+     * fading chat line expires. Idle ticks keep the previous tick so [HudFrame.equals] suppresses no-op Compose
+     * recompositions and CPU rasters (F06).
+     */
+    private fun effectiveTick(
+        rawTick: Long, chat: List<HudChat>, chatFadeSeconds: Int, chatLines: Int,
+        hurtTicks: Int, regeneration: Boolean, health: Float, saturation: Float,
+    ): Long {
+        val fadeTicks = chatFadeSeconds * 20L
+        var fading = false
+        val limit = minOf(chat.size, chatLines)
+        for (i in 0 until limit) {
+            if (rawTick - chat[i].ageTicks < fadeTicks) {
+                fading = true
+                break
+            }
+        }
+        val needsTick = fading || hadFadingChat || hurtTicks > 0 || regeneration
+            || (health > 0f && health <= 4f) || saturation <= 0f
+        hadFadingChat = fading
+        if (needsTick) {
+            lastPublishedTick = rawTick
+        }
+        return lastPublishedTick
+    }
+
+    private fun sidebarRows(sidebar: alkaline.game.state.Scoreboard.Sidebar?): List<HudScore> {
+        if (sidebar !== sidebarSource) {
+            sidebarSource = sidebar
+            sidebarRows = sidebar?.lines()?.map { HudScore(it.text(), it.score()) } ?: emptyList()
+        }
+        return sidebarRows
+    }
+
+    /** The first 80 listed players in tab order; [PlayerList.sorted] returns the same list until something changes. */
+    private fun playerRows(play: PlaySession, chat: ChatText): List<HudPlayer> {
+        val board = play.scoreboard()
+        val sorted = play.players().sorted(board)
+        if (sorted !== playersSource || board.version() != playersBoardVersion) {
+            playersSource = sorted
+            playersBoardVersion = board.version()
+            playerRows = sorted.take(80).map { entry ->
+                HudPlayer(entry.displayNameJson()?.let(chat::legacy) ?: board.format(entry.name() ?: "?"),
+                    entry.ping(), entry.gameMode() == 3)
+            }
+        }
+        return playerRows
+    }
+
+    /**
+     * Every kept chat line, rebuilt only when one arrives: the open chat scrolls through all of them. With [stack],
+     * a run of identical lines is one line that counts them, keeping the newest one's arrival.
+     */
+    private fun chatLines(play: PlaySession, stack: Boolean): List<HudChat> {
+        if (play !== chatOwner || play.chatVersion() != chatVersion || stack != chatStacked) {
             chatOwner = play
             chatVersion = play.chatVersion()
-            chatCache = play.chat().map { line ->
-                HudChat(line.text(), line.tick(), line.serial(), line.actions().map {
+            chatStacked = stack
+            val lines = ArrayList<HudChat>(play.chat().size)
+            var previous: PlaySession.ChatLine? = null
+            for (line in play.chat()) { // newest first
+                if (stack && previous != null && line.text() == previous.text() && line.actions() == previous.actions()) {
+                    lines[lines.lastIndex] = lines.last().copy(repeats = lines.last().repeats + 1)
+                    continue
+                }
+                previous = line
+                lines += HudChat(line.text(), line.tick(), line.serial(), line.actions().map {
                     HudChatAction(it.start(), it.end(), it.click(), it.value(), it.hover(), it.insertion())
                 })
             }
+            chatCache = lines
         }
         return chatCache
     }
@@ -50,80 +154,155 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
     fun frame(
         play: PlaySession, settings: ConfigSnapshot, fps: Int, server: String, leftCps: Int, rightCps: Int,
         keys: Int, showPlayers: Boolean, chat: ChatText, movementStatus: String = "", targetKeepMillis: Long = 5000L,
+        stackChat: Boolean = true, chatFadeSeconds: Int = 10, chatLines: Int = 10, profile: ConfigSnapshot? = null,
     ): HudFrame {
         val now = System.currentTimeMillis()
         val combat = play.combat()
         val player = play.player()
         val inventory = play.inventory()
+        val containerOpen = play.containerOpen()
+
+        val showFps = profile == null || profile.get(Modules.FPS.enabled())
+        val showCoords = profile == null || profile.get(Modules.COORDINATES.enabled())
+        val showFacing = showCoords && (profile == null || profile.get(Modules.COORDINATES_FACING))
+        val showSpeed = profile == null || profile.get(Modules.SPEED.enabled())
+        val showPing = profile == null || profile.get(Modules.PING.enabled())
+        val showServer = profile == null || profile.get(Modules.SERVER.enabled())
+        val showKeystrokes = profile == null || profile.get(Modules.KEYSTROKES.enabled())
+        val showCps = (profile == null || profile.get(Modules.CPS.enabled()))
+            || (showKeystrokes && (profile == null || (profile.get(Modules.KEYSTROKES_MOUSE) && profile.get(Modules.KEYSTROKES_CPS))))
+        val showPotions = profile == null || profile.get(Modules.POTIONS.enabled())
+        val showScoreboard = profile == null || profile.get(Modules.SCOREBOARD.enabled())
+        val showTarget = profile == null || profile.get(Modules.TARGET.enabled())
+        val showArmor = profile == null || profile.get(Modules.ARMOR.enabled())
+        val showItems = profile == null || profile.get(Modules.ITEMS.enabled())
+        val showToggleSprint = profile == null
+            || (profile.get(Modules.TOGGLE_SPRINT.enabled()) && profile.get(Modules.TOGGLE_SPRINT_READOUT))
+        val showReach = profile == null || profile.get(Modules.REACH.enabled())
+        val showCombo = profile == null || profile.get(Modules.COMBO.enabled())
+        val showHotbar = containerOpen || profile == null || profile.get(Modules.HOTBAR.enabled())
+        val showStatus = profile == null || profile.get(Modules.STATUS.enabled())
+
+        refreshInventory(inventory, showItems)
+
         val dx = player.x - player.previousX
         val dz = player.z - player.previousZ
-        val sidebar = play.scoreboard().sidebar()
-        val listed = play.players()
-        return HudFrame(
-            fps = fps,
-            x = player.x,
-            y = player.y,
-            z = player.z,
-            yaw = player.yaw,
-            speed = (sqrt(dx * dx + dz * dz) * 20.0).toFloat(),
-            ping = listed.get(play.self())?.ping() ?: -1,
-            server = server,
-            leftCps = leftCps,
-            rightCps = rightCps,
-            keys = keys,
-            keyLabels = listOf(
-                ClientSettings.KEY_FORWARD, ClientSettings.KEY_LEFT, ClientSettings.KEY_BACK, ClientSettings.KEY_RIGHT,
-                ClientSettings.KEY_JUMP,
-            ).map { label(settings.get(it)) },
-            health = player.health,
-            hurtTicks = player.hurtTime,
-            food = player.food,
-            saturation = play.saturation(),
-            maxHealth = play.maxHealth(),
-            absorption = play.absorption(),
-            heartEffect = if (play.amplifier(19) >= 0) 1 else if (play.amplifier(20) >= 0) 2 else 0,
-            hungerEffect = play.amplifier(17) >= 0,
-            regeneration = play.amplifier(10) >= 0,
-            riding = play.riding(),
-            armor = inventory.armorPoints(),
-            air = play.air(),
-            experience = play.experience(),
-            level = play.level(),
-            gameMode = play.gameMode(),
-            hotbar = List(9) { slot -> item(inventory.hotbar(slot)) },
-            selected = inventory.selected(),
-            effects = play.effects().values.map { effect ->
+        val rawSpeed = if (showSpeed) (sqrt(dx * dx + dz * dz) * 20.0).toFloat() else 0f
+        val quantizedSpeed = if (showSpeed) (rawSpeed * 10f).roundToInt() / 10f else 0f
+        val quantizedYaw = if (showFacing) Math.floorMod((player.yaw / 45f).roundToInt(), 8) * 45f else 0f
+        val sidebar = if (showScoreboard) play.scoreboard().sidebar() else null
+        val listed = if (showPing) play.players() else null
+        val chatItems = chatLines(play, stackChat)
+        val regen = play.amplifier(10) >= 0
+        val sat = play.saturation()
+        val effects = if (showPotions) {
+            play.effects().values.map { effect ->
+                // Effects display M:SS (whole seconds); quantizing avoids 20 Hz recomposition while potions tick.
                 HudEffect(EFFECT_NAMES.getOrElse(effect.id()) { "Effect ${effect.id()}" }, effect.amplifier() + 1,
-                    effect.ticksLeft(), EFFECT_ICONS.getOrElse(effect.id()) { -1 })
-            },
+                    (effect.ticksLeft() / 20) * 20, EFFECT_ICONS.getOrElse(effect.id()) { -1 })
+            }
+        } else emptyList()
+        return HudFrame(
+            fps = if (showFps) fps else 0,
+            x = if (showCoords) floor(player.x) else 0.0,
+            y = if (showCoords) floor(player.y) else 0.0,
+            z = if (showCoords) floor(player.z) else 0.0,
+            yaw = quantizedYaw,
+            speed = quantizedSpeed,
+            ping = if (listed != null) listed.get(play.self())?.ping() ?: -1 else -1,
+            server = if (showServer) server else "",
+            leftCps = if (showCps) leftCps else 0,
+            rightCps = if (showCps) rightCps else 0,
+            keys = if (showKeystrokes) keys else 0,
+            keyLabels = if (showKeystrokes) cachedKeyLabels(settings) else DEFAULT_KEY_LABELS,
+            health = if (showStatus) player.health else 20f,
+            hurtTicks = player.hurtTime,
+            food = if (showStatus) player.food else 20,
+            saturation = sat,
+            maxHealth = if (showStatus) play.maxHealth() else 20f,
+            absorption = if (showStatus) play.absorption() else 0f,
+            heartEffect = if (showStatus) (if (play.amplifier(19) >= 0) 1 else if (play.amplifier(20) >= 0) 2 else 0) else 0,
+            hungerEffect = if (showStatus) play.amplifier(17) >= 0 else false,
+            regeneration = regen,
+            riding = if (showStatus) play.riding() else false,
+            armor = if (showStatus) inventory.armorPoints() else 0,
+            air = if (showStatus) play.air() else 300,
+            experience = if (showStatus) play.experience() else 0f,
+            level = if (showStatus) play.level() else 0,
+            gameMode = play.gameMode(),
+            hotbar = if (showHotbar) cachedHotbar else EMPTY_HOTBAR,
+            selected = inventory.selected(),
+            effects = effects,
             sidebarTitle = sidebar?.title(),
-            sidebar = sidebar?.lines()?.map { HudScore(it.text(), it.score()) } ?: emptyList(),
-            chat = chatLines(play),
+            sidebar = if (showScoreboard) sidebarRows(sidebar) else emptyList(),
+            chat = chatItems,
             title = play.title(),
             subtitle = play.subtitle(),
             titleAlpha = play.titleAlpha(0f),
             actionBar = play.actionBar(),
             actionBarAlpha = play.actionBarAlpha(0f),
-            players = if (showPlayers) listed.sorted(play.scoreboard()).take(80).map { entry ->
-                HudPlayer(entry.displayNameJson()?.let(chat::legacy) ?: play.scoreboard().format(entry.name() ?: "?"),
-                    entry.ping(), entry.gameMode() == 3)
-            } else emptyList(),
+            players = if (showPlayers) playerRows(play, chat) else emptyList(),
             showPlayers = showPlayers,
-            tick = play.ticks(),
-            container = if (play.containerOpen()) container(play) else null,
-            cursor = if (play.containerOpen()) cursorItem(play) else null,
-            dragged = if (play.containerOpen()) dragged(play) else emptySet(),
-            tooltip = if (play.containerOpen()) tooltip(play) else emptyList(),
-            movementStatus = movementStatus,
-            playerListHeader = play.playerListHeader(),
-            playerListFooter = play.playerListFooter(),
-            reach = combat.reach().toFloat(),
-            combo = combat.combo(now),
-            target = target(play, combat.target(now, targetKeepMillis)),
-            armorPieces = List(4) { piece -> item(inventory.armor(3 - piece)) },
-            held = item(inventory.held()),
-            itemCounts = counts(inventory),
+            tick = effectiveTick(play.ticks(), chatItems, chatFadeSeconds, chatLines, player.hurtTime, regen,
+                player.health, sat),
+            container = if (containerOpen) container(play) else null,
+            cursor = if (containerOpen) cursorItem(play) else null,
+            dragged = if (containerOpen) dragged(play) else emptySet(),
+            tooltip = if (containerOpen) tooltip(play) else emptyList(),
+            movementStatus = if (showToggleSprint) movementStatus else "",
+            playerListHeader = if (showPlayers) play.playerListHeader() else "",
+            playerListFooter = if (showPlayers) play.playerListFooter() else "",
+            reach = if (showReach) combat.reach().toFloat() else -1f,
+            combo = if (showCombo) combat.combo(now) else 0,
+            target = if (showTarget) target(play, combat.target(now, targetKeepMillis)) else null,
+            armorPieces = if (showArmor) cachedArmor else EMPTY_ARMOR,
+            held = if (showArmor) cachedHeld else null,
+            itemCounts = if (showItems) cachedCounts else emptyList(),
         )
+    }
+
+    private fun refreshInventory(inventory: Inventory, showItems: Boolean) {
+        val selected = inventory.selected()
+        var dirty = invOwner !== inventory || lastInvNeedsIcons || (showItems && !lastShowItems)
+        if (!dirty) {
+            for (slot in 0 until Inventory.SLOTS) {
+                if (lastInvSlots[slot] !== inventory.slot(slot)) {
+                    dirty = true
+                    break
+                }
+            }
+        }
+        if (dirty) {
+            invOwner = inventory
+            for (slot in 0 until Inventory.SLOTS) {
+                lastInvSlots[slot] = inventory.slot(slot)
+            }
+            lastInvSelected = selected
+            lastShowItems = showItems
+            var pending = false
+            val hotbar = List(9) { slot ->
+                val stack = inventory.hotbar(slot)
+                item(stack).also { if (stack != null && it?.icon == null) pending = true }
+            }
+            val armor = List(4) { piece ->
+                val stack = inventory.armor(3 - piece)
+                item(stack).also { if (stack != null && it?.icon == null) pending = true }
+            }
+            val heldStack = inventory.held()
+            val held = item(heldStack).also { if (heldStack != null && it?.icon == null) pending = true }
+            cachedHotbar = hotbar
+            cachedArmor = armor
+            cachedHeld = held
+            cachedCounts = if (showItems) counts(inventory) else emptyList()
+            lastInvNeedsIcons = pending
+        } else if (lastInvSelected != selected) {
+            lastInvSelected = selected
+            val heldStack = inventory.held()
+            cachedHeld = item(heldStack)
+            if (heldStack != null && cachedHeld?.icon == null) {
+                lastInvNeedsIcons = true
+            }
+        }
     }
 
     /** The Target HUD's player: its tab-list name with team colors, health from its metadata, and its armor. */
@@ -136,9 +315,10 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
         val dx = entity.x - player.x
         val dy = entity.y - player.y
         val dz = entity.z - player.z
+        val dist = (sqrt(dx * dx + dy * dy + dz * dz).toFloat() * 10f).roundToInt() / 10f
         return alkaline.ui.hud.HudTarget(
             play.scoreboard().format(name), entity.health(), if (entity.maxHealth > 0f) entity.maxHealth else 20f,
-            sqrt(dx * dx + dy * dy + dz * dz).toFloat(),
+            dist,
             listOf(4, 3, 2, 1).map { item(entity.equipment[it]) }, item(entity.equipment[0]),
         )
     }
@@ -230,9 +410,25 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
     private fun tooltip(play: PlaySession): List<String> {
         val container = play.container() ?: return emptyList()
         val hovered = play.windowInput().hovered()
-        if (container.cursor() != null || hovered < 0) return emptyList()
+        val cursor = container.cursor()
+        if (cursor != null || hovered < 0) {
+            tooltipContainer = container
+            tooltipHovered = hovered
+            tooltipStack = null
+            tooltipCursor = cursor
+            cachedTooltip = emptyList()
+            return emptyList()
+        }
         val stack = container.slot(hovered) ?: return emptyList()
-        return names.tooltip(stack)
+        if (tooltipContainer === container && tooltipHovered == hovered && tooltipStack === stack && tooltipCursor === null) {
+            return cachedTooltip
+        }
+        tooltipContainer = container
+        tooltipHovered = hovered
+        tooltipStack = stack
+        tooltipCursor = null
+        cachedTooltip = names.tooltip(stack)
+        return cachedTooltip
     }
 
     /** The cursor stack, showing what stays on it while a drag spreads the rest. */
@@ -263,13 +459,11 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
         return key
     }
 
-    private fun label(binding: String): String = when {
-        binding == "none" -> "—"
-        binding.startsWith("key:") -> binding.substring(4).let { if (it == "Space") "Space" else it }
-        else -> binding.substringAfter(':').uppercase()
-    }
-
     private companion object {
+        val DEFAULT_KEY_LABELS = listOf("W", "A", "S", "D", "Space")
+        val EMPTY_HOTBAR: List<HudItem?> = List(9) { null }
+        val EMPTY_ARMOR: List<HudItem?> = List(4) { null }
+
         /**
          * The Item counter's kinds: golden apples, ender pearls, instant health potions (the potion type in the
          * damage value's low four bits is 5, drinkable or splash), mushroom stew and arrows.
@@ -295,3 +489,16 @@ class HudBridge(private val catalog: ItemCatalog, private val sprites: HudSprite
         )
     }
 }
+
+/** A binding as the keystrokes element labels it. */
+internal fun keyLabel(binding: String): String = when {
+    binding == "none" -> "—"
+    binding.startsWith("key:") -> binding.substring(4)
+    else -> binding.substringAfter(':').uppercase()
+}
+
+/** The keys the keystrokes element shows: forward, left, back, right, jump. */
+internal fun keyLabels(settings: ConfigSnapshot): List<String> = listOf(
+    ClientSettings.KEY_FORWARD, ClientSettings.KEY_LEFT, ClientSettings.KEY_BACK, ClientSettings.KEY_RIGHT,
+    ClientSettings.KEY_JUMP,
+).map { keyLabel(settings.get(it)) }

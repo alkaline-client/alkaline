@@ -22,7 +22,6 @@ import alkaline.renderer.model.ItemMeshes;
 import alkaline.renderer.model.ObjectModels;
 import alkaline.renderer.model.ProjectileModels;
 import alkaline.renderer.model.ModelPose;
-import alkaline.renderer.model.PoseMath;
 import alkaline.renderer.texture.EmissiveTextures;
 import alkaline.renderer.texture.RandomEntities;
 import alkaline.renderer.texture.TextureAnimations;
@@ -33,6 +32,7 @@ import alkaline.renderer.vulkan.resource.TextureOptions;
 import alkaline.renderer.vulkan.resource.VulkanFrame;
 import alkaline.renderer.vulkan.resource.VulkanRenderer;
 import alkaline.renderer.vulkan.resource.VulkanTexture;
+import alkaline.renderer.vulkan.world.WorldRenderer;
 import alkaline.renderer.world.vanilla.Blocks189;
 import java.io.IOException;
 import java.io.InputStream;
@@ -87,6 +87,11 @@ final class EntityView implements AutoCloseable {
         }
     }
     private static final int UPLOADS_PER_FRAME = 4;
+    private int uploadCap = UPLOADS_PER_FRAME;
+
+    void uploadCap(int cap) {
+        this.uploadCap = Math.max(1, cap);
+    }
 
     private final VulkanRenderer renderer;
     private final AssetSource assets;
@@ -143,7 +148,23 @@ final class EntityView implements AutoCloseable {
 
     /** This entity's light at full block light (EmissiveTextures.beginRenderEmissive: block 240, sky kept). */
     private int emissiveLight;
+    private static final int OUTER_HELMET_MASK = (1 << EntityModels.HEAD) | (1 << EntityModels.HAT);
+    private static final int OUTER_CHEST_MASK =
+            (1 << EntityModels.BODY) | (1 << EntityModels.RIGHT_ARM) | (1 << EntityModels.LEFT_ARM);
+    private static final int OUTER_BOOTS_MASK = (1 << EntityModels.RIGHT_LEG) | (1 << EntityModels.LEFT_LEG);
+
+    private final SkinAtlas skinAtlas;
     private final Map<String, VulkanTexture> skinTextures = new HashMap<>();
+    private boolean needDefaultSteve;
+    private boolean needDefaultAlex;
+    private final VulkanTexture[] outerBaseTex = new VulkanTexture[3];
+    private final int[] outerBaseTint = new int[3];
+    private final alkaline.renderer.vulkan.model.GlintEffect[] outerBaseGlint =
+            new alkaline.renderer.vulkan.model.GlintEffect[3];
+    private final float[] outerBaseAge = new float[3];
+    private final int[] outerBaseMask = new int[3];
+    private final VulkanTexture[] outerOverlayTex = new VulkanTexture[3];
+    private final int[] outerOverlayMask = new int[3];
     /** Item models drawn while not yet uploaded; uploaded in {@link #beforeFrame}. */
     private final Set<String> pendingItems = new java.util.LinkedHashSet<>();
     private final ItemCatalog catalog;
@@ -167,7 +188,6 @@ final class EntityView implements AutoCloseable {
     private final float[] root = new float[16];
     private final float[] part = new float[16];
     private final float[] item = new float[16];
-    private final float[] matrices = new float[CuboidModel.MAX_PARTS * PoseMath.FLOATS_PER_PART];
     private final float[] light0 = new float[3];
     private final float[] light1 = new float[3];
     private VulkanTexture glint;
@@ -204,7 +224,25 @@ final class EntityView implements AutoCloseable {
     private final Map<Integer, Bolt> bolts = new HashMap<>();
     private final Map<Integer, Long> pendingBolts = new HashMap<>();
     private final float[] stand = new float[16];
-    private final Map<Integer, ItemStack> stateStacks = new HashMap<>();
+    /** Debug logging switches, read once: they were looked up per entity per frame. */
+    private static final boolean DEBUG_OBJECTS = System.getProperty("alkaline.debug.objects") != null;
+    private static final boolean DEBUG_PAINTINGS = System.getProperty("alkaline.debug.paintings") != null;
+    /**
+     * The stacks objects are drawn as, made once: ItemCatalog keeps an item's looks per stack instance, so a stack
+     * built per frame missed that cache every frame and pushed real entries out of it.
+     */
+    private static final ItemStack SNOWBALL_STACK = new ItemStack(332, 1, 0, null);
+    private static final ItemStack EGG_STACK = new ItemStack(344, 1, 0, null);
+    private static final ItemStack ENDER_PEARL_STACK = new ItemStack(368, 1, 0, null);
+    private static final ItemStack ENDER_EYE_STACK = new ItemStack(381, 1, 0, null);
+    private static final ItemStack EXP_BOTTLE_STACK = new ItemStack(384, 1, 0, null);
+    private static final ItemStack FIRE_CHARGE_STACK = new ItemStack(385, 1, 0, null);
+    private static final ItemStack FIREWORK_ROCKET_STACK = new ItemStack(401, 1, 0, null);
+    private static final ItemStack PUMPKIN_STACK = new ItemStack(86, 1, 0, null);
+    /** Block-state stacks by {@code id << 4 | meta} (minecart tiles, falling blocks), filled on first use. */
+    private final ItemStack[] stateStacks = new ItemStack[1 << 16];
+    /** Thrown potions by damage value, made on first use. */
+    private ItemStack[] potionStacks;
     /** The cart tile {@link #displayTile} found: block id, metadata and the offset it sits down in the cart. */
     private int tileId;
     private int tileMeta;
@@ -241,6 +279,7 @@ final class EntityView implements AutoCloseable {
         emissiveSuffix = EmissiveTextures.suffix(assets);
         animations = TextureAnimations.load(assets);
         models = new ModelRenderer(renderer, target);
+        skinAtlas = new SkinAtlas(renderer);
         quads = new QuadRenderer(renderer, target);
         labels = new NameTagRenderer(renderer, assets, quads);
         mapView = new MapView(renderer, assets);
@@ -255,9 +294,22 @@ final class EntityView implements AutoCloseable {
         // TileEntityChestRenderer: Christmas chests from December 24 to 26.
         java.time.MonthDay today = java.time.MonthDay.now();
         christmas = today.getMonthValue() == 12 && today.getDayOfMonth() >= 24 && today.getDayOfMonth() <= 26;
+        long helmetMask = (1L << EntityModels.HEAD) | (1L << EntityModels.HAT);
+        long chestMask = (1L << EntityModels.BODY) | (1L << EntityModels.RIGHT_ARM) | (1L << EntityModels.LEFT_ARM);
+        long leggingsMask = (1L << EntityModels.BODY) | (1L << EntityModels.RIGHT_LEG) | (1L << EntityModels.LEFT_LEG);
+        long bootsMask = (1L << EntityModels.RIGHT_LEG) | (1L << EntityModels.LEFT_LEG);
         for (EntityModels.Kind kind : EntityModels.Kind.values()) {
             CuboidModel model = EntityModels.model(kind);
-            gpu.put(kind, models.upload(model));
+            if (kind == EntityModels.Kind.ARMOR_OUTER) {
+                gpu.put(kind, models.upload(model,
+                        helmetMask, chestMask, bootsMask,
+                        helmetMask | chestMask, helmetMask | bootsMask, chestMask | bootsMask,
+                        helmetMask | chestMask | bootsMask));
+            } else if (kind == EntityModels.Kind.ARMOR_INNER) {
+                gpu.put(kind, models.upload(model, leggingsMask));
+            } else {
+                gpu.put(kind, models.upload(model));
+            }
             poses.put(kind, new ModelPose(model));
         }
         for (int icon = 0; icon < orbModels.length; icon++) {
@@ -359,74 +411,77 @@ final class EntityView implements AutoCloseable {
 
     /** Loads a few queued textures and item models; call outside frames. */
     void beforeFrame() {
-        uploadSkins();
-        labels.beforeFrame();
-        if (mapStore != null) {
-            mapView.beforeFrame(mapStore);
-        }
-        glints.beforeFrame();
-        if (!glintLoaded) {
-            glintLoaded = true;
-            glint = load("assets/minecraft/textures/misc/enchanted_item_glint.png",
-                    new TextureOptions(ImageSampling.LINEAR, false, true, 1));
-        }
-        if (!crystalBeamLoaded) {
-            // Its v coordinate scrolls past the image, so it repeats, unlike the other entity textures.
-            crystalBeamLoaded = true;
-            crystalBeam = load("assets/minecraft/textures/entity/endercrystal/endercrystal_beam.png",
-                    new TextureOptions(ImageSampling.NEAREST, false, true, 1));
-        }
-        if (!shadowLoaded) {
-            shadowLoaded = true;
-            // shadow.png.mcmeta clamps the texture: the quads cover whole blocks, past the disc's edge.
-            shadow = load("assets/minecraft/textures/misc/shadow.png",
-                    new TextureOptions(ImageSampling.NEAREST, false, false, 1));
-        }
-        for (int upload = 0; upload < UPLOADS_PER_FRAME && !pendingTextures.isEmpty(); upload++) {
-            String path = pendingTextures.poll();
-            // Custom armor textures name full asset paths; the rest are short paths under textures/.
-            TextureOptions nearest = new TextureOptions(ImageSampling.NEAREST, false, false, 1);
-            String asset = path.startsWith("assets/") ? path : "assets/minecraft/textures/" + path + ".png";
-            TextureAnimations.Target animation = path.indexOf('+') >= 0 ? null : animations.target(asset);
-            RgbaImage animationBase = animation == null ? null : image(asset);
-            VulkanTexture texture = path.indexOf('+') >= 0 ? layered(path, nearest)
-                    : animationBase != null ? renderer.createTexture(animationBase, nearest) : load(asset, nearest);
-            if (texture == null) {
-                failedTextures.add(path);
-            } else {
-                textures.put(path, texture);
-                String glow = path.indexOf('+') >= 0 || assets == null ? null : EmissiveTextures.emissivePath(assets,
-                        path.startsWith("assets/") ? path : "assets/minecraft/textures/" + path + ".png", emissiveSuffix);
-                VulkanTexture glowing = glow == null ? null : load(glow, nearest);
-                if (glowing != null) {
-                    emissive.put(texture, glowing);
-                }
-                if (animationBase != null) {
-                    animated.put(path, new Animated(animation, animationBase, glowing));
+        skinAtlas.beginFrame();
+        renderer.batchUploads(() -> {
+            uploadSkins();
+            labels.beforeFrame();
+            if (mapStore != null) {
+                mapView.beforeFrame(mapStore);
+            }
+            glints.beforeFrame();
+            if (!glintLoaded) {
+                glintLoaded = true;
+                glint = load("assets/minecraft/textures/misc/enchanted_item_glint.png",
+                        new TextureOptions(ImageSampling.LINEAR, false, true, 1));
+            }
+            if (!crystalBeamLoaded) {
+                // Its v coordinate scrolls past the image, so it repeats, unlike the other entity textures.
+                crystalBeamLoaded = true;
+                crystalBeam = load("assets/minecraft/textures/entity/endercrystal/endercrystal_beam.png",
+                        new TextureOptions(ImageSampling.NEAREST, false, true, 1));
+            }
+            if (!shadowLoaded) {
+                shadowLoaded = true;
+                // shadow.png.mcmeta clamps the texture: the quads cover whole blocks, past the disc's edge.
+                shadow = load("assets/minecraft/textures/misc/shadow.png",
+                        new TextureOptions(ImageSampling.NEAREST, false, false, 1));
+            }
+            for (int upload = 0; upload < uploadCap && !pendingTextures.isEmpty(); upload++) {
+                String path = pendingTextures.poll();
+                // Custom armor textures name full asset paths; the rest are short paths under textures/.
+                TextureOptions nearest = new TextureOptions(ImageSampling.NEAREST, false, false, 1);
+                String asset = path.startsWith("assets/") ? path : "assets/minecraft/textures/" + path + ".png";
+                TextureAnimations.Target animation = path.indexOf('+') >= 0 ? null : animations.target(asset);
+                RgbaImage animationBase = animation == null ? null : image(asset);
+                VulkanTexture texture = path.indexOf('+') >= 0 ? layered(path, nearest)
+                        : animationBase != null ? renderer.createTexture(animationBase, nearest) : load(asset, nearest);
+                if (texture == null) {
+                    failedTextures.add(path);
+                } else {
+                    textures.put(path, texture);
+                    String glow = path.indexOf('+') >= 0 || assets == null ? null : EmissiveTextures.emissivePath(assets,
+                            path.startsWith("assets/") ? path : "assets/minecraft/textures/" + path + ".png", emissiveSuffix);
+                    VulkanTexture glowing = glow == null ? null : load(glow, nearest);
+                    if (glowing != null) {
+                        emissive.put(texture, glowing);
+                    }
+                    if (animationBase != null) {
+                        animated.put(path, new Animated(animation, animationBase, glowing));
+                    }
                 }
             }
-        }
-        uploadObjects();
-        animate(ANIMATION_OPTIONS);
-        if (catalog.generation() != gpuGeneration) {
-            // The assets changed (resource packs): drop every item uploaded from the old ones.
-            closeItems();
-            gpuGeneration = catalog.generation();
-        }
-        catalog.build();
-        // Uploads happen here, outside the frame: items asked for while drawing the last one.
-        if (!pendingItems.isEmpty()) {
-            for (java.util.Iterator<String> names = pendingItems.iterator(); names.hasNext(); ) {
-                String name = names.next();
-                ItemMeshes.Mesh mesh = catalog.mesh(name);
-                if (mesh != null) {
-                    gpuItems.put(name, upload(mesh));
-                    names.remove();
-                } else if (catalog.failed(name)) {
-                    names.remove();
+            uploadObjects();
+            animate(ANIMATION_OPTIONS);
+            if (catalog.generation() != gpuGeneration) {
+                // The assets changed (resource packs): drop every item uploaded from the old ones.
+                closeItems();
+                gpuGeneration = catalog.generation();
+            }
+            catalog.build();
+            // Uploads happen here, outside the frame: items asked for while drawing the last one.
+            if (!pendingItems.isEmpty()) {
+                for (java.util.Iterator<String> names = pendingItems.iterator(); names.hasNext(); ) {
+                    String name = names.next();
+                    ItemMeshes.Mesh mesh = catalog.mesh(name);
+                    if (mesh != null) {
+                        gpuItems.put(name, upload(mesh));
+                        names.remove();
+                    } else if (catalog.failed(name)) {
+                        names.remove();
+                    }
                 }
             }
-        }
+        });
     }
 
     /** Uploads the painting tiles and lightning bolts drawing asked for, and drops the bolts that are gone. */
@@ -613,9 +668,16 @@ final class EntityView implements AutoCloseable {
             }
         }
         if (reference != null) {
+            int atlasLayer = skinAtlas.lookup(reference.hash());
+            if (atlasLayer >= 0) {
+                slim = reference.slim();
+                skinLayer = atlasLayer;
+                return skinAtlas.texture();
+            }
             VulkanTexture texture = skinTextures.get(reference.hash());
             if (texture != null) {
                 slim = reference.slim();
+                skinLayer = -1;
                 return texture;
             }
             Skins.Skin skin = skins.skin(reference);
@@ -624,22 +686,76 @@ final class EntityView implements AutoCloseable {
             }
         }
         slim = Skins.defaultSlim(uuid);
-        return texture(slim ? "entity/alex" : "entity/steve");
+        skinLayer = -1;
+        String path = slim ? "entity/alex" : "entity/steve";
+        VulkanTexture fallback = texture(path);
+        if (fallback != null && fallback == textures.get(path)
+                && emissive.get(fallback) == null && !animated.containsKey(path)) {
+            int defaultLayer = skinAtlas.defaultLayer(slim);
+            if (defaultLayer >= 0) {
+                skinLayer = defaultLayer;
+                return skinAtlas.texture();
+            }
+            if (slim) {
+                needDefaultAlex = true;
+            } else {
+                needDefaultSteve = true;
+            }
+        }
+        return fallback;
     }
 
     /** The model of the skin {@link #skin} returned last. */
     private boolean slim;
+    private int skinLayer = -1;
     private final Map<String, Skins.Reference> references = new HashMap<>();
 
     private final Map<String, Skins.Skin> skinUploads = new HashMap<>();
+    private final java.util.ArrayList<Entity> visibleEntities = new java.util.ArrayList<>();
 
-    /** Uploads skins downloaded since the last frame. */
+    /** Uploads a bounded batch of skins downloaded since the last frame. */
     private void uploadSkins() {
-        for (Map.Entry<String, Skins.Skin> entry : skinUploads.entrySet()) {
-            skinTextures.put(entry.getKey(), renderer.createTexture(entry.getValue().image(),
-                    new TextureOptions(ImageSampling.NEAREST, false, false, 1)));
+        if (needDefaultSteve && skinAtlas.needsDefault(false)) {
+            needDefaultSteve = false;
+            RgbaImage img = image("assets/minecraft/textures/entity/steve.png");
+            if (SkinAtlas.supports(img)) {
+                skinAtlas.uploadDefault(false, img);
+            }
         }
-        skinUploads.clear();
+        if (needDefaultAlex && skinAtlas.needsDefault(true)) {
+            needDefaultAlex = false;
+            RgbaImage img = image("assets/minecraft/textures/entity/alex.png");
+            if (SkinAtlas.supports(img)) {
+                skinAtlas.uploadDefault(true, img);
+            }
+        }
+        if (skinUploads.isEmpty()) {
+            return;
+        }
+        int uploaded = 0;
+        TextureOptions nearest = new TextureOptions(ImageSampling.NEAREST, false, false, 1);
+        for (java.util.Iterator<Map.Entry<String, Skins.Skin>> it = skinUploads.entrySet().iterator();
+                it.hasNext() && uploaded < uploadCap; ) {
+            Map.Entry<String, Skins.Skin> entry = it.next();
+            it.remove();
+            RgbaImage img = entry.getValue().image();
+            if (SkinAtlas.supports(img) && skinAtlas.upload(entry.getKey(), img) >= 0) {
+                uploaded++;
+                continue;
+            }
+            skinTextures.put(entry.getKey(), renderer.createTexture(img, nearest));
+            uploaded++;
+        }
+    }
+
+    private void submitPlayer(EntityModels.Kind kind, VulkanTexture texture, int layer, ModelPose pose,
+                              float[] matrix, int tint, int overlay, int light) {
+        if (layer >= 0) {
+            models.submitLayered(gpu.get(kind), texture, layer, pose, matrix, tint, overlay, light);
+        } else {
+            models.submit(gpu.get(kind), texture, pose, matrix, tint, overlay, light);
+            submitEmissive(gpu.get(kind), texture, pose, tint, overlay);
+        }
     }
 
     // ---- world entities -----------------------------------------------------------------------------------
@@ -661,7 +777,7 @@ final class EntityView implements AutoCloseable {
         this.lighting = lighting;
         lightmapColors = lightmap;
         hookOwners.clear();
-        if (System.getProperty("alkaline.debug.objects") != null && System.nanoTime() / 1_000_000_000L % 2 == 0) {
+        if (DEBUG_OBJECTS && System.nanoTime() / 1_000_000_000L % 2 == 0) {
             StringBuilder list = new StringBuilder("entities:");
             for (Entity entity : entities) {
                 list.append(' ').append(entity.category).append(entity.type).append('@')
@@ -669,20 +785,24 @@ final class EntityView implements AutoCloseable {
             }
             System.err.println(list);
         }
+        selfId = self == null ? Integer.MIN_VALUE : self.id;
+        visibleEntities.clear();
         for (Entity entity : entities) {
             if (entity.category == Entity.Category.OBJECT && entity.type == EntityTypes.OBJECT_FISHING_HOOK) {
                 hookOwners.add(entity.objectData);
             }
+            if (!culled(entity, partialTick)) {
+                visibleEntities.add(entity);
+            }
         }
         if (shadows && shadow != null) {
-            renderShadows(frame, entities, self, partialTick, viewProjection);
+            renderShadows(frame, visibleEntities, self, partialTick, viewProjection);
         }
         models.setGlint(glint, System.currentTimeMillis());
         models.setFog(fog);
         models.setLighting(0.2f, 1.0f, -0.7f, -0.2f, 1.0f, 0.7f, 0.4f);
         models.begin(frame, viewProjection);
-        selfId = self == null ? Integer.MIN_VALUE : self.id;
-        for (Entity entity : entities) {
+        for (Entity entity : visibleEntities) {
             renderEntity(entity, players, lighting, lightmap, hit, partialTick, cameraX, cameraY, cameraZ);
         }
         if (self != null) {
@@ -696,7 +816,8 @@ final class EntityView implements AutoCloseable {
         models.flush();
         drawHealingBeams(frame, viewProjection);
         drawFramedMaps(frame, viewProjection);
-        renderLabels(frame, entities, viewProjection, cameraYaw, cameraPitch, partialTick, cameraX, cameraY, cameraZ);
+        renderLabels(frame, visibleEntities, viewProjection, cameraYaw, cameraPitch, partialTick, cameraX, cameraY, cameraZ);
+        visibleEntities.clear();
     }
 
     /**
@@ -933,7 +1054,7 @@ final class EntityView implements AutoCloseable {
         double dx = chest.x + 0.5 - cameraX;
         double dy = chest.y + 0.5 - cameraY;
         double dz = chest.z + 0.5 - cameraZ;
-        if (dx * dx + dy * dy + dz * dz >= 4096.0) {
+        if (dx * dx + dy * dy + dz * dz >= 4096.0 || chestCulled(chest, cameraX, cameraY, cameraZ)) {
             return;
         }
         int block = chest.block;
@@ -989,8 +1110,79 @@ final class EntityView implements AutoCloseable {
         models.submit(large ? largeChestModel : chestModel, texture, pose, root, 0xFFFFFFFF, 0, light);
     }
 
+    /**
+     * RenderGlobal.renderEntities draws tile entities only from render chunks the visibility walk reached. Before
+     * posing, a chest is also dropped when a box holding every way it can draw misses the frustum: a double chest
+     * reaches one block east or south of the half that draws it, and its open lid stays within the block above.
+     */
+    private boolean chestCulled(ChestTracker.Chest chest, double cameraX, double cameraY, double cameraZ) {
+        if (culling == null) {
+            return false;
+        }
+        if (!culling.sectionReached(chest.x >> 4, chest.y >> 4, chest.z >> 4)) {
+            return true;
+        }
+        float x = (float) (chest.x - cameraX);
+        float y = (float) (chest.y - cameraY);
+        float z = (float) (chest.z - cameraZ);
+        return !culling.boxInFrustum(x - 0.25f, y - 0.25f, z - 0.25f, x + 2.25f, y + 2.25f, z + 2.25f);
+    }
+
     /** The local player's entity id while it is drawn (third person), for RenderPlayer's self exceptions. */
     private int selfId = Integer.MIN_VALUE;
+
+    /** The terrain's visibility walk and frustum this frame, or null to draw every entity in range. */
+    private WorldRenderer culling;
+    /** The entity the local player rides, or -1: vanilla draws it even when culling would drop it. */
+    private int selfVehicle = -1;
+
+    /** The terrain whose visibility walk and frustum cull entities, and the local player's vehicle (-1 for none). */
+    void culling(WorldRenderer world, int vehicle) {
+        culling = world;
+        selfVehicle = vehicle;
+    }
+
+    /**
+     * RenderGlobal.renderEntities with Render.shouldRender: vanilla draws an entity only when the visibility walk
+     * reached its render chunk and its bounding box touches the frustum. Exempt as there: the viewer and the
+     * entity it rides, and entities with ignoreFrustumCheck (fishing hooks, whose line reaches the angler; the
+     * dragon) and weather effects (lightning). The box is widened by a block on every side (held items, armor,
+     * limbs swinging past it, interpolation), and hanging art by its largest size, so nothing pops at the edges.
+     */
+    private boolean culled(Entity entity, float partialTick) {
+        if (culling == null || entity.id == selfId || entity.id == selfVehicle) {
+            return false;
+        }
+        if (entity.category == Entity.Category.OBJECT ? entity.type == EntityTypes.OBJECT_FISHING_HOOK
+                || entity.type == EntityTypes.OBJECT_LIGHTNING
+                : entity.category == Entity.Category.MOB && entity.type == EntityTypes.ENDER_DRAGON) {
+            return false;
+        }
+        double ex = entity.renderX(partialTick);
+        double ey = entity.renderY(partialTick);
+        double ez = entity.renderZ(partialTick);
+        if (!culling.sectionReached(Math.floorDiv((int) Math.floor(ex), 16), Math.floorDiv((int) Math.floor(ey), 16),
+                Math.floorDiv((int) Math.floor(ez), 16))) {
+            return true;
+        }
+        float x = (float) (ex - cameraX);
+        float y = (float) (ey - cameraY);
+        float z = (float) (ez - cameraZ);
+        float half;
+        float below;
+        float above;
+        if (entity.category == Entity.Category.OBJECT && (entity.type == EntityTypes.OBJECT_PAINTING
+                || entity.type == EntityTypes.OBJECT_ITEM_FRAME)) {
+            half = 2.5f; // the largest painting is 4x4 blocks around its center
+            below = 2.5f;
+            above = 2.5f;
+        } else {
+            half = EntityTypes.width(entity) * 0.5f + 1f;
+            below = 1f;
+            above = EntityTypes.height(entity) + 1f;
+        }
+        return !culling.boxInFrustum(x - half, y - below, z - half, x + half, y + above, z + half);
+    }
 
     private void renderEntity(Entity entity, PlayerList players, Lighting lighting, int[] lightmap, HitColor hit,
                               float partialTick, double cameraX, double cameraY, double cameraZ) {
@@ -1037,6 +1229,7 @@ final class EntityView implements AutoCloseable {
         int extraTint = 0xFFFFFFFF;
         EntityModels.Kind extraKind = null;
         motion.reset();
+        skinLayer = -1;
         float deathRotation = 90f;
         switch (entity.category == Entity.Category.PLAYER ? -1 : entity.type) {
             case -1 -> {
@@ -1222,8 +1415,12 @@ final class EntityView implements AutoCloseable {
             return;
         }
         if (!child && !invisible) {
-            models.submit(gpu.get(kind), texture, pose, root, 0xFFFFFFFF, overlay, light);
-            submitEmissive(gpu.get(kind), texture, pose, 0xFFFFFFFF, overlay);
+            if (kind == EntityModels.Kind.PLAYER || kind == EntityModels.Kind.PLAYER_SLIM) {
+                submitPlayer(kind, texture, skinLayer, pose, root, 0xFFFFFFFF, overlay, light);
+            } else {
+                models.submit(gpu.get(kind), texture, pose, root, 0xFFFFFFFF, overlay, light);
+                submitEmissive(gpu.get(kind), texture, pose, 0xFFFFFFFF, overlay);
+            }
         }
         if (extraKind != null) {
             VulkanTexture extra = texture(extraTexture);
@@ -1248,10 +1445,10 @@ final class EntityView implements AutoCloseable {
             renderPumpkinHead(pose, light);
         }
         if (biped && !child) {
-            renderArmor(entity, pose, light, hit.tintArmor() ? overlay : 0, false);
             renderHeld(entity.equipment[0], pose, motion.sneaking, light,
                     entity.equipment[0] != null && entity.equipment[0].id() == 261 && entity.usingItem()
                             ? entity.usingTicks : -1, !hookOwners.isEmpty() && hookOwners.contains(entity.id));
+            renderArmor(entity, pose, light, hit.tintArmor() ? overlay : 0, false);
         }
     }
 
@@ -1287,14 +1484,7 @@ final class EntityView implements AutoCloseable {
         if (held == null) {
             return;
         }
-        PoseMath.resolve(pose, root, matrices);
-        int base = 1 * PoseMath.FLOATS_PER_PART; // the nose is part 1
-        Mat4.identity(part);
-        for (int row = 0; row < 3; row++) {
-            for (int column = 0; column < 4; column++) {
-                part[column * 4 + row] = matrices[base + row * 4 + column];
-            }
-        }
+        models.skeletonPart(pose, root, 1, part); // the nose is part 1
         Mat4.translate(part, -0.0625f, 0.53125f, 0.21875f, part);
         int id = stack.id();
         if (id == 261) {
@@ -1553,6 +1743,14 @@ final class EntityView implements AutoCloseable {
 
     private final boolean[] foalVisible = new boolean[CuboidModel.MAX_PARTS];
 
+    /** Head parts of child models (ModelBiped's head and hat; the first part of quadrupeds; the rabbit's head). */
+    private static final int[] CHILD_BIPED_HEAD = {EntityModels.HEAD, EntityModels.HAT};
+    private static final int[] CHILD_FIRST_PART_HEAD = {0};
+    private static final int[] CHILD_RABBIT_HEAD = {7, 8, 9, 11};
+    private final float[] childSavedRoot = new float[16];
+    private boolean[] childVisible = new boolean[32];
+    private boolean[] childHead = new boolean[32];
+
     /**
      * ModelBiped / ModelQuadruped child rendering: the head drawn larger relative to a half-size body. Returns
      * false for kinds without a child layout (then nothing is drawn rather than an adult-sized child).
@@ -1577,53 +1775,61 @@ final class EntityView implements AutoCloseable {
                 headScale = 0.75f;
                 headLift = 1f;
                 headForward = 0f;
-                headParts = new int[]{EntityModels.HEAD, EntityModels.HAT};
+                headParts = CHILD_BIPED_HEAD;
             }
             case PIG -> {
                 headScale = 1f;
                 headLift = 4f / 16f;
                 headForward = 4f / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             case COW, SHEEP -> {
                 headScale = 1f;
                 headLift = 8f / 16f;
                 headForward = (kind == EntityModels.Kind.COW ? 6f : 4f) / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             case CHICKEN, WOLF -> {
                 headScale = 1f;
                 headLift = 5f / 16f;
                 headForward = 2f / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             case RABBIT -> { // ModelRabbit.render: head, ears and nose lowered, the rest halved
                 headScale = 1f;
                 headLift = 5f / 16f;
                 headForward = 2f / 16f;
-                headParts = new int[]{7, 8, 9, 11};
+                headParts = CHILD_RABBIT_HEAD;
             }
             case OCELOT -> { // ModelOcelot.render
                 headScale = 0.75f;
                 headLift = 10f / 16f;
                 headForward = 4f / 16f;
-                headParts = new int[]{0};
+                headParts = CHILD_FIRST_PART_HEAD;
             }
             default -> {
                 return false;
             }
         }
-        float[] saved = root.clone();
-        boolean[] visible = new boolean[pose.model().partCount()];
-        boolean[] head = new boolean[visible.length];
-        for (int index = 0; index < visible.length; index++) {
+        // Scratch arrays reused across calls: this runs for every baby mob, every frame.
+        float[] saved = childSavedRoot;
+        System.arraycopy(root, 0, saved, 0, 16);
+        int parts = pose.model().partCount();
+        if (childVisible.length < parts) {
+            childVisible = new boolean[parts];
+            childHead = new boolean[parts];
+        }
+        boolean[] visible = childVisible;
+        boolean[] head = childHead;
+        for (int index = 0; index < parts; index++) {
             visible[index] = pose.visible(index);
+            head[index] = false;
         }
         for (int part : headParts) {
             head[part] = true;
         }
         // Head first (whatever of it is visible).
-        for (int index = 0; index < visible.length; index++) {
+        for (int index = 0; index < parts; index++) {
             pose.visible(index, visible[index] && head[index]);
         }
         Mat4.scale(root, headScale, headScale, headScale, root);
@@ -1631,14 +1837,14 @@ final class EntityView implements AutoCloseable {
         models.submit(gpu.get(kind), texture, pose, root, tint, overlay, light, glint, glintTime);
         // Then the half-size body.
         System.arraycopy(saved, 0, root, 0, 16);
-        for (int index = 0; index < visible.length; index++) {
+        for (int index = 0; index < parts; index++) {
             pose.visible(index, visible[index] && !head[index]);
         }
         Mat4.scale(root, 0.5f, 0.5f, 0.5f, root);
         Mat4.translate(root, 0f, 1.5f, 0f, root);
         models.submit(gpu.get(kind), texture, pose, root, tint, overlay, light, glint, glintTime);
         System.arraycopy(saved, 0, root, 0, 16);
-        for (int index = 0; index < visible.length; index++) {
+        for (int index = 0; index < parts; index++) {
             pose.visible(index, visible[index]);
         }
         return true;
@@ -1650,6 +1856,8 @@ final class EntityView implements AutoCloseable {
      * small stand ({@code child}) draws them in the child layout.
      */
     private void renderArmor(Entity entity, ModelPose wearer, int light, int overlay, boolean child) {
+        int outerBaseCount = 0;
+        int outerOverlayCount = 0;
         for (int slot = 1; slot <= 4; slot++) {
             ItemStack stack = entity.equipment[slot];
             if (stack == null || !Items.armor(stack.id())) {
@@ -1657,19 +1865,65 @@ final class EntityView implements AutoCloseable {
             }
             int type = Items.armorType(stack.id());
             boolean leggings = type == 2;
+            int material = (stack.id() - 298) / 4;
+            VulkanTexture texture = armorTexture(stack, ARMOR[material][leggings ? 1 : 0]);
+            if (texture == null) {
+                continue;
+            }
+            // LayerArmorBase: enchanted armor shimmers with the glint.
+            alkaline.renderer.vulkan.model.GlintEffect shimmer = glints.armor(catalog.glintStyle(stack));
+            float age = wearer == null ? entity.ticksExisted : motion.ageInTicks;
+            int tint = 0xFFFFFFFF;
+            if (material == 0) {
+                int color = stack.leatherColor();
+                tint = 0xFF000000 | (color < 0 ? LEATHER : color);
+            }
+            if (!leggings && !child) {
+                int pieceMask = switch (type) {
+                    case 0 -> OUTER_HELMET_MASK;
+                    case 1 -> OUTER_CHEST_MASK;
+                    default -> OUTER_BOOTS_MASK;
+                };
+                int matched = -1;
+                for (int i = 0; i < outerBaseCount; i++) {
+                    if (outerBaseTex[i] == texture && outerBaseTint[i] == tint && outerBaseGlint[i] == shimmer
+                            && Float.floatToRawIntBits(outerBaseAge[i]) == Float.floatToRawIntBits(age)) {
+                        matched = i;
+                        break;
+                    }
+                }
+                if (matched >= 0) {
+                    outerBaseMask[matched] |= pieceMask;
+                } else {
+                    outerBaseTex[outerBaseCount] = texture;
+                    outerBaseTint[outerBaseCount] = tint;
+                    outerBaseGlint[outerBaseCount] = shimmer;
+                    outerBaseAge[outerBaseCount] = age;
+                    outerBaseMask[outerBaseCount++] = pieceMask;
+                }
+                if (material == 0) {
+                    VulkanTexture leatherOverlay = armorTexture(stack, LEATHER_OVERLAY[0]);
+                    if (leatherOverlay != null) {
+                        int overlayMatch = -1;
+                        for (int i = 0; i < outerOverlayCount; i++) {
+                            if (outerOverlayTex[i] == leatherOverlay) {
+                                overlayMatch = i;
+                                break;
+                            }
+                        }
+                        if (overlayMatch >= 0) {
+                            outerOverlayMask[overlayMatch] |= pieceMask;
+                        } else {
+                            outerOverlayTex[outerOverlayCount] = leatherOverlay;
+                            outerOverlayMask[outerOverlayCount++] = pieceMask;
+                        }
+                    }
+                }
+                continue;
+            }
             ModelPose pose = leggings ? armorInner : armorOuter;
             EntityModels.Kind kind = leggings ? EntityModels.Kind.ARMOR_INNER : EntityModels.Kind.ARMOR_OUTER;
-            pose.reset();
-            if (wearer == null) {
-                ObjectModels.poseArmorStand(pose, false, rotations(entity, 11, ObjectModels.DEFAULT_HEAD),
-                        rotations(entity, 12, ObjectModels.DEFAULT_BODY),
-                        rotations(entity, 13, ObjectModels.DEFAULT_LEFT_ARM),
-                        rotations(entity, 14, ObjectModels.DEFAULT_RIGHT_ARM),
-                        rotations(entity, 15, ObjectModels.DEFAULT_LEFT_LEG),
-                        rotations(entity, 16, ObjectModels.DEFAULT_RIGHT_LEG), true, true, entity.yaw);
-            } else {
-                pose.copyFrom(wearer, EntityModels.BIPED_PARTS);
-            }
+            poseArmorModel(pose, entity, wearer);
             pose.visibleAll(false);
             switch (type) {
                 case 0 -> {
@@ -1691,22 +1945,12 @@ final class EntityView implements AutoCloseable {
                     pose.visible(EntityModels.LEFT_LEG, true);
                 }
             }
-            int material = (stack.id() - 298) / 4;
-            VulkanTexture texture = armorTexture(stack, ARMOR[material][leggings ? 1 : 0]);
-            if (texture == null) {
-                continue;
+            if (child) {
+                submitChild(kind, texture, pose, light, overlay, tint, shimmer, age);
+            } else {
+                models.submit(gpu.get(kind), texture, pose, root, tint, overlay, light, shimmer, age);
             }
-            // LayerArmorBase: enchanted armor shimmers with the glint.
-            alkaline.renderer.vulkan.model.GlintEffect shimmer = glints.armor(catalog.glintStyle(stack));
-            float age = wearer == null ? entity.ticksExisted : motion.ageInTicks;
             if (material == 0) {
-                int color = stack.leatherColor();
-                int dye = 0xFF000000 | (color < 0 ? LEATHER : color);
-                if (child) {
-                    submitChild(kind, texture, pose, light, overlay, dye, shimmer, age);
-                } else {
-                    models.submit(gpu.get(kind), texture, pose, root, dye, overlay, light, shimmer, age);
-                }
                 VulkanTexture leatherOverlay = armorTexture(stack, LEATHER_OVERLAY[leggings ? 1 : 0]);
                 if (leatherOverlay != null) {
                     if (child) {
@@ -1715,11 +1959,40 @@ final class EntityView implements AutoCloseable {
                         models.submit(gpu.get(kind), leatherOverlay, pose, root, 0xFFFFFFFF, overlay, light);
                     }
                 }
-            } else if (child) {
-                submitChild(kind, texture, pose, light, overlay, 0xFFFFFFFF, shimmer, age);
-            } else {
-                models.submit(gpu.get(kind), texture, pose, root, 0xFFFFFFFF, overlay, light, shimmer, age);
             }
+        }
+        if (outerBaseCount > 0 || outerOverlayCount > 0) {
+            poseArmorModel(armorOuter, entity, wearer);
+            ModelRenderer.GpuModel outerGpu = gpu.get(EntityModels.Kind.ARMOR_OUTER);
+            for (int i = 0; i < outerBaseCount; i++) {
+                applyOuterMask(armorOuter, outerBaseMask[i]);
+                models.submit(outerGpu, outerBaseTex[i], armorOuter, root, outerBaseTint[i], overlay, light,
+                        outerBaseGlint[i], outerBaseAge[i]);
+            }
+            for (int i = 0; i < outerOverlayCount; i++) {
+                applyOuterMask(armorOuter, outerOverlayMask[i]);
+                models.submit(outerGpu, outerOverlayTex[i], armorOuter, root, 0xFFFFFFFF, overlay, light);
+            }
+        }
+    }
+
+    private void poseArmorModel(ModelPose pose, Entity entity, ModelPose wearer) {
+        pose.reset();
+        if (wearer == null) {
+            ObjectModels.poseArmorStand(pose, false, rotations(entity, 11, ObjectModels.DEFAULT_HEAD),
+                    rotations(entity, 12, ObjectModels.DEFAULT_BODY),
+                    rotations(entity, 13, ObjectModels.DEFAULT_LEFT_ARM),
+                    rotations(entity, 14, ObjectModels.DEFAULT_RIGHT_ARM),
+                    rotations(entity, 15, ObjectModels.DEFAULT_LEFT_LEG),
+                    rotations(entity, 16, ObjectModels.DEFAULT_RIGHT_LEG), true, true, entity.yaw);
+        } else {
+            pose.copyFrom(wearer, EntityModels.BIPED_PARTS);
+        }
+    }
+
+    private static void applyOuterMask(ModelPose pose, int mask) {
+        for (int p = 0; p < EntityModels.BIPED_PARTS; p++) {
+            pose.visible(p, (mask & (1 << p)) != 0);
         }
     }
 
@@ -1753,17 +2026,9 @@ final class EntityView implements AutoCloseable {
             Mat4.rotate(root, (float) Math.toRadians(20f), 1f, 0f, 0f, root);
             Mat4.scale(root, 0.5f, 0.5f, 0.5f, root);
         }
-        PoseMath.resolve(pose, root, matrices);
+        models.skeletonPart(pose, root, EntityModels.RIGHT_ARM, part);
         if (child) {
             System.arraycopy(foalRoot, 0, root, 0, 16);
-        }
-        int base = EntityModels.RIGHT_ARM * PoseMath.FLOATS_PER_PART;
-        // The arm's 3x4 row-major matrix as a column-major 4x4.
-        Mat4.identity(part);
-        for (int row = 0; row < 3; row++) {
-            for (int column = 0; column < 4; column++) {
-                part[column * 4 + row] = matrices[base + row * 4 + column];
-            }
         }
         Mat4.translate(part, -0.0625f, 0.4375f, 0.0625f, part);
         if (sneaking) {
@@ -1779,19 +2044,12 @@ final class EntityView implements AutoCloseable {
 
     /** LayerSnowmanHead: a pumpkin block on the head, 0.625 scale, turned to face forward. */
     private void renderPumpkinHead(ModelPose pose, int light) {
-        ItemStack pumpkin = new ItemStack(86, 1, 0, null);
+        ItemStack pumpkin = PUMPKIN_STACK;
         GpuItem block = gpuItem(catalog.model(pumpkin, -1, false));
         if (block == null) {
             return;
         }
-        PoseMath.resolve(pose, root, matrices);
-        int base = 2 * PoseMath.FLOATS_PER_PART; // the golem's head is part 2
-        Mat4.identity(part);
-        for (int row = 0; row < 3; row++) {
-            for (int column = 0; column < 4; column++) {
-                part[column * 4 + row] = matrices[base + row * 4 + column];
-            }
-        }
+        models.skeletonPart(pose, root, 2, part); // the golem's head is part 2
         Mat4.translate(part, 0f, -0.34375f, 0f, part);
         Mat4.rotate(part, (float) Math.PI, 0f, 1f, 0f, part);
         Mat4.scale(part, 0.625f, -0.625f, -0.625f, part);
@@ -1815,7 +2073,7 @@ final class EntityView implements AutoCloseable {
      * orbs, armor stands, fireworks and lightning.
      */
     private void renderObject(Entity entity, float x, float y, float z, int light, float partialTick) {
-        if (System.getProperty("alkaline.debug.objects") != null && entity.ticksExisted % 60 == 1) {
+        if (DEBUG_OBJECTS && entity.ticksExisted % 60 == 1) {
             System.err.println("object " + entity.type + " id " + entity.id + " rel " + x + "," + y + "," + z);
         }
         switch (entity.type) {
@@ -1839,19 +2097,19 @@ final class EntityView implements AutoCloseable {
                 submitItem(dropped, stack, item, light);
             }
             case EntityTypes.OBJECT_ARROW -> arrow(entity, x, y, z, light, partialTick);
-            case EntityTypes.OBJECT_SNOWBALL -> billboard(new ItemStack(332, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_EGG -> billboard(new ItemStack(344, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_ENDER_PEARL -> billboard(new ItemStack(368, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_ENDER_EYE -> billboard(new ItemStack(381, 1, 0, null), x, y, z, 0.5f, light);
-            case EntityTypes.OBJECT_EXP_BOTTLE -> billboard(new ItemStack(384, 1, 0, null), x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_SNOWBALL -> billboard(SNOWBALL_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_EGG -> billboard(EGG_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_ENDER_PEARL -> billboard(ENDER_PEARL_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_ENDER_EYE -> billboard(ENDER_EYE_STACK, x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_EXP_BOTTLE -> billboard(EXP_BOTTLE_STACK, x, y, z, 0.5f, light);
             // The potion's damage value rides in the spawn data (RenderPotion).
-            case EntityTypes.OBJECT_POTION -> billboard(new ItemStack(373, 1, entity.objectData, null), x, y, z, 0.5f,
+            case EntityTypes.OBJECT_POTION -> billboard(potionStack(entity.objectData), x, y, z, 0.5f,
                     light);
-            case EntityTypes.OBJECT_FIREBALL -> billboard(new ItemStack(385, 1, 0, null), x, y, z, 2.0f, 0xFFFFFF);
-            case EntityTypes.OBJECT_SMALL_FIREBALL -> billboard(new ItemStack(385, 1, 0, null), x, y, z, 0.5f,
+            case EntityTypes.OBJECT_FIREBALL -> billboard(FIRE_CHARGE_STACK, x, y, z, 2.0f, 0xFFFFFF);
+            case EntityTypes.OBJECT_SMALL_FIREBALL -> billboard(FIRE_CHARGE_STACK, x, y, z, 0.5f,
                     0xFFFFFF);
             // RenderFireworkRocket is a RenderSnowball of the rocket item.
-            case EntityTypes.OBJECT_FIREWORK -> billboard(new ItemStack(401, 1, 0, null), x, y, z, 0.5f, light);
+            case EntityTypes.OBJECT_FIREWORK -> billboard(FIREWORK_ROCKET_STACK, x, y, z, 0.5f, light);
             case EntityTypes.OBJECT_MINECART -> minecart(entity, x, y, z, light, partialTick);
             case EntityTypes.OBJECT_BOAT -> boat(entity, x, y, z, light, partialTick);
             case EntityTypes.OBJECT_TNT -> primedTnt(entity, x, y, z, light, partialTick);
@@ -1991,7 +2249,26 @@ final class EntityView implements AutoCloseable {
 
     /** The stack a block state tints by (grass, leaves), one per state. */
     private ItemStack stateStack(int id, int meta) {
-        return stateStacks.computeIfAbsent(id << 4 | meta, key -> new ItemStack(id, 1, meta, null));
+        int key = (id << 4 | meta) & 0xFFFF;
+        ItemStack stack = stateStacks[key];
+        if (stack == null || stack.id() != id || stack.damage() != meta) {
+            stack = new ItemStack(id, 1, meta, null);
+            stateStacks[key] = stack;
+        }
+        return stack;
+    }
+
+    private ItemStack potionStack(int damage) {
+        int key = damage & 0x7FFF;
+        if (potionStacks == null) {
+            potionStacks = new ItemStack[1 << 15];
+        }
+        ItemStack stack = potionStacks[key];
+        if (stack == null || stack.damage() != damage) {
+            stack = new ItemStack(373, 1, damage, null);
+            potionStacks[key] = stack;
+        }
+        return stack;
     }
 
     /** RenderBoat: lifted a quarter block, turned to the yaw, and rocking after a hit. */
@@ -2077,7 +2354,7 @@ final class EntityView implements AutoCloseable {
      */
     private void painting(Entity entity, float x, float y, float z) {
         Hanging.Art art = Hanging.art(entity.objectData);
-        if (System.getProperty("alkaline.debug.paintings") != null) {
+        if (DEBUG_PAINTINGS) {
             System.err.println("painting " + entity.id + " at " + entity.x + "," + entity.y + "," + entity.z + " yaw "
                     + entity.yaw + " art " + art + " rel " + x + "," + y + "," + z + " tex "
                     + textures.get("painting/paintings_kristoffer_zetterstrand") + " tiles " + paintingTiles.size());
@@ -2377,7 +2654,7 @@ final class EntityView implements AutoCloseable {
                 FirstPersonArm.pose(pose);
                 FirstPersonArm.transform(equipProgress, swingProgress, armPitchLag, armYawLag, root);
                 prepend(bob, root);
-                models.submit(gpu.get(kind), skin, pose, root, 0xFFFFFFFF, 0, light);
+                submitPlayer(kind, skin, skinLayer, pose, root, 0xFFFFFFFF, 0, light);
             }
         }
         models.flush();
@@ -2421,7 +2698,7 @@ final class EntityView implements AutoCloseable {
             Mat4.translate(mapArm, 0.25f, -0.85f, 0.75f, mapArm);
             FirstPersonArm.pose(pose);
             prepend(bob, mapArm);
-            models.submit(gpu.get(kind), skin, pose, mapArm, 0xFFFFFFFF, 0, light);
+            submitPlayer(kind, skin, skinLayer, pose, mapArm, 0xFFFFFFFF, 0, light);
             System.arraycopy(mapBase, 0, mapArm, 0, 16);
             Mat4.rotate(mapArm, (float) Math.toRadians(92), 0f, 1f, 0f, mapArm);
             Mat4.rotate(mapArm, (float) Math.toRadians(45), 1f, 0f, 0f, mapArm);
@@ -2429,7 +2706,7 @@ final class EntityView implements AutoCloseable {
             Mat4.translate(mapArm, -0.3f, -1.1f, 0.45f, mapArm);
             FirstPersonArm.poseLeft(pose);
             prepend(bob, mapArm);
-            models.submit(gpu.get(kind), skin, pose, mapArm, 0xFFFFFFFF, 0, light);
+            submitPlayer(kind, skin, skinLayer, pose, mapArm, 0xFFFFFFFF, 0, light);
         }
         models.flush();
         // The sheet: swung and tilted further, then a unit of 128 map pixels laid out as one block.
@@ -2591,6 +2868,7 @@ final class EntityView implements AutoCloseable {
         for (VulkanTexture texture : skinTextures.values()) {
             texture.close();
         }
+        skinAtlas.close();
         glints.close();
         if (glint != null) {
             glint.close();

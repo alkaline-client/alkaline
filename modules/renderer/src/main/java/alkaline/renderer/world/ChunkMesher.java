@@ -44,6 +44,8 @@ public final class ChunkMesher {
     private static final int SX = 1;
     private static final int SY = PADDED;
     private static final int SZ = PADDED * PADDED;
+    /** Above and the four horizontal neighbors, the cells neighbor-brightness blocks (slabs, stairs) take light from. */
+    private static final int[] NEIGHBOR_BRIGHTNESS_OFFSETS = {SY, SX, -SX, SZ, -SZ};
     private static final int[] STRIDE = {SX, SY, SZ};
     /** In-plane axes per normal axis: X faces span (z, y), Y faces (x, z), Z faces (x, y). */
     private static final int[] U_AXIS = {2, 0, 0};
@@ -136,6 +138,10 @@ public final class ChunkMesher {
     /** Per section cell: the entry (state + neighbor code) and chosen model alternative, or -1. */
     private final int[] cellEntry = new int[SIZE * SIZE * SIZE];
     private final int[] cellChoice = new int[SIZE * SIZE * SIZE];
+    /** 16-bit mask per axis (0=X, 1=Y, 2=Z) of planes containing at least one cube model. */
+    private final int[] cubePlaneMask = new int[3];
+    /** True when the section contains any non-cube model or liquid cell (otherwise skip meshModelsAndLiquids). */
+    private boolean hasModelsOrLiquids;
     // Scratch for model lighting.
     private final float[] quadBounds = new float[12];
     private final float[] vertexMultiplier = new float[4];
@@ -234,6 +240,10 @@ public final class ChunkMesher {
         originX = sectionX * SIZE;
         originY = sectionY * SIZE;
         originZ = sectionZ * SIZE;
+        if (only < 0 && interiorAir(ids)) {
+            this.palette = null;
+            return empty(sectionX, sectionY, sectionZ);
+        }
         Arrays.fill(bucketWords, 0);
         cellCount = 0;
         try {
@@ -242,7 +252,9 @@ public final class ChunkMesher {
             for (int face = 0; face < 6; face++) {
                 meshFace(face);
             }
-            meshModelsAndLiquids();
+            if (hasModelsOrLiquids) {
+                meshModelsAndLiquids();
+            }
             orderTranslucent();
             int total = 0;
             for (int words : bucketWords) {
@@ -269,6 +281,29 @@ public final class ChunkMesher {
         }
     }
 
+    /**
+     * The mesh of a section whose own cells are all air: no geometry whatever the halo holds (each quad belongs
+     * to a cell of its own section), and every face sees every other, so it never blocks the visibility walk.
+     */
+    public static ChunkMesh empty(int sectionX, int sectionY, int sectionZ) {
+        return new ChunkMesh(sectionX, sectionY, sectionZ, new int[0], new int[ChunkMesh.RANGES],
+                new int[ChunkMesh.RANGES], new short[0], ChunkMesh.ALL_CONNECTED);
+    }
+
+    private static boolean interiorAir(char[] ids) {
+        for (int z = 0; z < SIZE; z++) {
+            for (int y = 0; y < SIZE; y++) {
+                int row = BlockSource.index(0, y, z);
+                for (int x = 0; x < SIZE; x++) {
+                    if (ids[row + x] != 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     // ---- per-section preparation ----------------------------------------------------------------------------
 
     /**
@@ -277,32 +312,47 @@ public final class ChunkMesher {
      * that reads zero takes the cell below.
      */
     private void computeBrightness() {
+        boolean anyDarkSlab = false;
+        int index = 0;
         for (int z = 0; z < PADDED; z++) {
+            boolean zInner = z > 0 && z < PADDED - 1;
             for (int y = 0; y < PADDED; y++) {
-                for (int x = 0; x < PADDED; x++) {
-                    int index = x + y * SY + z * SZ;
-                    int id = ids[index] >> 4;
+                boolean yzInner = zInner && y < PADDED - 1;
+                for (int x = 0; x < PADDED; x++, index++) {
+                    int state = ids[index];
                     int packed = light[index] & 0xFF;
+                    if (state == 0) {
+                        int airLight = (packed & 0xF0) << 16 | (packed & 15) << 4;
+                        raw[index] = airLight;
+                        bright[index] = airLight;
+                        continue;
+                    }
+                    int id = state >> 4;
                     int sky = packed >> 4;
                     int block = packed & 15;
-                    if (Blocks189.neighborBrightness(id) && x > 0 && x < PADDED - 1 && y < PADDED - 1 && z > 0
-                            && z < PADDED - 1) {
+                    if (Blocks189.neighborBrightness(id) && yzInner && x > 0 && x < PADDED - 1) {
                         sky = 0;
                         block = 0;
-                        for (int offset : new int[]{SY, SX, -SX, SZ, -SZ}) {
+                        for (int offset : NEIGHBOR_BRIGHTNESS_OFFSETS) {
                             int neighbor = light[index + offset] & 0xFF;
                             sky = Math.max(sky, neighbor >> 4);
                             block = Math.max(block, neighbor & 15);
                         }
                     }
+                    int b = sky * 16 << 16 | Math.max(block, Blocks189.light(id)) * 16;
                     raw[index] = sky * 16 << 16 | block * 16;
-                    bright[index] = sky * 16 << 16 | Math.max(block, Blocks189.light(id)) * 16;
+                    bright[index] = b;
+                    if (b == 0 && index >= SY && slab(id)) {
+                        anyDarkSlab = true;
+                    }
                 }
             }
         }
-        for (int index = SY; index < BlockSource.VOLUME; index++) {
-            if (bright[index] == 0 && slab(ids[index] >> 4)) {
-                bright[index] = bright[index - SY];
+        if (anyDarkSlab) {
+            for (int i = SY; i < BlockSource.VOLUME; i++) {
+                if (bright[i] == 0 && slab(ids[i] >> 4)) {
+                    bright[i] = bright[i - SY];
+                }
             }
         }
     }
@@ -313,6 +363,10 @@ public final class ChunkMesher {
 
     /** Resolves each section cell's palette entry (with neighbor-derived properties) and model alternative. */
     private void resolveCells() {
+        cubePlaneMask[0] = 0;
+        cubePlaneMask[1] = 0;
+        cubePlaneMask[2] = 0;
+        hasModelsOrLiquids = false;
         for (int z = 0; z < SIZE; z++) {
             for (int y = 0; y < SIZE; y++) {
                 int row = BlockSource.index(0, y, z);
@@ -324,6 +378,9 @@ public final class ChunkMesher {
                     if (base < 0) {
                         cellEntry[cell] = -1;
                         cellChoice[cell] = -1;
+                        if (state != 0 && (onlyCell < 0 || cell == onlyCell) && Blocks189.liquid(state >> 4)) {
+                            hasModelsOrLiquids = true;
+                        }
                         continue;
                     }
                     int id = state >> 4;
@@ -352,8 +409,16 @@ public final class ChunkMesher {
                             }
                         }
                     }
+                    int chosen = first + pick;
                     cellEntry[cell] = entry;
-                    cellChoice[cell] = first + pick;
+                    cellChoice[cell] = chosen;
+                    if (palette.modelCube[palette.choiceModel[chosen]]) {
+                        cubePlaneMask[0] |= 1 << x;
+                        cubePlaneMask[1] |= 1 << y;
+                        cubePlaneMask[2] |= 1 << z;
+                    } else {
+                        hasModelsOrLiquids = true;
+                    }
                 }
             }
         }
@@ -456,27 +521,46 @@ public final class ChunkMesher {
 
     private void meshFace(int face) {
         int axis = face >> 1;
+        int planes = cubePlaneMask[axis];
+        if (planes == 0) {
+            return;
+        }
         int uAxis = U_AXIS[axis];
         int vAxis = V_AXIS[axis];
         int uStride = STRIDE[uAxis];
         int vStride = STRIDE[vAxis];
+        int axisShift = axis << 2;
+        int cellUStride = 1 << (uAxis << 2);
+        int cellVStride = 1 << (vAxis << 2);
+        int axisStride = STRIDE[axis];
+        int haloOrigin = HALO * (SX + SY + SZ);
+        int vPlanes = cubePlaneMask[vAxis];
         for (int plane = 0; plane < SIZE; plane++) {
-            boolean any = false;
-            int planeBase = HALO * (SX + SY + SZ) + plane * STRIDE[axis];
+            if ((planes & (1 << plane)) == 0) {
+                continue;
+            }
+            int activeRows = 0;
+            int planeBase = haloOrigin + plane * axisStride;
+            int cellPlane = plane << axisShift;
             for (int v = 0; v < SIZE; v++) {
+                if ((vPlanes & (1 << v)) == 0) {
+                    continue;
+                }
+                boolean rowAny = false;
                 int row = planeBase + v * vStride;
+                int cellRow = cellPlane + v * cellVStride;
+                int maskRow = v * SIZE;
                 for (int u = 0; u < SIZE; u++) {
-                    position[axis] = plane;
-                    position[uAxis] = u;
-                    position[vAxis] = v;
-                    int cell = position[0] | position[1] << 4 | position[2] << 8;
-                    long key = faceKey(row + u * uStride, face, cell, v * SIZE + u);
-                    mask[v * SIZE + u] = key;
-                    any |= key != 0;
+                    long key = faceKey(row + u * uStride, face, cellRow + u * cellUStride, maskRow + u);
+                    mask[maskRow + u] = key;
+                    rowAny |= key != 0;
+                }
+                if (rowAny) {
+                    activeRows |= 1 << v;
                 }
             }
-            if (any) {
-                mergePlane(face, axis, uAxis, vAxis, plane);
+            if (activeRows != 0) {
+                mergePlane(face, axis, uAxis, vAxis, plane, activeRows);
             }
         }
     }
@@ -488,18 +572,14 @@ public final class ChunkMesher {
      * corners differ keep their corners in {@link #cornerPattern}/{@link #cornerLight} and never merge.
      */
     private long faceKey(int index, int face, int cell, int maskCell) {
-        overlayCount[maskCell] = 0;
         int choice = cellChoice[cell];
         if (choice < 0) {
             return 0;
         }
         int model = palette.choiceModel[choice];
-        if (!palette.modelCube[model]) {
+        int faceQuad = palette.modelCubeFaceQuad[model * 6 + face];
+        if (faceQuad < 0) {
             return 0;
-        }
-        int faceQuad = palette.modelQuadStart[model];
-        while (palette.quadFace[faceQuad] != face) {
-            faceQuad++;
         }
         int id = ids[index] >> 4;
         boolean visible = (palette.quadCullFace[faceQuad] >= 0 ? sideVisible(index, face, model)
@@ -507,6 +587,7 @@ public final class ChunkMesher {
         if (!visible) {
             return 0;
         }
+        overlayCount[maskCell] = 0;
         int appearance = palette.choiceAppearance[choice * 6 + face];
         boolean translucent = Blocks189.pass(id) == MaterialPass.TRANSLUCENT;
         long base = PRESENT | (translucent ? 0 : MERGEABLE) | (long) appearance << 36;
@@ -814,10 +895,13 @@ public final class ChunkMesher {
                 (int) (shade * (occlusion * blue)));
     }
 
-    private void mergePlane(int face, int axis, int uAxis, int vAxis, int plane) {
-        for (int v = 0; v < SIZE; v++) {
+    private void mergePlane(int face, int axis, int uAxis, int vAxis, int plane, int activeRows) {
+        for (int rows = activeRows; rows != 0; ) {
+            int v = Integer.numberOfTrailingZeros(rows);
+            rows &= rows - 1;
+            int rowBase = v * SIZE;
             for (int u = 0; u < SIZE; ) {
-                long key = mask[v * SIZE + u];
+                long key = mask[rowBase + u];
                 if (key == 0) {
                     u++;
                     continue;
@@ -825,11 +909,11 @@ public final class ChunkMesher {
                 int width = 1;
                 int height = 1;
                 if ((key & MERGEABLE) != 0) {
-                    while (u + width < SIZE && mask[v * SIZE + u + width] == key) {
+                    while (u + width < SIZE && mask[rowBase + u + width] == key) {
                         width++;
                     }
                     grow:
-                    while (v + height < SIZE) {
+                    while (v + height < SIZE && (activeRows & (1 << (v + height))) != 0) {
                         int row = (v + height) * SIZE + u;
                         for (int across = 0; across < width; across++) {
                             if (mask[row + across] != key) {
@@ -839,8 +923,12 @@ public final class ChunkMesher {
                         height++;
                     }
                 }
-                for (int dv = 0; dv < height; dv++) {
-                    Arrays.fill(mask, (v + dv) * SIZE + u, (v + dv) * SIZE + u + width, 0L);
+                if (width == 1 && height == 1) {
+                    mask[rowBase + u] = 0L;
+                } else {
+                    for (int dv = 0; dv < height; dv++) {
+                        Arrays.fill(mask, (v + dv) * SIZE + u, (v + dv) * SIZE + u + width, 0L);
+                    }
                 }
                 emitCube(face, axis, uAxis, vAxis, plane, u, v, width, height, key);
                 u += width;
@@ -1814,13 +1902,16 @@ public final class ChunkMesher {
      * region can see each other; the result is the {@link ChunkMesh#visibility()} bit matrix.
      */
     private long visibility() {
+        Arrays.fill(visited, 0L);
         int occluding = 0;
         for (int z = 0; z < SIZE; z++) {
             for (int y = 0; y < SIZE; y++) {
                 int row = BlockSource.index(0, y, z);
+                int cellRow = (y << 4) | (z << 8);
                 for (int x = 0; x < SIZE; x++) {
                     if (Blocks189.opaqueCube(ids[row + x] >> 4)) {
                         occluding++;
+                        markVisited(cellRow | x);
                     }
                 }
             }
@@ -1831,25 +1922,46 @@ public final class ChunkMesher {
         if (occluding == SIZE * SIZE * SIZE) {
             return 0;
         }
-        Arrays.fill(visited, 0L);
         long result = 0;
-        for (int start = 0; start < SIZE * SIZE * SIZE; start++) {
-            if (isVisited(start) || closed(start)) {
-                continue;
-            }
-            int faces = fill(start);
-            for (int a = 0; a < 6; a++) {
-                if ((faces >> a & 1) == 0) {
-                    continue;
-                }
-                for (int b = 0; b < 6; b++) {
-                    if ((faces >> b & 1) != 0) {
-                        result |= 1L << (a * 6 + b);
+        // Flood only from the six outer faces: interior pockets cannot join any two outer faces.
+        for (int z = 0; z < SIZE; z++) {
+            for (int y = 0; y < SIZE; y++) {
+                boolean borderYZ = z == 0 || z == SIZE - 1 || y == 0 || y == SIZE - 1;
+                if (borderYZ) {
+                    for (int x = 0; x < SIZE; x++) {
+                        result = connectBoundary(x | (y << 4) | (z << 8), result);
+                        if (result == ChunkMesh.ALL_CONNECTED) {
+                            return result;
+                        }
+                    }
+                } else {
+                    result = connectBoundary((y << 4) | (z << 8), result);
+                    if (result == ChunkMesh.ALL_CONNECTED) {
+                        return result;
+                    }
+                    result = connectBoundary((SIZE - 1) | (y << 4) | (z << 8), result);
+                    if (result == ChunkMesh.ALL_CONNECTED) {
+                        return result;
                     }
                 }
             }
-            if (result == ChunkMesh.ALL_CONNECTED) {
-                break;
+        }
+        return result;
+    }
+
+    private long connectBoundary(int start, long result) {
+        if (isVisited(start)) {
+            return result;
+        }
+        int faces = fill(start);
+        for (int a = 0; a < 6; a++) {
+            if ((faces >> a & 1) == 0) {
+                continue;
+            }
+            for (int b = 0; b < 6; b++) {
+                if ((faces >> b & 1) != 0) {
+                    result |= 1L << (a * 6 + b);
+                }
             }
         }
         return result;
@@ -1881,15 +1993,11 @@ public final class ChunkMesher {
     }
 
     private int visit(int cell, int tail) {
-        if (!isVisited(cell) && !closed(cell)) {
+        if (!isVisited(cell)) {
             markVisited(cell);
             queue[tail++] = cell;
         }
         return tail;
-    }
-
-    private boolean closed(int cell) {
-        return Blocks189.opaqueCube(ids[BlockSource.index(cell & 15, cell >> 4 & 15, cell >> 8)] >> 4);
     }
 
     private boolean isVisited(int cell) {
@@ -1936,21 +2044,32 @@ public final class ChunkMesher {
         int axis = translucentDirection[0] >> 1;
         int shift = axis == 0 ? 0 : axis == 1 ? 4 : 8;
         int[] bucket = buckets[ChunkMesh.TRANSLUCENT_RANGE];
-        int[] sorted = new int[bucketWords[ChunkMesh.TRANSLUCENT_RANGE]];
-        int cursor = 0;
-        for (int side = 1; side >= 0; side--) {
-            for (int step = 0; step < SIZE; step++) {
-                int plane = side == 1 ? step : SIZE - 1 - step;
-                for (int quad = 0; quad < cellCount; quad++) {
-                    if ((translucentDirection[quad] & 1) == side && (cells[quad] >> shift & 15) == plane) {
-                        System.arraycopy(bucket, quad * ChunkMesh.INTS_PER_QUAD, sorted, cursor,
-                                ChunkMesh.INTS_PER_QUAD);
-                        cursor += ChunkMesh.INTS_PER_QUAD;
-                    }
-                }
-            }
+        // A counting sort over the 32 (side, plane) keys: one pass counts, one scatters each quad stably to its
+        // key's range. Key order is positive side ascending planes, then negative side descending planes.
+        int[] starts = translucentStarts;
+        Arrays.fill(starts, 0);
+        for (int quad = 0; quad < cellCount; quad++) {
+            starts[translucentKey(quad, shift) + 1]++;
         }
-        System.arraycopy(sorted, 0, bucket, 0, cursor);
+        for (int key = 0; key < TRANSLUCENT_KEYS; key++) {
+            starts[key + 1] += starts[key];
+        }
+        int[] sorted = new int[cellCount * ChunkMesh.INTS_PER_QUAD];
+        for (int quad = 0; quad < cellCount; quad++) {
+            int target = starts[translucentKey(quad, shift)]++;
+            System.arraycopy(bucket, quad * ChunkMesh.INTS_PER_QUAD, sorted, target * ChunkMesh.INTS_PER_QUAD,
+                    ChunkMesh.INTS_PER_QUAD);
+        }
+        System.arraycopy(sorted, 0, bucket, 0, sorted.length);
+    }
+
+    private static final int TRANSLUCENT_KEYS = 2 * SIZE;
+    private final int[] translucentStarts = new int[TRANSLUCENT_KEYS + 1];
+
+    /** The static order's key for one quad: 0..15 for the positive side by plane, 16..31 for the negative side. */
+    private int translucentKey(int quad, int shift) {
+        int plane = cells[quad] >> shift & 15;
+        return (translucentDirection[quad] & 1) == 1 ? plane : SIZE + (SIZE - 1 - plane);
     }
 
     // ---- buffers ------------------------------------------------------------------------------------------

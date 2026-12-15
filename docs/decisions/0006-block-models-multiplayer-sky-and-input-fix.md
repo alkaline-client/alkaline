@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-17.
 
+> Amended 2026-11-10: The state-id scheme (`id << 4 | meta`) is the legacy family's; [decision 0029](0029-multi-version-1-8-9-and-26-3.md) moves block states into per-version data.
+
 Measurements below: NVIDIA GTX 1660 SUPER (outside the support ceiling), driver 615.78.08, Linux (CachyOS,
 client on XWayland), 1280x760, Overworld menu background, uncapped presentation, 40 s runs with a 2 s warm-up
 (`game-client --stats`). They are development-host evidence, not target-hardware qualification.

@@ -31,9 +31,9 @@ class WaterParticleTintTest {
 
     /** The RGB (0xRRGGBB) of the particle at {@code index}, as the instance buffer carries it. */
     private int rgb(int index) {
-        ByteBuffer out = ByteBuffer.allocate(ParticleSystem.INSTANCE_BYTES * 256).order(ByteOrder.nativeOrder());
-        system.writeInstances(out, 0, 256, 1f, 0, 0, 0, ParticleType.Sheet.PARTICLES, false, null);
-        int rgba = out.getInt(index * ParticleSystem.INSTANCE_BYTES + 24);
+        ByteBuffer out = ByteBuffer.allocate(ParticleRecords.INSTANCE_BYTES * 256).order(ByteOrder.nativeOrder());
+        ParticleRecords.expand(system, out, 1f, 0, 0, 0, ParticleRecords.PARTICLES, null);
+        int rgba = out.getInt(index * ParticleRecords.INSTANCE_BYTES + 24);
         return (rgba & 0xFF) << 16 | (rgba >>> 8 & 0xFF) << 8 | rgba >>> 16 & 0xFF;
     }
 

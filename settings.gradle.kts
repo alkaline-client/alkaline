@@ -14,7 +14,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "alkaline-legacy"
+rootProject.name = "alkaline"
 
 include(
     ":modules:client",
@@ -31,4 +31,6 @@ include(
     ":apps:example-plugin",
     ":modules:audio",
     ":modules:music",
+    ":modules:version",
+    ":modules:protocol-modern",
 )

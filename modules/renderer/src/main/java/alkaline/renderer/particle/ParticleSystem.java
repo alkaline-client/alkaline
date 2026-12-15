@@ -16,8 +16,13 @@ import java.util.SplittableRandom;
  * its per-frame GPU cost is one 32-byte instance record expanded to a quad by the vertex shader.
  */
 public final class ParticleSystem {
-    /** Bytes per instance written by {@link #writeInstances}. */
-    public static final int INSTANCE_BYTES = 32;
+    /** Bytes per record written by {@link #writeRecords}. */
+    public static final int RECORD_BYTES = 48;
+    /**
+     * Families drawn, each one instanced draw in this order: particles.png blended, particles.png additive, the
+     * explosion sheet, and block debris. Other sheet and blend pairs are never drawn.
+     */
+    public static final int FAMILIES = 4;
     /** Pass as the color to keep the type's own tint. */
     public static final int TYPE_COLOR = 0;
     /** Full sky and block light ({@code sky << 4 | block}). */
@@ -53,7 +58,12 @@ public final class ParticleSystem {
     private final int[] color;
     private final short[] type;
     private final short[] cell;
-    private final int[] layer;
+    /** Texture corners as the records carry them (unorm16 u | v << 16), kept current as the cell changes. */
+    private final int[] uvMin;
+    private final int[] uvMax;
+    /** The family each particle draws in (-1 for none), and its record's last word without the light. */
+    private final byte[] family;
+    private final int[] recordBits;
     private final float[] jitterU;
     private final float[] jitterV;
     private final short[] light;
@@ -61,6 +71,10 @@ public final class ParticleSystem {
     private int count;
     private int limit;
     private World world;
+    private final int[] recordNext = new int[FAMILIES];
+    private final int[] recordEnd = new int[FAMILIES];
+    /** Bumped whenever anything a record holds may have changed (spawns, ticks, clears). */
+    private long generation;
 
     public ParticleSystem(int capacity, long seed) {
         if (capacity < 1 || capacity > 1 << 20) {
@@ -84,7 +98,10 @@ public final class ParticleSystem {
         color = new int[capacity];
         type = new short[capacity];
         cell = new short[capacity];
-        layer = new int[capacity];
+        uvMin = new int[capacity];
+        uvMax = new int[capacity];
+        family = new byte[capacity];
+        recordBits = new int[capacity];
         jitterU = new float[capacity];
         jitterV = new float[capacity];
         light = new short[capacity];
@@ -111,6 +128,12 @@ public final class ParticleSystem {
 
     public void clear() {
         count = 0;
+        generation++;
+    }
+
+    /** Changes whenever {@link #writeRecords} would write something different; equal values mean equal records. */
+    public long generation() {
+        return generation;
     }
 
     /** The random source effects use for their own spawn patterns, so a seeded system stays reproducible. */
@@ -137,6 +160,7 @@ public final class ParticleSystem {
             return false;
         }
         int index = count++;
+        generation++;
         x[index] = previousX[index] = px;
         y[index] = previousY[index] = py;
         z[index] = previousZ[index] = pz;
@@ -150,16 +174,36 @@ public final class ParticleSystem {
                 mz *= particle.velocityScale();
             }
             case SPREAD -> {
-                double[] launched = launch(vx, vy, vz);
-                mx = launched[0] * particle.velocityScale();
-                my = launched[1] * particle.velocityScale();
-                mz = launched[2] * particle.velocityScale();
+                double jx = vx + (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jy = vy + (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jz = vz + (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double speed = (random.nextDouble() + random.nextDouble() + 1.0) * 0.15;
+                double length = Math.sqrt(jx * jx + jy * jy + jz * jz);
+                if (length > 1e-9) {
+                    double factor = speed * 0.4 / length;
+                    jx *= factor;
+                    jy = jy * factor + 0.1;
+                    jz *= factor;
+                }
+                mx = jx * particle.velocityScale();
+                my = jy * particle.velocityScale();
+                mz = jz * particle.velocityScale();
             }
             case SPREAD_ADD -> {
-                double[] launched = launch(0, 0, 0);
-                mx = launched[0] * particle.velocityScale() + vx * particle.inherit();
-                my = launched[1] * particle.velocityScale() + vy * particle.inherit();
-                mz = launched[2] * particle.velocityScale() + vz * particle.inherit();
+                double jx = (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jy = (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jz = (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double speed = (random.nextDouble() + random.nextDouble() + 1.0) * 0.15;
+                double length = Math.sqrt(jx * jx + jy * jy + jz * jz);
+                if (length > 1e-9) {
+                    double factor = speed * 0.4 / length;
+                    jx *= factor;
+                    jy = jy * factor + 0.1;
+                    jz *= factor;
+                }
+                mx = jx * particle.velocityScale() + vx * particle.inherit();
+                my = jy * particle.velocityScale() + vy * particle.inherit();
+                mz = jz * particle.velocityScale() + vz * particle.inherit();
             }
         }
         velocityX[index] = (float) mx;
@@ -176,9 +220,12 @@ public final class ParticleSystem {
         type[index] = (short) typeIndex(particle);
         cell[index] = (short) (particle.frames() == ParticleType.Frames.RANDOM
                 ? particle.firstCell() + random.nextInt(particle.cellCount()) : particle.firstCell());
-        layer[index] = textureLayer;
         jitterU[index] = random.nextFloat() * 3f;
         jitterV[index] = random.nextFloat() * 3f;
+        mapCell(index, particle);
+        family[index] = (byte) family(particle);
+        recordBits[index] = (textureLayer & 0xFFFFF) | particle.sizeCurve().ordinal() << 28
+                | (particle.fullBright() ? 0 : 1 << 30);
         light[index] = (short) sampleLight(px, py, pz);
         grounded[index] = false;
         return true;
@@ -194,29 +241,20 @@ public final class ParticleSystem {
             return;
         }
         int index = count - 1;
+        generation++;
         velocityX[index] *= velocity;
         velocityY[index] = (velocityY[index] - 0.1f) * velocity + 0.1f;
         velocityZ[index] *= velocity;
         size[index] *= scale;
     }
 
-    /** EntityFX's randomized launch: jitter, normalize to a random speed, and add 0.1 upward. */
-    private double[] launch(double vx, double vy, double vz) {
-        vx += (random.nextDouble() * 2.0 - 1.0) * 0.4;
-        vy += (random.nextDouble() * 2.0 - 1.0) * 0.4;
-        vz += (random.nextDouble() * 2.0 - 1.0) * 0.4;
-        double speed = (random.nextDouble() + random.nextDouble() + 1.0) * 0.15;
-        double length = Math.sqrt(vx * vx + vy * vy + vz * vz);
-        if (length > 1e-9) {
-            vx = vx / length * speed * 0.4;
-            vy = vy / length * speed * 0.4 + 0.1;
-            vz = vz / length * speed * 0.4;
-        }
-        return new double[]{vx, vy, vz};
-    }
-
-    /** Advances every particle by one 20 Hz tick. */
+    /**
+     * Advances every particle by one 20 Hz tick.
+     */
     public void tick() {
+        if (count > 0) {
+            generation++;
+        }
         int index = 0;
         while (index < count) {
             ParticleType particle = types.get(type[index]);
@@ -262,11 +300,15 @@ public final class ParticleSystem {
             if (particle.frames() == ParticleType.Frames.AGE_REVERSED) {
                 int frame = particle.cellCount() - 1 - age[index] * particle.cellCount() / maxAge[index];
                 cell[index] = (short) (particle.firstCell() + Math.max(0, frame));
+                mapCell(index, particle);
             } else if (particle.frames() == ParticleType.Frames.AGE) {
                 int frame = Math.min(particle.cellCount() - 1, age[index] * particle.cellCount() / maxAge[index]);
                 cell[index] = (short) (particle.firstCell() + frame);
+                mapCell(index, particle);
             }
-            light[index] = (short) sampleLight(x[index], y[index], z[index]);
+            if (!particle.fullBright()) {
+                light[index] = (short) sampleLight(x[index], y[index], z[index]);
+            }
             index++;
         }
     }
@@ -277,89 +319,83 @@ public final class ParticleSystem {
     }
 
     /**
-     * Writes interpolated instances of one sheet and blend family relative to the camera origin (keeps float
-     * precision far from 0,0,0). Records: center xyz f32, half-size f32, uv min unorm16x2, uv max unorm16x2,
-     * color rgba8 (already lit), texture layer u32.
-     *
-     * @param lightmap 256 lightmap texels (0xRRGGBB, index sky * 16 + block), or null for full light
-     * @return instances written, at most {@code maxInstances}
+     * The family a type draws in (see {@link #FAMILIES}), or -1 when it is never drawn.
      */
-    public int writeInstances(ByteBuffer target, int offset, int maxInstances, float partialTick,
-                              double cameraX, double cameraY, double cameraZ, ParticleType.Sheet sheet,
-                              boolean additive, int[] lightmap) {
-        int written = 0;
-        for (int index = 0; index < count && written < maxInstances; index++) {
-            ParticleType particle = types.get(type[index]);
-            if (particle.additive() != additive || particle.sheet() != sheet) {
+    private static int family(ParticleType particle) {
+        return switch (particle.sheet()) {
+            case PARTICLES -> particle.additive() ? 1 : 0;
+            case EXPLOSION -> particle.additive() ? -1 : 2;
+            case BLOCKS -> particle.additive() ? -1 : 3;
+        };
+    }
+
+    /**
+     * Writes every drawn particle as a record the vertex shader interpolates and lights itself, grouped by family,
+     * so a frame needs no per-particle work: rebuild only when {@link #generation} changes, and otherwise copy the
+     * same bytes again. Positions are relative to {@code origin}, a point near the camera, to keep float precision far
+     * from 0,0,0; the shader adds the origin's offset from the frame's camera.
+     *
+     * <p>Record ({@value #RECORD_BYTES} bytes): previous position xyz f32, motion to the current position xyz
+     * f32, size f32 (the type's scale times 0.1, halved for block debris), age u16 and lifetime u16, uv min and
+     * max unorm16x2, color rgba8 before light, then one word: texture layer (20 bits), light {@code sky << 4 |
+     * block} (8 bits), size curve (2 bits) and whether the lightmap applies (bit 30).
+     *
+     * @param target       direct buffer receiving the records from {@code offset}
+     * @param familyCounts receives the number of records of each family, written one family after another
+     * @return records written, at most {@code maxRecords}
+     */
+    public int writeRecords(ByteBuffer target, int offset, int maxRecords, double originX, double originY,
+                            double originZ, int[] familyCounts) {
+        if (!target.isDirect() || familyCounts.length < FAMILIES) {
+            throw new IllegalArgumentException("Records need a direct buffer and a count per family.");
+        }
+        java.util.Arrays.fill(familyCounts, 0, FAMILIES, 0);
+        for (int index = 0; index < count; index++) {
+            int drawn = family[index];
+            if (drawn >= 0) {
+                familyCounts[drawn]++;
+            }
+        }
+        int room = Math.max(0, Math.min(maxRecords, (target.capacity() - offset) / RECORD_BYTES));
+        int[] next = recordNext;
+        int[] end = recordEnd;
+        int total = 0;
+        for (int family = 0; family < FAMILIES; family++) {
+            familyCounts[family] = Math.min(familyCounts[family], room - total);
+            next[family] = total;
+            total += familyCounts[family];
+        }
+        for (int family = 0; family < FAMILIES; family++) {
+            end[family] = next[family] + familyCounts[family];
+        }
+        long base = org.lwjgl.system.MemoryUtil.memAddress(target) + offset;
+        for (int index = 0; index < count; index++) {
+            int drawn = family[index];
+            if (drawn < 0 || next[drawn] == end[drawn]) {
                 continue;
             }
-            float life = (age[index] + partialTick) / maxAge[index];
-            float scale = size[index] * curve(particle.sizeCurve(), life) * 0.1f;
-            if (sheet == ParticleType.Sheet.BLOCKS) {
+            long at = base + (long) next[drawn]++ * RECORD_BYTES;
+            float fromX = (float) (previousX[index] - originX);
+            float fromY = (float) (previousY[index] - originY);
+            float fromZ = (float) (previousZ[index] - originZ);
+            org.lwjgl.system.MemoryUtil.memPutFloat(at, fromX);
+            org.lwjgl.system.MemoryUtil.memPutFloat(at + 4, fromY);
+            org.lwjgl.system.MemoryUtil.memPutFloat(at + 8, fromZ);
+            org.lwjgl.system.MemoryUtil.memPutFloat(at + 12, (float) (x[index] - previousX[index]));
+            org.lwjgl.system.MemoryUtil.memPutFloat(at + 16, (float) (y[index] - previousY[index]));
+            org.lwjgl.system.MemoryUtil.memPutFloat(at + 20, (float) (z[index] - previousZ[index]));
+            float scale = size[index] * 0.1f;
+            if (drawn == 3) {
                 scale *= 0.5f; // EntityDiggingFX halves particleScale.
             }
-            if (scale <= 0f) {
-                continue;
-            }
-            int position = offset + written * INSTANCE_BYTES;
-            target.putFloat(position, (float) (previousX[index] + (x[index] - previousX[index]) * partialTick - cameraX));
-            target.putFloat(position + 4, (float) (previousY[index] + (y[index] - previousY[index]) * partialTick - cameraY));
-            target.putFloat(position + 8, (float) (previousZ[index] + (z[index] - previousZ[index]) * partialTick - cameraZ));
-            target.putFloat(position + 12, scale);
-            float u0;
-            float v0;
-            float u1;
-            float v1;
-            if (sheet == ParticleType.Sheet.BLOCKS) {
-                // A quarter of the block texture at the particle's random offset.
-                u0 = jitterU[index] / 4f;
-                v0 = jitterV[index] / 4f;
-                u1 = u0 + 0.249f;
-                v1 = v0 + 0.249f;
-            } else {
-                int grid = sheet.grid();
-                float span = 1f / grid;
-                int cellIndex = cell[index];
-                u0 = (cellIndex % grid) * span;
-                v0 = (cellIndex / grid) * span;
-                u1 = u0 + span * 0.999f;
-                v1 = v0 + span * 0.999f;
-            }
-            target.putInt(position + 16, unorm16(u0) | unorm16(v0) << 16);
-            target.putInt(position + 20, unorm16(u1) | unorm16(v1) << 16);
-            int rgba = color[index];
-            if (!particle.fullBright() && lightmap != null) {
-                rgba = modulate(rgba, lightmap[(light[index] >> 4 & 15) * 16 + (light[index] & 15)]);
-            }
-            target.putInt(position + 24, rgba);
-            target.putInt(position + 28, layer[index]);
-            written++;
+            org.lwjgl.system.MemoryUtil.memPutFloat(at + 24, scale);
+            org.lwjgl.system.MemoryUtil.memPutInt(at + 28, Math.min(age[index], 0xFFFF) | Math.min(maxAge[index], 0xFFFF) << 16);
+            org.lwjgl.system.MemoryUtil.memPutInt(at + 32, uvMin[index]);
+            org.lwjgl.system.MemoryUtil.memPutInt(at + 36, uvMax[index]);
+            org.lwjgl.system.MemoryUtil.memPutInt(at + 40, color[index]);
+            org.lwjgl.system.MemoryUtil.memPutInt(at + 44, recordBits[index] | (light[index] & 0xFF) << 20);
         }
-        return written;
-    }
-
-    /** Live particles of a sheet and blend family (to size the stream allocation). */
-    public int count(ParticleType.Sheet sheet, boolean additive) {
-        int matching = 0;
-        for (int index = 0; index < count; index++) {
-            ParticleType particle = types.get(type[index]);
-            if (particle.sheet() == sheet && particle.additive() == additive) {
-                matching++;
-            }
-        }
-        return matching;
-    }
-
-    private static float curve(ParticleType.SizeCurve curve, float life) {
-        return switch (curve) {
-            case CONSTANT -> 1f;
-            case POP_IN -> Math.min(1f, Math.max(0f, life * 32f));
-            case SHRINK -> 1f - life * life * 0.5f;
-            case FADE_OUT -> {
-                float remaining = 1f - Math.min(1f, life);
-                yield 1f - (1f - remaining) * (1f - remaining);
-            }
-        };
+        return total;
     }
 
     private void removeAt(int index) {
@@ -382,9 +418,12 @@ public final class ParticleSystem {
         color[index] = color[last];
         type[index] = type[last];
         cell[index] = cell[last];
-        layer[index] = layer[last];
         jitterU[index] = jitterU[last];
         jitterV[index] = jitterV[last];
+        uvMin[index] = uvMin[last];
+        uvMax[index] = uvMax[last];
+        family[index] = family[last];
+        recordBits[index] = recordBits[last];
         light[index] = light[last];
         grounded[index] = grounded[last];
     }
@@ -414,12 +453,29 @@ public final class ParticleSystem {
         return (argb >>> 16 & 0xFF) | (argb & 0xFF00) | (argb & 0xFF) << 16 | (argb >>> 24) << 24;
     }
 
-    /** RGBA8 times a 0xRRGGBB light, channel by channel. */
-    private static int modulate(int rgba, int rgb) {
-        int red = (rgba & 0xFF) * (rgb >>> 16 & 0xFF) / 255;
-        int green = (rgba >>> 8 & 0xFF) * (rgb >>> 8 & 0xFF) / 255;
-        int blue = (rgba >>> 16 & 0xFF) * (rgb & 0xFF) / 255;
-        return red | green << 8 | blue << 16 | rgba & 0xFF000000;
+    /** Maps particle {@code index}'s current cell (or, for block debris, its random quarter) to {@link #uvMin}/{@link #uvMax}. */
+    private void mapCell(int index, ParticleType particle) {
+        float u0;
+        float v0;
+        float u1;
+        float v1;
+        if (particle.sheet() == ParticleType.Sheet.BLOCKS) {
+            // A quarter of the block texture at the particle's random offset.
+            u0 = jitterU[index] / 4f;
+            v0 = jitterV[index] / 4f;
+            u1 = u0 + 0.249f;
+            v1 = v0 + 0.249f;
+        } else {
+            int grid = particle.sheet().grid();
+            float span = 1f / grid;
+            int cellIndex = cell[index];
+            u0 = (cellIndex % grid) * span;
+            v0 = (cellIndex / grid) * span;
+            u1 = u0 + span * 0.999f;
+            v1 = v0 + span * 0.999f;
+        }
+        uvMin[index] = unorm16(u0) | unorm16(v0) << 16;
+        uvMax[index] = unorm16(u1) | unorm16(v1) << 16;
     }
 
     private static int unorm16(float value) {

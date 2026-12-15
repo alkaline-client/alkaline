@@ -1,32 +1,33 @@
 package alkaline.renderer.vulkan.resource;
 
-/** Defers native destruction until every frame slot that referenced this resource has completed. */
+/** Defers native destruction until the last submission that referenced this resource has completed on the GPU. */
 abstract class VulkanTrackedResource {
-    private int inFlightFrames;
+    private long lastSubmission;
     private boolean releaseRequested;
     private boolean released;
 
-    final void markFrameInFlight(int frameIndex) {
+    final void markFrameSubmission(long submission) {
         if (released || releaseRequested) {
             throw new IllegalStateException("Vulkan resource is being released.");
         }
-        inFlightFrames |= 1 << frameIndex;
+        if (submission > lastSubmission) {
+            lastSubmission = submission;
+        }
     }
 
-    final void frameCompleted(int frameIndex) {
-        inFlightFrames &= ~(1 << frameIndex);
-        releaseIfReady();
+    final void frameCompleted(long completedSubmission) {
+        releaseIfReady(completedSubmission);
     }
 
-    final void requestRelease() {
+    final void requestRelease(long completedSubmission) {
         releaseRequested = true;
-        releaseIfReady();
+        releaseIfReady(completedSubmission);
     }
 
     final void releaseAfterDeviceIdle() {
-        inFlightFrames = 0;
+        lastSubmission = 0L;
         releaseRequested = true;
-        releaseIfReady();
+        releaseIfReady(Long.MAX_VALUE);
     }
 
     final void ensureResourceOpen() {
@@ -39,8 +40,8 @@ abstract class VulkanTrackedResource {
         return released;
     }
 
-    private void releaseIfReady() {
-        if (releaseRequested && inFlightFrames == 0 && !released) {
+    private void releaseIfReady(long completedSubmission) {
+        if (releaseRequested && !released && lastSubmission <= completedSubmission) {
             released = true;
             releaseNative();
         }

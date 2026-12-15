@@ -7,7 +7,9 @@ import alkaline.renderer.vulkan.resource.VulkanFrame;
 import alkaline.renderer.vulkan.resource.VulkanPipeline;
 import alkaline.renderer.vulkan.resource.VulkanRenderer;
 import alkaline.renderer.vulkan.resource.VulkanSampledImage;
+import alkaline.renderer.vulkan.resource.VulkanStaticBuffer;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 import org.lwjgl.system.MemoryUtil;
 
@@ -37,7 +39,10 @@ public final class QuadRenderer implements AutoCloseable {
 
     private static final int PUSH_BYTES = 80;
     private static final int VERTEX_BYTES = 24;
-    private static final int QUAD_VERTICES = 6;
+    /** Corners written per quad; a shared index buffer makes the two triangles (0, 1, 2) and (2, 3, 0). */
+    private static final int QUAD_VERTICES = 4;
+    /** Quads one indexed draw covers; longer batches are drawn in parts with a vertex offset. */
+    private static final int QUADS_PER_DRAW = 16_384;
 
     private final VulkanPipeline[] pipelines = new VulkanPipeline[Mode.values().length];
     private final boolean linearOutput;
@@ -50,10 +55,12 @@ public final class QuadRenderer implements AutoCloseable {
     private Mode mode;
     private VulkanSampledImage image;
     private int count;
+    private final VulkanStaticBuffer quadIndices;
 
     public QuadRenderer(VulkanRenderer renderer, RenderTargetFormat target) {
         Objects.requireNonNull(renderer, "renderer");
         linearOutput = target == null ? renderer.presentsSrgb() : target != RenderTargetFormat.RGBA8_UNORM;
+        quadIndices = renderer.createStaticBuffer(quadIndexData());
         try {
             for (Mode value : Mode.values()) {
                 pipelines[value.ordinal()] = renderer.createPipeline(spec(value, target));
@@ -62,6 +69,15 @@ public final class QuadRenderer implements AutoCloseable {
             close();
             throw failure;
         }
+    }
+
+    private static ByteBuffer quadIndexData() {
+        ByteBuffer data = ByteBuffer.allocateDirect(QUADS_PER_DRAW * 6 * Integer.BYTES).order(ByteOrder.nativeOrder());
+        for (int quad = 0; quad < QUADS_PER_DRAW; quad++) {
+            int base = quad * QUAD_VERTICES;
+            data.putInt(base).putInt(base + 1).putInt(base + 2).putInt(base + 2).putInt(base + 3).putInt(base);
+        }
+        return data.flip();
     }
 
     private static PipelineSpec spec(Mode mode, RenderTargetFormat target) {
@@ -127,15 +143,11 @@ public final class QuadRenderer implements AutoCloseable {
             capacity *= 2;
             vertices = MemoryUtil.nmemReallocChecked(vertices, capacity);
         }
-        int rgba0 = rgba(argb0);
-        int rgba2 = rgba(argb2);
         long at = vertices + written;
-        put(at, x0, y0, z0, u0, v0, rgba0);
+        put(at, x0, y0, z0, u0, v0, rgba(argb0));
         put(at + VERTEX_BYTES, x1, y1, z1, u1, v1, rgba(argb1));
-        put(at + 2 * VERTEX_BYTES, x2, y2, z2, u2, v2, rgba2);
-        put(at + 3 * VERTEX_BYTES, x0, y0, z0, u0, v0, rgba0);
-        put(at + 4 * VERTEX_BYTES, x2, y2, z2, u2, v2, rgba2);
-        put(at + 5 * VERTEX_BYTES, x3, y3, z3, u3, v3, rgba(argb3));
+        put(at + 2 * VERTEX_BYTES, x2, y2, z2, u2, v2, rgba(argb2));
+        put(at + 3 * VERTEX_BYTES, x3, y3, z3, u3, v3, rgba(argb3));
         written += QUAD_VERTICES * VERTEX_BYTES;
         count += QUAD_VERTICES;
     }
@@ -168,7 +180,12 @@ public final class QuadRenderer implements AutoCloseable {
                 frame.bindImage(image);
                 frame.pushConstants(push);
                 frame.bindStreamVertices(0, offset);
-                frame.draw(count, 1, 0, 0);
+                frame.bindIndices(quadIndices, 0);
+                int quads = count / QUAD_VERTICES;
+                for (int first = 0; first < quads; first += QUADS_PER_DRAW) {
+                    int part = Math.min(QUADS_PER_DRAW, quads - first);
+                    frame.drawIndexed(part * 6, 1, 0, first * QUAD_VERTICES, 0);
+                }
             }
         }
         written = 0;
@@ -182,6 +199,7 @@ public final class QuadRenderer implements AutoCloseable {
                 pipeline.close();
             }
         }
+        quadIndices.close();
         MemoryUtil.memFree(push);
         MemoryUtil.nmemFree(vertices);
         vertices = 0L;

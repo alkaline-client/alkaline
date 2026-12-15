@@ -10,7 +10,7 @@ import androidx.compose.ui.unit.dp
 
 /** The handful of 24dp glyphs the menu needs, drawn as original vector paths. */
 object AlkalineIcons {
-    private fun icon(name: String, stroke: Boolean, block: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit) =
+    internal fun icon(name: String, stroke: Boolean, block: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit) =
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
             if (stroke) {
                 path(

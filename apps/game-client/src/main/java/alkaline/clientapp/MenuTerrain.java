@@ -1,6 +1,6 @@
 package alkaline.clientapp;
 
-import alkaline.game.worldgen.NoiseGeneratorPerlin;
+import alkaline.game.worldgen.SimplexOctaves;
 import alkaline.renderer.world.BlockSource;
 import alkaline.renderer.world.VanillaBlocks;
 import java.util.Random;
@@ -20,17 +20,17 @@ final class MenuTerrain implements BlockSource {
     private static final int TREE_REACH = 8;
     private static final int SPAN = 16 + 2 * MARGIN;
 
-    private final NoiseGeneratorPerlin continents;
-    private final NoiseGeneratorPerlin hills;
-    private final NoiseGeneratorPerlin detail;
+    private final SimplexOctaves continents;
+    private final SimplexOctaves hills;
+    private final SimplexOctaves detail;
     private final long seed;
 
     MenuTerrain(long seed) {
         this.seed = seed;
         Random random = new Random(seed);
-        continents = new NoiseGeneratorPerlin(random, 4);
-        hills = new NoiseGeneratorPerlin(random, 4);
-        detail = new NoiseGeneratorPerlin(random, 2);
+        continents = new SimplexOctaves(random, 4);
+        hills = new SimplexOctaves(random, 4);
+        detail = new SimplexOctaves(random, 2);
     }
 
     @Override
@@ -45,9 +45,9 @@ final class MenuTerrain implements BlockSource {
 
     /** Surface height: broad continents with hills that sharpen inland. */
     int height(int x, int z) {
-        double base = continents.func_151601_a(x / 360.0, z / 360.0);
-        double ridge = hills.func_151601_a(x / 120.0, z / 120.0);
-        double fine = detail.func_151601_a(x / 24.0, z / 24.0);
+        double base = continents.sample(x / 360.0, z / 360.0);
+        double ridge = hills.sample(x / 120.0, z / 120.0);
+        double fine = detail.sample(x / 24.0, z / 24.0);
         double inland = Math.max(0.0, base + 1.0) / 5.0;
         return (int) Math.round(SEA_LEVEL + 6 + base * 2.4 + ridge * (0.8 + inland * 2.2) + fine * 0.6);
     }
@@ -201,7 +201,7 @@ final class MenuTerrain implements BlockSource {
 
     /** Ground cover on grass: tall grass in loose patches, the odd dandelion or poppy, bare ground elsewhere. */
     private char plant(int x, int z) {
-        double patch = detail.func_151601_a(x / 9.0 + 31.7, z / 9.0 - 12.3);
+        double patch = detail.sample(x / 9.0 + 31.7, z / 9.0 - 12.3);
         int roll = hash(x, z, 7) % 1000;
         if (roll < 12) {
             return VanillaBlocks.DANDELION;

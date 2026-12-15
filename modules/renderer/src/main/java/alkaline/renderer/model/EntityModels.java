@@ -551,7 +551,7 @@ public final class EntityModels {
         pose.rotation(0, headPitch, headYaw, 0);
     }
 
-    /** ModelIronGolem.func_78172_a: a triangle wave in -1..1. */
+    /** The iron golem's limb swing: a triangle wave in -1..1. */
     private static float triangle(float value, float period) {
         return (Math.abs(value % period - period * 0.5f) - period * 0.25f) / (period * 0.25f);
     }

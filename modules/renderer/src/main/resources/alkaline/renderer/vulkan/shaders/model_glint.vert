@@ -34,11 +34,19 @@ void main() {
     uvec4 record = scene.instances.records[gl_InstanceIndex];
     // header (record.x): xy = visible-part mask (low, high 32 bits), z = first matrix row.
     uvec4 header = floatBitsToUint(scene.matrices.rows[record.x]);
+    bool shown = ((inPart < 32u ? header.x >> inPart : header.y >> (inPart - 32u)) & 1u) != 0u;
+    if (!shown) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        pattern = vec2(0.0);
+        light = vec3(0.0);
+        uv = inUv;
+        alpha = 0.0;
+        return;
+    }
     uint base = header.z + inPart * 3u;
     vec4 local = vec4(inPosition, 1.0);
-    bool shown = ((inPart < 32u ? header.x >> inPart : header.y >> (inPart - 32u)) & 1u) != 0u;
-    vec3 world = shown ? vec3(dot(scene.matrices.rows[base], local), dot(scene.matrices.rows[base + 1u], local),
-            dot(scene.matrices.rows[base + 2u], local)) : vec3(0.0);
+    vec3 world = vec3(dot(scene.matrices.rows[base], local), dot(scene.matrices.rows[base + 1u], local),
+            dot(scene.matrices.rows[base + 2u], local));
     gl_Position = scene.viewProjection * vec4(world, 1.0);
     uint flags = uint(scene.tint.w);
     vec2 coordinate = (flags & 2u) != 0u ? inUv : vec2(inPosition.x, 1.0 - inPosition.y) * SPRITE_SPAN;

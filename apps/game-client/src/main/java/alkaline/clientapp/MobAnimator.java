@@ -16,7 +16,7 @@ import java.util.Collection;
  */
 final class MobAnimator {
     private static final int RING = 64;
-    /** EntityGuardian.func_175464_ck: ticks the beam takes to charge (elder, normal). */
+    /** Ticks a guardian's beam takes to charge (elder, normal). */
     static final int ELDER_CHARGE = 60;
     static final int CHARGE = 80;
 
@@ -31,10 +31,10 @@ final class MobAnimator {
         float previousAnimTime;
         // EntityDragon.healingEnderCrystal, by entity id (-1 for none).
         int healingCrystal = -1;
-        // Rabbit: EntityRabbit.field_175540_bm / field_175535_bn.
+        // Rabbit: its jump progress and duration.
         int jumpTicks;
         int jumpDuration;
-        // Horse: EntityHorse.headLean, rearingAmount, mouthOpenness (each with its prev*), field_110278_bp.
+        // Horse: grazing, rearing and mouth openness (each with its previous tick's value), and its tail swish.
         float grazing, previousGrazing, rearing, previousRearing, mouth, previousMouth;
         int tailSwish;
         boolean ridden;
@@ -42,10 +42,10 @@ final class MobAnimator {
         float squishAmount;
         float squishFactor;
         boolean wasOnGround;
-        // Wither: field_82220_d (pitch) and field_82221_e (yaw) for the two side heads.
+        // Wither: pitch and yaw of the two side heads.
         final float[] headYaw = new float[2];
         final float[] headPitch = new float[2];
-        // Guardian: field_175482_b/_c (tail phase), _bk (its speed), _bl/_bm (spikes), field_175479_bo (charge).
+        // Guardian: tail phase (and the previous tick's) and its speed, spike extension, and beam charge.
         float tailPhase, previousTailPhase, tailSpeed, spikes, previousSpikes;
         int charge;
         int target;
@@ -421,7 +421,7 @@ final class MobAnimator {
         }
     }
 
-    /** EntityWither.func_82204_b: move toward a target angle by at most {@code step}. */
+    /** Moves toward a target angle by at most {@code step} (a wither head turning). */
     static float approach(float current, float target, float step) {
         float delta = Math.max(-step, Math.min(step, Entity.wrap(target - current)));
         return current + delta;
@@ -469,7 +469,7 @@ final class MobAnimator {
 
     // ---- reading -------------------------------------------------------------------------------------------
 
-    /** EntityGuardian.func_175477_p: how charged the beam is, 0..1. */
+    /** How charged a guardian's beam is, 0..1. */
     static float beamCharge(State state, boolean elder, float partialTick) {
         return (state.charge + partialTick) / (elder ? ELDER_CHARGE : CHARGE);
     }

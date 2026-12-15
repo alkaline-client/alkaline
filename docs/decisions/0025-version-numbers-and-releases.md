@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-31.
 
+> Amended 2026-11-10: The launcher version names 1.8.9's jar and asset index; [decision 0029](0029-multi-version-1-8-9-and-26-3.md) adds 26.3+ jars as asset sources.
+
 ## Context
 
 The user asked for a version number system, suggesting `[year].[nth drop].[minor update]-[hotfix]`, and for a
@@ -56,8 +58,11 @@ The version JSON:
   `-Dalkaline.minecraftJar=${library_directory}/../versions/${version_name}/${version_name}.jar`. As with the Paper
   server ([decision 0024](0024-local-paper-server-pvp-modules-and-shared-skeletons.md)), nothing of Mojang's is
   redistributed;
-- lists every jar of the client's classpath, in the start script's order, with its SHA-1 and size and an empty URL:
-  they are in the zip, and the repository is private, so a download URL would not work anyway.
+- lists every jar of the client's classpath, in the start script's order, with its SHA-1 and size: Alkaline's own
+  private jars live inside the zip with an empty URL (`MMC-hint: local` in Prism), while public third-party
+  dependencies point to Maven Central (`repo1.maven.org/maven2`) or Google Maven (`dl.google.com/dl/android/maven2`) so launchers
+  download and share them across instances instead of bloating every release archive (pass
+  `-Palkaline.bundleExternalLibraries=true` to produce a self-contained offline launcher archive).
 
 Vanilla's 1.8.9 classes are then on the classpath as the version jar. Nothing loads them, and Alkaline's own
 resources are looked up relative to its classes, so the jar's `assets/` do not shadow anything.

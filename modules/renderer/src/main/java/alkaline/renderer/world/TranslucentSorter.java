@@ -2,6 +2,7 @@ package alkaline.renderer.world;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Back-to-front order for a section's translucent quads, as an index list.
@@ -49,8 +50,15 @@ public final class TranslucentSorter {
      */
     public void sort(short[] cells, int count, int cameraKey, ByteBuffer target, int byteOffset) {
         if (cells.length == 0) {
-            for (int quad = 0; quad < count; quad++) {
-                put(target, byteOffset + quad * 24, quad * 4);
+            if (target.isDirect()) {
+                long addr = MemoryUtil.memAddress(target, byteOffset);
+                for (int quad = 0; quad < count; quad++) {
+                    putDirect(addr + quad * 24L, quad * 4);
+                }
+            } else {
+                for (int quad = 0; quad < count; quad++) {
+                    put(target, byteOffset + quad * 24, quad * 4);
+                }
             }
             return;
         }
@@ -79,11 +87,27 @@ public final class TranslucentSorter {
         for (int quad = 0; quad < count; quad++) {
             order[starts[keys[quad]]++] = quad;
         }
-        int position = byteOffset;
-        for (int index = 0; index < count; index++) {
-            put(target, position, order[index] * 4);
-            position += 24;
+        if (target.isDirect()) {
+            long addr = MemoryUtil.memAddress(target, byteOffset);
+            for (int index = 0; index < count; index++) {
+                putDirect(addr + index * 24L, order[index] * 4);
+            }
+        } else {
+            int position = byteOffset;
+            for (int index = 0; index < count; index++) {
+                put(target, position, order[index] * 4);
+                position += 24;
+            }
         }
+    }
+
+    private static void putDirect(long position, int base) {
+        MemoryUtil.memPutInt(position, base);
+        MemoryUtil.memPutInt(position + 4, base + 1);
+        MemoryUtil.memPutInt(position + 8, base + 2);
+        MemoryUtil.memPutInt(position + 12, base + 2);
+        MemoryUtil.memPutInt(position + 16, base + 3);
+        MemoryUtil.memPutInt(position + 20, base);
     }
 
     private static void put(ByteBuffer target, int position, int base) {

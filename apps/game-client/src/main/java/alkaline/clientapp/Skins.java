@@ -33,13 +33,38 @@ final class Skins implements AutoCloseable {
 
     private static final Pattern TEXTURE_HOST = Pattern.compile("https?://textures\\.minecraft\\.net/texture/([0-9a-f]{16,128})");
     private static final int MAX_BYTES = 1 << 20;
+    private static final int MAX_READY = 128;
 
     private final Path cache;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8))
-            .followRedirects(HttpClient.Redirect.NEVER).build();
-    /** By texture hash: the decoded skin once ready; absent while loading or after a failure. */
-    private final Map<String, Skin> ready = new ConcurrentHashMap<>();
+    private volatile HttpClient http;
+    /** By texture hash: bounded LRU of decoded skins; absent while loading or after a failure. */
+    private final Map<String, Skin> ready = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Skin> eldest) {
+                    if (size() > MAX_READY) {
+                        requested.remove(eldest.getKey());
+                        return true;
+                    }
+                    return false;
+                }
+            });
     private final Map<String, Boolean> requested = new ConcurrentHashMap<>();
+
+    private HttpClient http() {
+        HttpClient client = http;
+        if (client == null) {
+            synchronized (this) {
+                client = http;
+                if (client == null) {
+                    client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8))
+                            .followRedirects(HttpClient.Redirect.NEVER).build();
+                    http = client;
+                }
+            }
+        }
+        return client;
+    }
 
     Skins(Path cache) {
         this.cache = cache;
@@ -97,7 +122,7 @@ final class Skins implements AutoCloseable {
                 HttpRequest request = HttpRequest.newBuilder(
                                 URI.create("https://textures.minecraft.net/texture/" + reference.hash()))
                         .timeout(Duration.ofSeconds(15)).GET().build();
-                HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                HttpResponse<byte[]> response = http().send(request, HttpResponse.BodyHandlers.ofByteArray());
                 if (response.statusCode() != 200 || response.body().length > MAX_BYTES) {
                     throw new IOException("HTTP " + response.statusCode());
                 }
@@ -118,6 +143,9 @@ final class Skins implements AutoCloseable {
 
     @Override
     public void close() {
-        http.close();
+        HttpClient client = http;
+        if (client != null) {
+            client.close();
+        }
     }
 }

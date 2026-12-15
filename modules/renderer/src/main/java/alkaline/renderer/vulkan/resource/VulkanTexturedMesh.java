@@ -39,8 +39,8 @@ public final class VulkanTexturedMesh extends VulkanTrackedResource implements A
         owner.closeTexturedMesh(this);
     }
 
-    void release() {
-        requestRelease();
+    void release(long completed) {
+        requestRelease(completed);
     }
 
     @Override

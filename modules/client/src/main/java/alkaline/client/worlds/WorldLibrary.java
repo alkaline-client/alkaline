@@ -1,7 +1,7 @@
 package alkaline.client.worlds;
 
-import alkaline.game.data.nbt.CompressedStreamTools;
-import alkaline.game.data.nbt.NBTTagCompound;
+import alkaline.game.data.nbt.NbtIo;
+import alkaline.game.data.nbt.NbtCompound;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.InputStream;
@@ -34,9 +34,8 @@ public final class WorldLibrary {
     }
 
     /**
-     * A free folder for a new world called {@code name}, chosen as vanilla's create-world screen does
-     * (GuiCreateWorld.func_146317_a): characters a folder cannot hold become underscores, reserved Windows names
-     * are wrapped in underscores, and a dash is appended until the name is unused. The folder is not created.
+     * A free folder for a new world called {@code name}, chosen as vanilla's create-world screen does:
+     * characters a folder cannot hold become underscores, reserved Windows names are wrapped in underscores, and a dash is appended until the name is unused. The folder is not created.
      */
     public Path newWorldFolder(String name) {
         String id = name.strip();
@@ -93,22 +92,22 @@ public final class WorldLibrary {
     }
 
     static SavedWorld read(Path folder, Path levelFile) throws IOException {
-        NBTTagCompound root;
+        NbtCompound root;
         try (InputStream input = Files.newInputStream(levelFile)) {
-            root = CompressedStreamTools.readCompressed(input);
+            root = NbtIo.readCompressed(input);
         }
-        NBTTagCompound data = root.getCompoundTag("Data");
+        NbtCompound data = root.getCompound("Data");
         String name = data.getString("LevelName");
         if (name.isBlank()) {
             name = folder.getFileName().toString();
         }
         return new SavedWorld(folder, name, data.getLong("LastPlayed"),
-                SavedWorld.GameMode.fromId(data.getInteger("GameType")), data.getBoolean("hardcore"),
+                SavedWorld.GameMode.fromId(data.getInt("GameType")), data.getBoolean("hardcore"),
                 data.getBoolean("allowCommands"), icon(folder, data));
     }
 
     /** The world's own icon.png (written by versions after 1.8.9), else a map of the area around the player. */
-    private static int[] icon(Path folder, NBTTagCompound data) {
+    private static int[] icon(Path folder, NbtCompound data) {
         int[] saved = readIcon(folder.resolve("icon.png"));
         return saved != null ? saved : WorldMapIcon.render(folder, data);
     }

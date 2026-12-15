@@ -10,8 +10,10 @@
 .DS_Store
 Thumbs.db
 
-# read-only upstream checkouts
+# read-only upstream checkouts and local decompiled references (decision 0029)
 external/
+/reference/
+.version-cache/
 
 # agent handoff notes
 docs/handoff/
@@ -32,3 +34,6 @@ local.properties
 /x11/
 /low_latency/
 /uncapped/
+
+# Rust build output
+/tools/replay-kit/target/

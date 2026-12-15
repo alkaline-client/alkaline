@@ -14,13 +14,15 @@ kotlin {
 val jmhSourceSet = sourceSets.create("jmh") {
     java.srcDir("src/jmh/java")
     compileClasspath += sourceSets.main.get().output
-    runtimeClasspath += output + compileClasspath
+    runtimeClasspath += output + compileClasspath + sourceSets.main.get().runtimeClasspath
 }
 
 dependencies {
     api(project(":modules:platform"))
+    api(project(":modules:version"))
     implementation(project(":modules:config"))
     implementation(libs.lwjgl)
+    implementation(libs.fastutil.core)
     implementation(libs.lwjgl.sdl)
     implementation(libs.lwjgl.vulkan)
     api(libs.compose.material3)
@@ -31,13 +33,14 @@ dependencies {
 
     // JMH is isolated to the module-local benchmark source set.
     add("jmhImplementation", "org.openjdk.jmh:jmh-core:1.37")
+    add("jmhImplementation", libs.lwjgl)
     add("jmhAnnotationProcessor", "org.openjdk.jmh:jmh-generator-annprocess:1.37")
 }
 
 val vulkanShaderDirectory = layout.projectDirectory.dir("src/main/resources/alkaline/renderer/vulkan/shaders")
 // Every GLSL stage beside the packaged resources is compiled, validated, and checked for staleness.
 val vulkanShaderNames = vulkanShaderDirectory.asFile.listFiles { file ->
-    file.isFile && (file.name.endsWith(".vert") || file.name.endsWith(".frag"))
+    file.isFile && (file.name.endsWith(".vert") || file.name.endsWith(".frag") || file.name.endsWith(".comp"))
 }.orEmpty().map { it.name }.sorted()
 val vulkanShaderOutputDirectory = layout.buildDirectory.dir("generated/vulkan-shaders")
 val generateVulkanShaderBinaries = tasks.register("generateVulkanShaderBinaries") {

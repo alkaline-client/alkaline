@@ -40,6 +40,11 @@ public final class PacketBuffer {
         return limit - position;
     }
 
+    /** The unread bytes, copied without reading them (a replay keeps each packet as received). */
+    public byte[] copyRemaining() {
+        return Arrays.copyOfRange(data, position, limit);
+    }
+
     private void need(int bytes) throws IOException {
         if (bytes < 0 || position + bytes > limit) {
             throw new IOException("Packet ended early (needed " + bytes + " more bytes, " + remaining() + " left).");
@@ -136,6 +141,14 @@ public final class PacketBuffer {
         return bytes;
     }
 
+    /** Returns a zero-copy buffer view over the next {@code length} bytes and advances past them. */
+    public PacketBuffer slice(int length) throws IOException {
+        need(length);
+        PacketBuffer view = new PacketBuffer(data, position, length);
+        position += length;
+        return view;
+    }
+
     /** A byte array prefixed with its VarInt length. */
     public byte[] readByteArray(int maxLength) throws IOException {
         int length = readVarInt();
@@ -180,9 +193,9 @@ public final class PacketBuffer {
 
     /**
      * An NBT compound as item slots carry it (uncompressed, named root), or null for the single 0 byte that
-     * means none. Limited to vanilla's 2 MiB accounting, as PacketBuffer.readNBTTagCompoundFromBuffer is.
+     * means none. Limited to 2 MiB, as vanilla limits it (see NbtIo for how the bytes are counted).
      */
-    public alkaline.game.data.nbt.NBTTagCompound readNbt() throws IOException {
+    public alkaline.game.data.nbt.NbtCompound readNbt() throws IOException {
         need(1);
         if (data[position] == 0) {
             position++;
@@ -190,8 +203,26 @@ public final class PacketBuffer {
         }
         java.io.ByteArrayInputStream bytes = new java.io.ByteArrayInputStream(data, position, remaining());
         int before = bytes.available();
-        alkaline.game.data.nbt.NBTTagCompound tag = alkaline.game.data.nbt.CompressedStreamTools.read(
-                new java.io.DataInputStream(bytes), new alkaline.game.data.nbt.NBTSizeTracker(2_097_152L));
+        alkaline.game.data.nbt.NbtCompound tag = alkaline.game.data.nbt.NbtIo.read(
+                new java.io.DataInputStream(bytes), alkaline.game.data.nbt.NbtIo.DEFAULT_BUDGET);
+        position += before - bytes.available();
+        return tag;
+    }
+
+    /**
+     * A tag as 26.x sends it (type byte, no root name, any root type), or null for the single 0 byte that means
+     * none. Limited to 2 MiB like {@link #readNbt}.
+     */
+    public alkaline.game.data.nbt.Nbt readUnnamedNbt() throws IOException {
+        java.io.ByteArrayInputStream bytes = new java.io.ByteArrayInputStream(data, position, remaining());
+        int before = bytes.available();
+        alkaline.game.data.nbt.Nbt tag;
+        try {
+            tag = alkaline.game.data.nbt.NbtIo.readUnnamed(new java.io.DataInputStream(bytes),
+                    alkaline.game.data.nbt.NbtIo.DEFAULT_BUDGET);
+        } catch (java.io.EOFException ended) {
+            throw new IOException("Packet ended inside an NBT tag.", ended);
+        }
         position += before - bytes.available();
         return tag;
     }
@@ -262,6 +293,25 @@ public final class PacketBuffer {
         return writeByte(value);
     }
 
+    public PacketBuffer writeVarLong(long value) {
+        while ((value & ~0x7FL) != 0) {
+            writeByte((int) (value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        return writeByte((int) value);
+    }
+
+    /** Writes {@code value} as {@link #readUnnamedNbt} reads it; null writes the single 0 byte. */
+    public PacketBuffer writeUnnamedNbt(alkaline.game.data.nbt.Nbt value) {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try {
+            alkaline.game.data.nbt.NbtIo.writeUnnamed(value, new java.io.DataOutputStream(bytes));
+        } catch (IOException impossible) {
+            throw new java.io.UncheckedIOException(impossible);
+        }
+        return writeBytes(bytes.toByteArray());
+    }
+
     public PacketBuffer writeString(String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         writeVarInt(bytes.length);
@@ -273,6 +323,24 @@ public final class PacketBuffer {
         System.arraycopy(bytes, 0, data, limit, bytes.length);
         limit += bytes.length;
         return this;
+    }
+
+    public PacketBuffer writeBytes(byte[] bytes, int offset, int length) {
+        ensure(length);
+        System.arraycopy(bytes, offset, data, limit, length);
+        limit += length;
+        return this;
+    }
+
+    /** Empties a buffer being built, keeping its storage for the next packet. */
+    void clear() {
+        position = 0;
+        limit = 0;
+    }
+
+    /** The backing array of a built packet; its bytes are {@code [0, size())}. Not a copy. */
+    byte[] array() {
+        return data;
     }
 
     public PacketBuffer writeByteArray(byte[] bytes) {
@@ -291,7 +359,7 @@ public final class PacketBuffer {
         }
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         try {
-            alkaline.game.data.nbt.CompressedStreamTools.write(item.tag(), new java.io.DataOutputStream(bytes));
+            alkaline.game.data.nbt.NbtIo.write(item.tag(), new java.io.DataOutputStream(bytes));
         } catch (IOException impossible) {
             throw new java.io.UncheckedIOException(impossible);
         }

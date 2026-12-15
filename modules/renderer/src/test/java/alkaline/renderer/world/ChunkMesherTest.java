@@ -96,6 +96,29 @@ class ChunkMesherTest {
     }
 
     @Test
+    void airInteriorWithSolidHaloIsEmptyAndFullyConnected() {
+        char stone = VanillaBlocks.state(1, 0);
+        Arrays.fill(ids, stone);
+        for (int z = 0; z < 16; z++) {
+            for (int y = 0; y < 16; y++) {
+                for (int x = 0; x < 16; x++) {
+                    set(x, y, z, (char) 0);
+                }
+            }
+        }
+        ChunkMesh mesh = mesh(true);
+        assertTrue(mesh.isEmpty());
+        assertEquals(ChunkMesh.ALL_CONNECTED, mesh.visibility());
+        assertEquals(0, mesh.translucentCells().length);
+        ChunkMesh direct = ChunkMesher.empty(0, 0, 0);
+        for (int range = 0; range < ChunkMesh.RANGES; range++) {
+            assertEquals(0, mesh.rangeCount(range));
+            assertEquals(0, direct.rangeCount(range));
+        }
+        assertEquals(direct.visibility(), mesh.visibility());
+    }
+
+    @Test
     void meshBlockDrawsOnlyThatBlocksQuads() {
         char stone = VanillaBlocks.state(1, 0);
         set(5, 5, 5, stone);
@@ -305,6 +328,26 @@ class ChunkMesherTest {
     }
 
     @Test
+    void staticTranslucencyOrdersPositiveSideAscendingThenNegativeSideDescending() {
+        for (int z = -BlockSource.HALO; z < 16 + BlockSource.HALO; z++) {
+            for (int x = -BlockSource.HALO; x < 16 + BlockSource.HALO; x++) {
+                set(x, 1, z, VanillaBlocks.STONE);
+                set(x, 2, z, VanillaBlocks.WATER);
+                set(x, 9, z, VanillaBlocks.STONE);
+                set(x, 10, z, VanillaBlocks.WATER);
+            }
+        }
+        ChunkMesh mesh = mesh(false);
+        assertEquals(1024, mesh.rangeCount(ChunkMesh.TRANSLUCENT_RANGE));
+        assertEquals(0, mesh.translucentCells().length);
+        int start = mesh.rangeStart(ChunkMesh.TRANSLUCENT_RANGE);
+        int[] expected = {2, 10, 10, 2};  // tops by ascending plane, then undersides by descending plane
+        for (int quad = 0; quad < 1024; quad++) {
+            assertEquals(expected[quad / 256], (int) Math.floor(position(mesh, start + quad, 0)[1]), "quad " + quad);
+        }
+    }
+
+    @Test
     void stillWaterHasAFlatSurfaceBelowTheBlockTop() {
         for (int z = -BlockSource.HALO; z < 16 + BlockSource.HALO; z++) {
             for (int x = -BlockSource.HALO; x < 16 + BlockSource.HALO; x++) {
@@ -377,6 +420,38 @@ class ChunkMesherTest {
             }
         }
         assertEquals(0L, mesh(false).visibility());
+    }
+
+    @Test
+    void interiorPocketAndTunnelVisibilityMatchFloodFill() {
+        for (int z = 0; z < 16; z++) {
+            for (int y = 0; y < 16; y++) {
+                for (int x = 0; x < 16; x++) {
+                    set(x, y, z, VanillaBlocks.STONE);
+                }
+            }
+        }
+        // Carve a sealed interior cavity that does not touch any outer face: still sees nothing through.
+        for (int z = 4; z <= 11; z++) {
+            for (int y = 4; y <= 11; y++) {
+                for (int x = 4; x <= 11; x++) {
+                    set(x, y, z, VanillaBlocks.AIR);
+                }
+            }
+        }
+        assertEquals(0L, mesh(false).visibility());
+
+        // Connect only the west (-X) and north (-Z) outer faces through the interior cavity.
+        for (int x = 0; x <= 4; x++) {
+            set(x, 7, 7, VanillaBlocks.AIR);
+        }
+        for (int z = 0; z <= 4; z++) {
+            set(7, 7, z, VanillaBlocks.AIR);
+        }
+        long tunnel = mesh(false).visibility();
+        assertTrue(ChunkMesh.connects(tunnel, 0, 4), "west connects to north via interior room");
+        assertFalse(ChunkMesh.connects(tunnel, 0, 1), "west remains blocked from east");
+        assertFalse(ChunkMesh.connects(tunnel, 2, 3), "down and up remain sealed");
     }
 
     @Test

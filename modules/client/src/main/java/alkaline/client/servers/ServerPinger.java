@@ -1,6 +1,8 @@
 package alkaline.client.servers;
 
 import alkaline.config.Json;
+import alkaline.version.Family;
+import alkaline.version.VersionData;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -17,27 +19,66 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
 /**
- * Server List Ping for protocol 47: handshake into the status state, read the status JSON, then time one
- * ping/pong round trip. Every ping runs on its own virtual thread with connect and read timeouts, so a dead
- * server never blocks the menu.
+ * Server List Ping for both 1.8.9 and modern (26.3+) servers: probes with protocol {@code -1} so multi-version
+ * proxies (BungeeCord, Waterfall, XCord, Velocity) advertise their preferred protocol instead of echoing 1.8.9,
+ * and falls back to probing Alkaline's supported protocols when a server answers with an unsupported protocol
+ * (such as ViaVersion on an older native server). Every ping runs on its own virtual thread with connect and
+ * read timeouts, so a dead server never blocks the menu.
  */
 public final class ServerPinger {
+    /** Neutral protocol sentinel for server status queries: proxies return their preferred protocol. */
+    static final int PROBE_PROTOCOL = -1;
     private static final int TIMEOUT_MILLIS = 5_000;
+    private static final long CACHE_TTL_MILLIS = 15_000L;
     private static final int MAX_STATUS_BYTES = 1 << 20;
     private static final String COLOR_CODES = "0123456789abcdef";
     private static final List<String> COLOR_NAMES = List.of("black", "dark_blue", "dark_green", "dark_aqua",
             "dark_red", "dark_purple", "gold", "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple",
             "yellow", "white");
 
+    private record Cached(ServerStatus status, long recordedMillis) {
+    }
+
     private final Executor executor = command -> Thread.ofVirtual().name("alkaline-server-ping").start(command);
+    private final ConcurrentHashMap<String, Cached> recentOnline = new ConcurrentHashMap<>();
 
     public CompletableFuture<ServerStatus> ping(String address) {
-        return CompletableFuture.supplyAsync(() -> pingNow(address), executor);
+        return CompletableFuture.supplyAsync(() -> {
+            ServerStatus status = pingNow(address);
+            if (status.online()) {
+                recentOnline.put(cacheKey(address), new Cached(status, System.currentTimeMillis()));
+            }
+            return status;
+        }, executor);
+    }
+
+    /**
+     * Returns a recently cached online status for {@code address} if fresh, otherwise performs a live ping.
+     * Avoids redundant back-to-back pings on rate-limited proxies when joining right after listing servers.
+     */
+    public ServerStatus detect(String address) {
+        Cached cached = recentOnline.get(cacheKey(address));
+        long now = System.currentTimeMillis();
+        if (cached != null && now - cached.recordedMillis() <= CACHE_TTL_MILLIS) {
+            return cached.status();
+        }
+        ServerStatus fresh = pingNow(address);
+        if (fresh.online()) {
+            recentOnline.put(cacheKey(address), new Cached(fresh, System.currentTimeMillis()));
+            return fresh;
+        }
+        return cached != null ? cached.status() : fresh;
+    }
+
+    private static String cacheKey(String address) {
+        return address == null ? "" : address.strip().toLowerCase(Locale.ROOT);
     }
 
     static ServerStatus pingNow(String text) {
@@ -48,6 +89,26 @@ public final class ServerPinger {
             return ServerStatus.failed(invalid.getMessage());
         }
         ServerAddress target = typed.resolve();
+        ServerStatus primary = pingOnce(typed, target, PROBE_PROTOCOL);
+        if (!primary.online() || primary.compatible()) {
+            return primary;
+        }
+        // The server's native/default protocol is unsupported (e.g. Paper 1.21.x + ViaVersion):
+        // probe Alkaline's bundled modern protocols newest-first, then legacy 1.8.9.
+        for (int protocol : VersionData.protocols(Family.MODERN)) {
+            ServerStatus candidate = pingOnce(typed, target, protocol);
+            if (candidate.online() && candidate.compatible()) {
+                return candidate;
+            }
+        }
+        ServerStatus legacy = pingOnce(typed, target, ServerStatus.CLIENT_PROTOCOL);
+        if (legacy.online() && legacy.compatible()) {
+            return legacy;
+        }
+        return primary;
+    }
+
+    private static ServerStatus pingOnce(ServerAddress typed, ServerAddress target, int protocol) {
         try (Socket socket = new Socket()) {
             socket.setTcpNoDelay(true);
             socket.connect(new InetSocketAddress(target.host(), target.port()), TIMEOUT_MILLIS);
@@ -58,7 +119,7 @@ public final class ServerPinger {
             ByteArrayOutputStream handshake = new ByteArrayOutputStream();
             DataOutputStream body = new DataOutputStream(handshake);
             writeVarInt(body, 0x00);
-            writeVarInt(body, ServerStatus.CLIENT_PROTOCOL);
+            writeVarInt(body, protocol);
             writeString(body, typed.host());
             body.writeShort(target.port());
             writeVarInt(body, 1); // next state: status

@@ -1,7 +1,7 @@
 package alkaline.clientapp;
 
-import alkaline.game.data.nbt.NBTTagCompound;
-import alkaline.game.data.nbt.NBTTagList;
+import alkaline.game.data.nbt.NbtCompound;
+import alkaline.game.data.nbt.NbtList;
 import alkaline.game.inventory.ItemStack;
 import alkaline.game.inventory.Items;
 import java.util.ArrayList;
@@ -455,20 +455,20 @@ final class ItemNames {
                 lines.add("§7" + desc);
             }
         }
-        NBTTagCompound tag = stack.tag();
+        NbtCompound tag = stack.tag();
         if (tag != null) {
-            NBTTagList enchantments = stack.id() == 403 ? tag.getTagList("StoredEnchantments", 10) : tag.getTagList("ench", 10);
-            for (int index = 0; index < enchantments.tagCount(); index++) {
-                NBTTagCompound entry = enchantments.getCompoundTagAt(index);
+            NbtList enchantments = stack.id() == 403 ? tag.getList("StoredEnchantments", 10) : tag.getList("ench", 10);
+            for (int index = 0; index < enchantments.size(); index++) {
+                NbtCompound entry = enchantments.getCompound(index);
                 String enchantment = enchantmentName(entry.getShort("id"));
                 if (enchantment != null) {
                     lines.add("§7" + enchantment + " " + level(entry.getShort("lvl")));
                 }
             }
-            if (tag.hasKey("display", 10) && tag.getCompoundTag("display").hasKey("Lore", 9)) {
-                NBTTagList lore = tag.getCompoundTag("display").getTagList("Lore", 8);
-                for (int index = 0; index < lore.tagCount(); index++) {
-                    lines.add("§5§o" + lore.getStringTagAt(index));
+            if (tag.contains("display", 10) && tag.getCompound("display").contains("Lore", 9)) {
+                NbtList lore = tag.getCompound("display").getList("Lore", 8);
+                for (int index = 0; index < lore.size(); index++) {
+                    lines.add("§5§o" + lore.getString(index));
                 }
             }
         }
@@ -477,7 +477,7 @@ final class ItemNames {
 
     /** EnumRarity: enchanted items are aqua, golden apples and some rare items gold-ish, enchanted gold apples purple. */
     private static String rarity(ItemStack stack) {
-        boolean enchanted = stack.tag() != null && stack.tag().hasKey("ench", 9) && stack.tag().getTagList("ench", 10).tagCount() > 0;
+        boolean enchanted = stack.tag() != null && stack.tag().contains("ench", 9) && stack.tag().getList("ench", 10).size() > 0;
         int id = stack.id();
         if (id == 322) {
             return stack.damage() > 0 ? "§d" : "§b";
@@ -545,11 +545,11 @@ final class ItemNames {
         }
         String prefix = (damage & 16384) != 0 ? orElse(text.translation("potion.prefix.grenade"), "Splash").trim() + " " : "";
         String effect = null;
-        NBTTagCompound tag = stack.tag();
-        if (tag != null && tag.hasKey("CustomPotionEffects", 9)) {
-            NBTTagList custom = tag.getTagList("CustomPotionEffects", 10);
-            if (custom.tagCount() > 0) {
-                int id = custom.getCompoundTagAt(0).getByte("Id");
+        NbtCompound tag = stack.tag();
+        if (tag != null && tag.contains("CustomPotionEffects", 9)) {
+            NbtList custom = tag.getList("CustomPotionEffects", 10);
+            if (custom.size() > 0) {
+                int id = custom.getCompound(0).getByte("Id");
                 effect = id > 0 && id < EFFECTS.length ? EFFECTS[id] : null;
             }
         }

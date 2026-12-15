@@ -31,6 +31,8 @@ public final class FluidBackground implements MenuBackground {
     private static final int MAX_STEPS_PER_FRAME = 3;
     private static final int PRESSURE_ITERATIONS = 18;
     private static final int MAX_SIMULATION_ROWS = 384;
+    private int pressureIterations = PRESSURE_ITERATIONS;
+    private int maxSimulationRows = MAX_SIMULATION_ROWS;
 
     private static final int MODE_INIT = 0;
     private static final int MODE_ADVECT = 1;
@@ -48,6 +50,8 @@ public final class FluidBackground implements MenuBackground {
     private final Supplier<Look> look;
     private final VulkanPipeline step;
     private final VulkanPipeline composite;
+    /** The same composite for the swapchain scene pass (which has a depth attachment, unused here). */
+    private final VulkanPipeline compositeDirect;
     private final ByteBuffer push = MemoryUtil.memCalloc(PipelineSpec.MAX_PUSH_CONSTANT_BYTES);
     private final VulkanRenderTarget[] fields = new VulkanRenderTarget[2];
     private int current;
@@ -66,12 +70,18 @@ public final class FluidBackground implements MenuBackground {
         this.renderer = Objects.requireNonNull(renderer, "renderer");
         this.look = Objects.requireNonNull(look, "look");
         VulkanPipeline createdStep = null;
+        VulkanPipeline createdComposite = null;
         try {
             createdStep = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "fluid_step.frag")
                     .offscreen(RenderTargetFormat.RGBA16_FLOAT).sampledImage(true).pushConstants(STEP_BYTES).build());
-            composite = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "fluid.frag")
+            createdComposite = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "fluid.frag")
                     .offscreen(SCENE_FORMAT).sampledImage(true).pushConstants(COMPOSITE_BYTES).build());
+            compositeDirect = renderer.createPipeline(PipelineSpec.builder("fullscreen.vert", "fluid.frag")
+                    .offscreen(SCENE_FORMAT, true).sampledImage(true).pushConstants(COMPOSITE_BYTES).build());
         } catch (RuntimeException | Error failure) {
+            if (createdComposite != null) {
+                createdComposite.close();
+            }
             if (createdStep != null) {
                 createdStep.close();
             }
@@ -79,6 +89,7 @@ public final class FluidBackground implements MenuBackground {
             throw failure;
         }
         step = createdStep;
+        composite = createdComposite;
     }
 
     @Override
@@ -101,12 +112,18 @@ public final class FluidBackground implements MenuBackground {
         pointerY = y;
     }
 
+    /** Adjusts solver iterations and maximum simulation height; applied cleanly in the next {@link #beforeFrame}. */
+    public void setQuality(int pressureIterations, int maxSimulationRows) {
+        this.pressureIterations = Math.max(6, Math.min(18, pressureIterations));
+        this.maxSimulationRows = Math.max(128, Math.min(384, maxSimulationRows));
+    }
+
     @Override
     public void beforeFrame(int width, int height) {
         if (width <= 0 || height <= 0) {
             return;
         }
-        int rows = Math.min(MAX_SIMULATION_ROWS, Math.max(64, height / 2));
+        int rows = Math.min(maxSimulationRows, Math.max(64, height / 2));
         int columns = Math.max(64, Math.round(rows * width / (float) height));
         if (fields[0] == null || fields[0].width() != columns || fields[0].height() != rows) {
             closeFields();
@@ -126,6 +143,30 @@ public final class FluidBackground implements MenuBackground {
             frame.endRendering();
             return;
         }
+        simulate(frame, seconds);
+        frame.beginRendering(scene, VulkanFrame.LoadOp.DONT_CARE, 0f, 0f, 0f, 1f);
+        drawComposite(frame, composite, scene.width(), scene.height(), seconds);
+    }
+
+    /**
+     * The composite is one full-screen pass, so on frames where nothing samples the scene (no blur refresh) it can
+     * go straight into the swapchain image, sparing the compositor a full-screen copy of a scene target.
+     */
+    @Override
+    public boolean rendersToSwapchain() {
+        return fields[0] != null;
+    }
+
+    @Override
+    public void renderToSwapchain(VulkanFrame frame, float partialTick) {
+        float seconds = (ticks + partialTick) / 20f;
+        simulate(frame, seconds);
+        frame.beginSwapchainScene(SCENE_FORMAT, 0f, 0f, 0f, 1f);
+        drawComposite(frame, compositeDirect, frame.width(), frame.height(), seconds);
+    }
+
+    /** Runs the solver steps due by {@code seconds} (offscreen passes, before the scene's pass begins). */
+    private void simulate(VulkanFrame frame, float seconds) {
         long due = (long) (seconds * STEPS_PER_SECOND);
         if (!seeded) {
             // The seeding pass does not read its input, but the bound image must still be in a sampled layout.
@@ -144,7 +185,7 @@ public final class FluidBackground implements MenuBackground {
             boolean stir = index == 0 && (pendingDeltaX != 0f || pendingDeltaY != 0f);
             float stepSeconds = (stepsDone + index + 1) / (float) STEPS_PER_SECOND;
             pass(frame, MODE_ADVECT, stepSeconds, stir);
-            for (int iteration = 0; iteration < PRESSURE_ITERATIONS; iteration++) {
+            for (int iteration = 0; iteration < pressureIterations; iteration++) {
                 pass(frame, MODE_PRESSURE, stepSeconds, false);
             }
             pass(frame, MODE_PROJECT, stepSeconds, stir);
@@ -154,16 +195,18 @@ public final class FluidBackground implements MenuBackground {
             }
         }
         stepsDone += steps;
+    }
 
+    /** Draws the dithered result into the pass just begun (a scene target or the swapchain), then ends it. */
+    private void drawComposite(VulkanFrame frame, VulkanPipeline pipeline, int width, int height, float seconds) {
         Look colors = look.get();
         push.clear();
         putLinear(0, colors.surface(), 1f);
         putLinear(16, colors.ink(), colors.inkStrength());
-        push.putFloat(32, scene.width()).putFloat(36, scene.height()).putFloat(40, seconds)
+        push.putFloat(32, width).putFloat(36, height).putFloat(40, seconds)
                 .putFloat(44, Math.max(1, colors.cellSize())).putFloat(48, 0.14f).putFloat(52, 0.74f);
         push.limit(COMPOSITE_BYTES);
-        frame.beginRendering(scene, false, 0f, 0f, 0f, 1f);
-        frame.bindPipeline(composite);
+        frame.bindPipeline(pipeline);
         frame.bindImage(fields[current]);
         frame.pushConstants(push);
         frame.draw(3, 1, 0, 0);
@@ -181,7 +224,7 @@ public final class FluidBackground implements MenuBackground {
                 .putFloat(24, 1f / STEPS_PER_SECOND).putFloat(28, seconds).putFloat(32, aspect)
                 .putInt(36, mode).putFloat(40, stir ? 1f : 0f).putFloat(44, 0f);
         push.limit(STEP_BYTES);
-        frame.beginRendering(target, false, 0f, 0f, 0f, 0f);
+        frame.beginRendering(target, VulkanFrame.LoadOp.DONT_CARE, 0f, 0f, 0f, 0f);
         frame.bindPipeline(step);
         frame.bindImage(source);
         frame.pushConstants(push);
@@ -212,6 +255,7 @@ public final class FluidBackground implements MenuBackground {
     @Override
     public void close() {
         closeFields();
+        compositeDirect.close();
         composite.close();
         step.close();
         MemoryUtil.memFree(push);

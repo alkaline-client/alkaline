@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-24.
 
+> Amended 2026-11-10: Applies to the legacy family (1.8.9); see [decision 0029](0029-multi-version-1-8-9-and-26-3.md).
+
 Until now the client sent "perform respawn" as soon as its health reached zero, because it had no death screen.
 The screen follows 1.8.9's `GuiGameOver`, decompiled from the real client, in Alkaline's components.
 

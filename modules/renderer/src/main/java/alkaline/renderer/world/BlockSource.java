@@ -27,11 +27,26 @@ public interface BlockSource {
     void fill(int sectionX, int sectionY, int sectionZ, char[] ids, byte[] light);
 
     /**
+     * True only when the section's own 16^3 cells are certainly all air (an absent section or column), so the
+     * mesher can skip filling the padded volume. False is always safe.
+     */
+    default boolean empty(int sectionX, int sectionY, int sectionZ) {
+        return false;
+    }
+
+    /**
      * Writes the biome id of each column of the section and its halo ({@link #COLUMNS} bytes, {@link #biomeIndex}).
      * Sources without biomes leave plains (1).
      */
     default void fillBiomes(int sectionX, int sectionZ, byte[] biomes) {
         java.util.Arrays.fill(biomes, (byte) 1);
+    }
+
+    /**
+     * 3D-biome variant for modern worlds (26.3+ 4x4x4 / 26.4 16x16x16 biomes): defaults to the 2D column lookup.
+     */
+    default void fillBiomes(int sectionX, int sectionY, int sectionZ, byte[] biomes) {
+        fillBiomes(sectionX, sectionZ, biomes);
     }
 
     static int index(int x, int y, int z) {

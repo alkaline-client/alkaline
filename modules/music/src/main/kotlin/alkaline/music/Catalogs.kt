@@ -11,10 +11,12 @@ import java.time.Duration
 
 /** Plain HTTPS reads for the catalogs and cover art: short timeouts, a browser's user agent, a size cap. */
 class Web {
-    private val client: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(8))
-        .followRedirects(HttpClient.Redirect.NORMAL)
-        .build()
+    private val client: HttpClient by lazy {
+        HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(8))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build()
+    }
 
     fun bytes(url: String, limit: Int = MAX_BYTES): ByteArray {
         val request = HttpRequest.newBuilder(URI.create(url))

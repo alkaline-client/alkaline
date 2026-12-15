@@ -2,6 +2,8 @@
 
 Status: accepted. Implemented 2026-10-18. Builds on decisions 0006 and 0008.
 
+> Amended 2026-11-10: Protocol coverage here is the legacy family (protocol 47); the modern family is [decision 0029](0029-multi-version-1-8-9-and-26-3.md)'s.
+
 Checked against Mojang's 1.8.9 server (offline mode, superflat, Java 25 with `use-native-transport=false`) with
 `--input-script` driving the client and `--screenshot` captures; the reference for every rule below is the local
 KotlinizedMCP 1.8.9 source (`external/KotlinizedMCP-mcp`).

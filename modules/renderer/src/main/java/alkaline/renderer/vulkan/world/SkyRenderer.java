@@ -53,6 +53,7 @@ public final class SkyRenderer implements AutoCloseable {
     private static final int VERTEX_BYTES = 24;
     private static final int STAR_SEED = 10842;
     private static final int WEATHER_RANGE = 10;
+    private int weatherRange = WEATHER_RANGE;
 
     private final VulkanRenderer renderer;
     /** See {@link #drawsAtFarPlane}. */
@@ -113,9 +114,59 @@ public final class SkyRenderer implements AutoCloseable {
                 minAlpha[index] = minAlpha(image);
             }
         });
-        return new Images(image(null, null), image(assets, "environment/sun"),
-                image(assets, "environment/moon_phases"), image(assets, "environment/rain"),
+        return new Images(image(null, null),
+                firstImage(assets, "environment/sun", "environment/celestial/sun"),
+                moonPhases(assets), image(assets, "environment/rain"),
                 image(assets, "environment/snow"), image(assets, "environment/end_sky"), custom, layers, minAlpha);
+    }
+
+    /** 26.3 splits moon_phases.png into 8 sprites; stitch them into the 4x2 atlas when moon_phases.png is absent. */
+    private static final String[] MODERN_MOON_PHASES = {
+            "environment/celestial/moon/full_moon",
+            "environment/celestial/moon/waning_gibbous",
+            "environment/celestial/moon/third_quarter",
+            "environment/celestial/moon/waning_crescent",
+            "environment/celestial/moon/new_moon",
+            "environment/celestial/moon/waxing_crescent",
+            "environment/celestial/moon/first_quarter",
+            "environment/celestial/moon/waxing_gibbous",
+    };
+
+    private static TextureData firstImage(AssetSource assets, String primary, String fallback) {
+        RgbaImage decoded = decode(assets, primary);
+        if (decoded == null && fallback != null) {
+            decoded = decode(assets, fallback);
+        }
+        return wrapImage(decoded);
+    }
+
+    private static TextureData moonPhases(AssetSource assets) {
+        RgbaImage sheet = decode(assets, "environment/moon_phases");
+        if (sheet != null) {
+            return wrapImage(sheet);
+        }
+        RgbaImage first = decode(assets, MODERN_MOON_PHASES[0]);
+        if (first == null) {
+            return wrapImage(null);
+        }
+        int tileW = first.width();
+        int tileH = first.height();
+        int atlasW = tileW * 4;
+        int atlasH = tileH * 2;
+        byte[] out = new byte[atlasW * atlasH * 4];
+        for (int phase = 0; phase < MODERN_MOON_PHASES.length; phase++) {
+            RgbaImage tile = phase == 0 ? first : decode(assets, MODERN_MOON_PHASES[phase]);
+            if (tile == null || tile.width() != tileW || tile.height() != tileH) {
+                continue;
+            }
+            byte[] src = tile.copyPixels();
+            int ox = (phase & 3) * tileW;
+            int oy = (phase >> 2) * tileH;
+            for (int row = 0; row < tileH; row++) {
+                System.arraycopy(src, row * tileW * 4, out, ((oy + row) * atlasW + ox) * 4, tileW * 4);
+            }
+        }
+        return wrapImage(new RgbaImage(atlasW, atlasH, out));
     }
 
     /** @param target offscreen color format the world renders into, or null for the main pass */
@@ -257,16 +308,23 @@ public final class SkyRenderer implements AutoCloseable {
 
     /** A texture sampled as raw (gamma) values, repeating; white when absent. */
     private static TextureData image(AssetSource assets, String path) {
-        RgbaImage image = null;
+        return wrapImage(decode(assets, path));
+    }
+
+    private static RgbaImage decode(AssetSource assets, String path) {
         if (assets != null && path != null) {
             try (InputStream input = assets.open("assets/minecraft/textures/" + path + ".png")) {
                 if (input != null) {
-                    image = ImageDecoder.decode(input);
+                    return ImageDecoder.decode(input);
                 }
             } catch (IOException missing) {
-                image = null;
+                return null;
             }
         }
+        return null;
+    }
+
+    private static TextureData wrapImage(RgbaImage image) {
         if (image == null) {
             byte[] pixels = new byte[4];
             java.util.Arrays.fill(pixels, (byte) 0xFF);
@@ -728,13 +786,18 @@ public final class SkyRenderer implements AutoCloseable {
      * @param ticks        the renderer's tick counter (rendererUpdateCount), driving the fall animation
      * @param feetX        the viewer's interpolated feet position (columns and fades use it, as vanilla does)
      */
+    public void setWeatherRange(int range) {
+        this.weatherRange = Math.max(4, Math.min(12, range));
+    }
+
     public void drawWeather(VulkanFrame frame, Weather world, float strength, long ticks, float partialTicks,
                             double feetX, double feetY, double feetZ, double eyeX, double eyeY, double eyeZ,
                             float[] viewProjection, int[] lightmap) {
         if (strength <= 0.0F) {
             return;
         }
-        int columns = (2 * WEATHER_RANGE + 1) * (2 * WEATHER_RANGE + 1);
+        int range = this.weatherRange;
+        int columns = (2 * range + 1) * (2 * range + 1);
         long offset = frame.allocate((long) columns * 6 * VERTEX_BYTES, 16);
         if (offset < 0) {
             return;
@@ -753,8 +816,8 @@ public final class SkyRenderer implements AutoCloseable {
         int originZ = (int) Math.floor(feetZ);
         int floorY = (int) Math.floor(feetY);
         float time = ticks + partialTicks;
-        for (int z = originZ - WEATHER_RANGE; z <= originZ + WEATHER_RANGE; z++) {
-            for (int x = originX - WEATHER_RANGE; x <= originX + WEATHER_RANGE; x++) {
+        for (int z = originZ - range; z <= originZ + range; z++) {
+            for (int x = originX - range; x <= originX + range; x++) {
                 int index = (z - originZ + 16) * 32 + x - originX + 16;
                 double dx = rainX[index] * 0.5D;
                 double dz = rainZ[index] * 0.5D;
@@ -762,8 +825,8 @@ public final class SkyRenderer implements AutoCloseable {
                     continue;
                 }
                 int height = world.precipitationHeight(x, z);
-                int bottom = Math.max(originY - WEATHER_RANGE, height);
-                int top = Math.max(originY + WEATHER_RANGE, height);
+                int bottom = Math.max(originY - range, height);
+                int top = Math.max(originY + range, height);
                 int lightY = Math.max(height, floorY);
                 if (bottom == top) {
                     continue;
@@ -771,7 +834,7 @@ public final class SkyRenderer implements AutoCloseable {
                 random.setSeed((long) x * x * 3121 + x * 45238971L ^ (long) z * z * 418711 + z * 13761L);
                 double fx = x + 0.5F - feetX;
                 double fz = z + 0.5F - feetZ;
-                float distance = (float) Math.sqrt(fx * fx + fz * fz) / WEATHER_RANGE;
+                float distance = (float) Math.sqrt(fx * fx + fz * fz) / range;
                 int packed = world.light(x, lightY, z);
                 double x0 = x - dx + 0.5D - eyeX;
                 double z0 = z - dz + 0.5D - eyeZ;

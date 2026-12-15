@@ -25,7 +25,11 @@ public final class MapStore {
             return icons;
         }
 
-        /** Bumped whenever the pixels change, so a texture re-uploads only then. */
+        /**
+         * The pixel revision: bumped only when a patch changes a pixel, so a texture is rebuilt only then. A
+         * decoration-only packet or a patch that repeats the current bytes leaves it alone; markers are drawn
+         * separately from the pixels.
+         */
         public int version() {
             return version;
         }
@@ -46,18 +50,24 @@ public final class MapStore {
     public void apply(ServerSession.MapData packet) {
         Data data = maps.computeIfAbsent(packet.mapId(), id -> new Data());
         data.icons = packet.icons();
+        boolean changed = false;
         if (packet.columns() > 0 && packet.colors() != null) {
+            byte[] colors = packet.colors();
             for (int column = 0; column < packet.columns(); column++) {
                 for (int row = 0; row < packet.rows(); row++) {
                     int x = packet.x() + column;
                     int z = packet.z() + row;
                     int source = column + row * packet.columns();
-                    if (x < Data.SIZE && z < Data.SIZE && source < packet.colors().length) {
-                        data.colors[x + z * Data.SIZE] = packet.colors()[source];
+                    if (x < Data.SIZE && z < Data.SIZE && source < colors.length
+                            && data.colors[x + z * Data.SIZE] != colors[source]) {
+                        data.colors[x + z * Data.SIZE] = colors[source];
+                        changed = true;
                     }
                 }
             }
         }
-        data.version++;
+        if (changed) {
+            data.version++;
+        }
     }
 }

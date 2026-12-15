@@ -27,7 +27,7 @@ class ChestTrackerTest {
     /** A tracker that has rescanned every section the world reported changed. */
     private static ChestTracker scanned(ClientWorld world) {
         ChestTracker tracker = new ChestTracker();
-        world.drainChanged(tracker::changed);
+        world.drainBlockChanges(tracker::changed);
         for (int pass = 0; pass < PASSES; pass++) {
             tracker.update(world);
         }

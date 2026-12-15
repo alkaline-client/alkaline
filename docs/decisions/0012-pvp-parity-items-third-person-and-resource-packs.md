@@ -3,6 +3,8 @@
 Status: accepted. Implemented 2026-10-18. Chests, connected textures, custom sky and custom colors added 2026-10-23.
 Builds on decisions 0007 and 0011.
 
+> Amended 2026-11-10: Applies to the legacy family (1.8.9); see [decision 0029](0029-multi-version-1-8-9-and-26-3.md).
+
 Checked against Mojang's 1.8.9 server (offline, superflat) with `--input-script` and `--screenshot`. The reference
 is the **decompiled vanilla 1.8.9 client** (the MCP-mapped jar through Vineflower), not KotlinizedMCP alone: the
 KotlinizedMCP copy was found to differ from vanilla in `EntityPlayerSP`'s sprint rules, so every rule below was read

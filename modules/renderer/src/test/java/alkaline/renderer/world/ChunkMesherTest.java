@@ -423,6 +423,38 @@ class ChunkMesherTest {
     }
 
     @Test
+    void interiorPocketAndTunnelVisibilityMatchFloodFill() {
+        for (int z = 0; z < 16; z++) {
+            for (int y = 0; y < 16; y++) {
+                for (int x = 0; x < 16; x++) {
+                    set(x, y, z, VanillaBlocks.STONE);
+                }
+            }
+        }
+        // Carve a sealed interior cavity that does not touch any outer face: still sees nothing through.
+        for (int z = 4; z <= 11; z++) {
+            for (int y = 4; y <= 11; y++) {
+                for (int x = 4; x <= 11; x++) {
+                    set(x, y, z, VanillaBlocks.AIR);
+                }
+            }
+        }
+        assertEquals(0L, mesh(false).visibility());
+
+        // Connect only the west (-X) and north (-Z) outer faces through the interior cavity.
+        for (int x = 0; x <= 4; x++) {
+            set(x, 7, 7, VanillaBlocks.AIR);
+        }
+        for (int z = 0; z <= 4; z++) {
+            set(7, 7, z, VanillaBlocks.AIR);
+        }
+        long tunnel = mesh(false).visibility();
+        assertTrue(ChunkMesh.connects(tunnel, 0, 4), "west connects to north via interior room");
+        assertFalse(ChunkMesh.connects(tunnel, 0, 1), "west remains blocked from east");
+        assertFalse(ChunkMesh.connects(tunnel, 2, 3), "down and up remain sealed");
+    }
+
+    @Test
     void meshingIsDeterministic() {
         set(3, 3, 3, VanillaBlocks.GRASS);
         set(4, 3, 3, VanillaBlocks.WATER);

@@ -21,13 +21,31 @@ public final class ClientWorld {
 
     /** One immutable section snapshot. Light arrays hold one nibble per cell, the even cell in the low nibble. */
     record Section(char[] states, byte[] blockLight, byte[] skyLight) {
-        static final Section EMPTY_LIT = new Section(new char[SECTION_CELLS], new byte[2048], filled((byte) 0xFF));
-        static final Section EMPTY_DARK = new Section(new char[SECTION_CELLS], new byte[2048], new byte[2048]);
+        static final byte[] ZERO_LIGHT = new byte[2048];
+        static final byte[] FULL_LIGHT = filled((byte) 0xFF);
+        static final Section EMPTY_LIT = new Section(new char[SECTION_CELLS], ZERO_LIGHT, FULL_LIGHT);
+        static final Section EMPTY_DARK = new Section(new char[SECTION_CELLS], ZERO_LIGHT, ZERO_LIGHT);
 
         private static byte[] filled(byte value) {
             byte[] light = new byte[2048];
             Arrays.fill(light, value);
             return light;
+        }
+
+        static byte[] internLight(byte[] raw) {
+            if (raw == null || raw.length != 2048) {
+                return raw;
+            }
+            byte first = raw[0];
+            if (first != 0 && first != (byte) 0xFF) {
+                return raw;
+            }
+            for (int i = 1; i < raw.length; i++) {
+                if (raw[i] != first) {
+                    return raw;
+                }
+            }
+            return first == 0 ? ZERO_LIGHT : FULL_LIGHT;
         }
     }
 
@@ -344,10 +362,10 @@ public final class ClientWorld {
             states[index] = section;
         }
         for (int index = 0; index < count; index++) {
-            blockLight[index] = data.readBytes(2048);
+            blockLight[index] = Section.internLight(data.readBytes(2048));
         }
         for (int index = 0; index < count; index++) {
-            sky[index] = skyLight ? data.readBytes(2048) : new byte[2048];
+            sky[index] = skyLight ? Section.internLight(data.readBytes(2048)) : Section.ZERO_LIGHT;
         }
         byte[] biomes = groundUp && data.remaining() >= 256 ? data.readBytes(256) : null;
         Column column = groundUp ? new Column() : columns.computeIfAbsent(key, ignored -> new Column());

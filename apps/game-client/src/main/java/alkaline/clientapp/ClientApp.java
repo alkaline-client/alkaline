@@ -1,17 +1,22 @@
 package alkaline.clientapp;
 
 import alkaline.client.ClientServices;
-import alkaline.client.Minecraft189;
+import alkaline.client.hardware.AdaptiveTuner;
+import alkaline.client.hardware.HardwareProfile;
+import alkaline.client.hardware.HardwareSpec;
+import alkaline.client.hardware.HardwareTuning;
 import alkaline.client.settings.ClientSettings;
 import alkaline.client.settings.GuiScale;
 import alkaline.config.ConfigSnapshot;
 import alkaline.config.ConfigStore;
 import alkaline.platform.sdl.SdlWindow;
+import alkaline.renderer.asset.AssetIndexSource;
 import alkaline.renderer.asset.AssetSource;
 import alkaline.renderer.world.BlockPalette;
 import alkaline.renderer.asset.MinecraftInstallation;
 import alkaline.renderer.asset.ZipAssetSource;
 import alkaline.renderer.image.RgbaImage;
+import alkaline.renderer.vulkan.GpuInfo;
 import alkaline.renderer.vulkan.background.BluePlanetBackground;
 import alkaline.renderer.vulkan.background.FluidBackground;
 import alkaline.renderer.vulkan.background.MenuBackground;
@@ -62,6 +67,8 @@ final class ClientApp implements AutoCloseable {
     private final SdlWindow window;
     private final VulkanRenderer renderer;
     private final ClientMain.LaunchOptions options;
+    private final Path minecraftDirectory;
+    private final Path alkalineDirectory;
     private final ConfigStore config;
     /** The loading screen stays at least this long once visible, so a fast start reads as intent, not a flash. */
     private static final long MIN_LOADING_NANOS = 600_000_000L;
@@ -69,10 +76,10 @@ final class ClientApp implements AutoCloseable {
 
     /** Opened off the render thread so the loading screen keeps animating while the jar is indexed. */
     private final java.util.concurrent.CompletableFuture<AssetSource> assetLoad;
-    /** Block models compiled from the assets on the loader thread; null without vanilla assets. */
-    private final java.util.concurrent.CompletableFuture<BlockPalette> paletteLoad;
+    /** Block models compiled from the assets on the loader thread; null unless Overworld menu background is active. */
+    private java.util.concurrent.CompletableFuture<BlockPalette> paletteLoad;
     /** The Overworld background's textures, prepared after the palette when that background is chosen. */
-    private final java.util.concurrent.CompletableFuture<PreparedWorld> worldLoad;
+    private java.util.concurrent.CompletableFuture<PreparedWorld> worldLoad;
     /** Written on the render thread; volatile so the join thread prepares world textures for the current pair. */
     private volatile AssetSource assets;
     /** The vanilla jar; {@link #assets} layers the selected resource packs over it. */
@@ -110,7 +117,7 @@ final class ClientApp implements AutoCloseable {
     private float scaleX = 1f;
     private float scaleY = 1f;
     private long frames;
-    private final FrameStats stats = new FrameStats();
+    private final FrameStats stats;
     /** GPU section ids for --stats: the compositor's blur, the scene under the UI, and the UI layer. */
     private int gpuBlur;
     private int gpuBackdrop;
@@ -140,7 +147,12 @@ final class ClientApp implements AutoCloseable {
      */
     private volatile ModernPlay modern;
     private ModernHudBridge modernHud;
-    /** Whether {@link #play} is set, for the pack reload thread: a game view needs world textures. */
+    private volatile AssetSource modernVanillaAssets;
+    private volatile AssetSource modernAssets;
+    private ModernItemCatalog modernCatalog;
+    private final java.util.Map<java.util.UUID, Path> modernServerPacks = new java.util.LinkedHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger modernPackReload = new java.util.concurrent.atomic.AtomicInteger();
+    /** Whether {@link #play} or {@link #modern} is set, for the pack reload thread: a game view needs world textures. */
     private volatile boolean inGame;
     /** The menu background, kept while a game view replaces it. */
     private MenuBackground menuBackground;
@@ -166,6 +178,7 @@ final class ClientApp implements AutoCloseable {
     private final java.util.ArrayDeque<Long> rightClicks = new java.util.ArrayDeque<>();
     private ChatText chatText;
     private HudBridge hudBridge;
+    private alkaline.ui.hud.HudSprites legacyHudSprites;
     /** Item models, meshes and icons for the world and the HUD; render-thread state. */
     private ItemCatalog itemCatalog;
     /** The enchantment glint over item icons, drawn over the UI layer (null until the assets load). */
@@ -179,6 +192,7 @@ final class ClientApp implements AutoCloseable {
      * window under FIFO blocked for about a second per frame, which would also starve the 20 Hz game tick.
      */
     private boolean windowHidden;
+    private boolean windowFocused = true;
     /** The window's display refresh rate in whole Hz, 0 when SDL cannot tell, and exactly. */
     private int displayRate;
     private float displayHz;
@@ -188,23 +202,29 @@ final class ClientApp implements AutoCloseable {
     /** Input sampling time by present id (ring), to measure input to screen with --stats. */
     private final long[] inputNanos = new long[64];
     private long measuredPresent;
+    private final AdaptiveTuner hardwareTuner;
+    private String lastHardwareStatus = "";
 
     ClientApp(SdlWindow window, VulkanRenderer renderer, ClientMain.LaunchOptions options, ConfigStore config) {
         this.window = Objects.requireNonNull(window, "window");
         this.renderer = Objects.requireNonNull(renderer, "renderer");
         this.options = Objects.requireNonNull(options, "options");
+        this.minecraftDirectory = options.gameDirectory() != null
+                ? options.gameDirectory()
+                : MinecraftInstallation.gameDirectory();
+        this.alkalineDirectory = options.settingsFile().toAbsolutePath().getParent();
+        this.stats = new FrameStats(options.stats());
         this.config = Objects.requireNonNull(config, "config");
-        Path packsHome = options.settingsFile().toAbsolutePath().getParent();
         packFolders = java.util.List.of(
-                new alkaline.renderer.asset.ResourcePacks.Folder("alkaline", packsHome.resolve("resourcepacks")),
+                new alkaline.renderer.asset.ResourcePacks.Folder("alkaline", alkalineDirectory.resolve("resourcepacks")),
                 new alkaline.renderer.asset.ResourcePacks.Folder("minecraft",
-                        MinecraftInstallation.gameDirectory().resolve("resourcepacks")));
+                        minecraftDirectory.resolve("resourcepacks")));
         String selection = config.snapshot().get(ClientSettings.RESOURCE_PACKS);
         startupPacks = selection;
         appliedPacks = selection;
-        serverPacks = new ServerPacks(packsHome.resolve("server-resource-packs"));
+        serverPacks = new ServerPacks(alkalineDirectory.resolve("server-resource-packs"));
         assetLoad = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-            vanillaAssets = openVanillaAssets();
+            vanillaAssets = openVanillaAssets(options, minecraftDirectory, alkalineDirectory);
             return vanillaAssets == null ? null : alkaline.renderer.asset.ResourcePacks.layer(selected(selection),
                     vanillaAssets);
         }, runnable -> {
@@ -212,23 +232,28 @@ final class ClientApp implements AutoCloseable {
             thread.setDaemon(true);
             thread.start();
         });
-        paletteLoad = assetLoad.thenApplyAsync(opened -> opened == null ? null : BlockPalette.load(opened),
-                runnable -> {
-                    Thread thread = new Thread(runnable, "alkaline-block-models");
-                    thread.setDaemon(true);
-                    thread.start();
-                });
-        worldLoad = paletteLoad.thenApplyAsync(loadedPalette ->
-                config.snapshot().get(ClientSettings.MENU_BACKGROUND) == ClientSettings.Background.OVERWORLD
-                        ? PreparedWorld.prepare(assetLoad.join(), loadedPalette) : null, runnable -> {
-                    Thread thread = new Thread(runnable, "alkaline-world-textures");
-                    thread.setDaemon(true);
-                    thread.start();
-                });
-        Path alkalineDirectory = options.settingsFile().toAbsolutePath().getParent();
-        services = ClientServices.open(alkalineDirectory, MinecraftInstallation.gameDirectory());
-        // A launcher's account comes first; Alkaline's own saved sign-in otherwise.
-        if (!services.accounts().useLauncherAccount(System.getenv())) {
+        boolean overworldMenu = config.snapshot().get(ClientSettings.MENU_BACKGROUND) == ClientSettings.Background.OVERWORLD;
+        paletteLoad = overworldMenu
+                ? assetLoad.thenApplyAsync(opened -> opened == null ? null : BlockPalette.load(opened),
+                        runnable -> {
+                            Thread thread = new Thread(runnable, "alkaline-block-models");
+                            thread.setDaemon(true);
+                            thread.start();
+                        })
+                : java.util.concurrent.CompletableFuture.completedFuture(null);
+        worldLoad = overworldMenu
+                ? paletteLoad.thenApplyAsync(loadedPalette -> PreparedWorld.prepare(assetLoad.join(), loadedPalette),
+                        runnable -> {
+                            Thread thread = new Thread(runnable, "alkaline-world-textures");
+                            thread.setDaemon(true);
+                            thread.start();
+                        })
+                : java.util.concurrent.CompletableFuture.completedFuture(null);
+        services = ClientServices.open(alkalineDirectory, minecraftDirectory);
+        // A launcher's CLI or environment account comes first; Alkaline's own saved sign-in otherwise.
+        if (!(options.username() != null && services.accounts().useLauncherAccount(
+                options.username(), options.uuid(), options.accessToken(), options.userType()))
+                && !services.accounts().useLauncherAccount(System.getenv())) {
             services.accounts().restore();
         }
         profiles = new alkaline.config.ProfileStore(alkaline.client.modules.Modules.SCHEMA, alkalineDirectory.resolve("profiles"));
@@ -259,7 +284,8 @@ final class ClientApp implements AutoCloseable {
             @Override
             public String getVersionLabel() {
                 String version = ClientApp.class.getPackage().getImplementationVersion();
-                return "Alkaline " + (version != null ? version : "dev") + " · Minecraft " + Minecraft189.VERSION + " (protocol " + Minecraft189.PROTOCOL + ")";
+                return "Alkaline " + (version != null ? version : "dev") + " · Minecraft "
+                        + String.join(" / ", alkaline.version.VersionData.ids());
             }
 
             @Override
@@ -314,7 +340,9 @@ final class ClientApp implements AutoCloseable {
             @Override
             public void inventoryClosed() {
                 mainThreadTasks.add(() -> {
-                    if (play != null) {
+                    if (modern != null) {
+                        modern.closeContainer();
+                    } else if (play != null) {
                         play.closeContainer();
                     }
                 });
@@ -326,6 +354,8 @@ final class ClientApp implements AutoCloseable {
                 mainThreadTasks.add(() -> {
                     if (play != null) {
                         play.signDone(text);
+                    } else if (modern != null) {
+                        modern.signDone(text);
                     }
                 });
             }
@@ -437,7 +467,7 @@ final class ClientApp implements AutoCloseable {
         compositor = new MenuCompositor(renderer, ui);
         // GuiButton.playPressSound: PositionedSoundRecord.create(gui.button.press, 1.0) plays at volume 0.25.
         ui.setOnControlPressed(() -> {
-            audio.playUi("gui.button.press", 0.25F, 1.0F);
+            audio.playUi(modern != null ? "ui.button.click" : "gui.button.press", 0.25F, 1.0F);
             return kotlin.Unit.INSTANCE;
         });
         audio.logging(options.stats());
@@ -447,6 +477,63 @@ final class ClientApp implements AutoCloseable {
         gpuUi = renderer.gpuSection("ui");
         textInput(true);
         refreshDisplayRate();
+        hardwareTuner = new AdaptiveTuner(buildHardwareSpec(renderer),
+                config.snapshot().get(ClientSettings.HARDWARE_PROFILE), System.nanoTime());
+        applyHardwareTuning();
+    }
+
+    private static HardwareSpec buildHardwareSpec(VulkanRenderer renderer) {
+        GpuInfo gpu = renderer.gpuInfo();
+        HardwareSpec.GpuClass gpuClass = gpu == null ? HardwareSpec.GpuClass.UNKNOWN : switch (gpu.deviceType()) {
+            case DISCRETE -> HardwareSpec.GpuClass.DISCRETE;
+            case INTEGRATED -> HardwareSpec.GpuClass.INTEGRATED;
+            case VIRTUAL -> HardwareSpec.GpuClass.VIRTUAL;
+            case CPU -> HardwareSpec.GpuClass.SOFTWARE;
+            case OTHER -> HardwareSpec.GpuClass.UNKNOWN;
+        };
+        return new HardwareSpec(
+                Runtime.getRuntime().availableProcessors(),
+                Runtime.getRuntime().maxMemory(),
+                gpu != null ? gpu.deviceName() : "Unknown GPU",
+                gpuClass,
+                gpu != null ? gpu.deviceLocalMemoryBytes() : 0L,
+                gpu != null && gpu.unifiedMemory(),
+                gpu != null && gpu.multiDrawIndirect(),
+                gpu != null && gpu.fragmentStores(),
+                gpu != null && gpu.hostImageCopy());
+    }
+
+    /** Applies the active hardware tuning to worlds, background quality, UI blur cap, and inline status. */
+    private void applyHardwareTuning() {
+        HardwareTuning tuning = hardwareTuner.tuning();
+        if (background instanceof GameView view) {
+            view.applyTuning(tuning);
+        } else if (background instanceof ModernGameView view) {
+            view.applyTuning(tuning);
+        } else if (background instanceof FluidBackground fluid) {
+            fluid.setQuality(tuning.fluidPressureIterations(), tuning.fluidMaxRows());
+        }
+        if (menuBackground instanceof FluidBackground fluid) {
+            fluid.setQuality(tuning.fluidPressureIterations(), tuning.fluidMaxRows());
+        }
+        lastBlurRate = -1;
+        String status = hardwareTuner.statusLabel();
+        if (!status.equals(lastHardwareStatus)) {
+            lastHardwareStatus = status;
+            ui.post(() -> {
+                menu.setHardwareStatus(status);
+                return kotlin.Unit.INSTANCE;
+            });
+        }
+    }
+
+    private long targetFrameNanos(ConfigSnapshot settings) {
+        double hz = displayHz > 1f ? displayHz : 60.0;
+        int limit = settings.get(ClientSettings.VIDEO_FRAME_LIMIT);
+        if (limit > 0 && limit < ClientSettings.FRAME_LIMIT_UNLIMITED) {
+            hz = Math.min(hz, limit);
+        }
+        return Math.round(1_000_000_000.0 / Math.max(10.0, hz));
     }
 
     /** Reads the display's refresh rate (at start and when the window changes display or mode). */
@@ -462,6 +549,10 @@ final class ClientApp implements AutoCloseable {
         }
     }
 
+    private int lastUiRate = -1;
+    private int lastUiAnimRate = -1;
+    private int lastBlurRate = -1;
+
     /**
      * Caps how often the UI renders and the glass blur refreshes: the HUD frame rate while only the HUD is up
      * (Refresh rate follows the display), and at least the display's rate in menus so their motion stays smooth.
@@ -470,9 +561,22 @@ final class ClientApp implements AutoCloseable {
         int display = displayRate > 0 ? displayRate : 60;
         int setting = settings.get(ClientSettings.HUD_RATE);
         int hud = setting == ClientSettings.HUD_RATE_DISPLAY ? display : setting;
-        int rate = (play != null || modern != null) && menu.gameHasInput() ? hud : Math.max(hud, display);
-        ui.setMaxFramesPerSecond(rate);
-        compositor.cacheRate(rate);
+        boolean playing = (play != null || modern != null) && menu.gameHasInput();
+        int rate = playing ? hud : Math.min(Math.max(hud, display), 240);
+        int animRate = Math.min(Math.max(hud, display), 240);
+        int blurRate = Math.min(playing ? rate : Math.min(rate, 60), hardwareTuner.tuning().blurCadenceCapHz());
+        if (rate != lastUiRate) {
+            lastUiRate = rate;
+            ui.setMaxFramesPerSecond(rate);
+        }
+        if (animRate != lastUiAnimRate) {
+            lastUiAnimRate = animRate;
+            ui.setAnimationFramesPerSecond(animRate);
+        }
+        if (blurRate != lastBlurRate) {
+            lastBlurRate = blurRate;
+            compositor.cacheRate(blurRate);
+        }
     }
 
     /**
@@ -482,59 +586,81 @@ final class ClientApp implements AutoCloseable {
     private final class InventoryPointer implements alkaline.ui.menu.InventoryInput {
         @Override
         public void hover(int slot) {
-            onWindow(input -> input.hover(slot));
+            onContainer(
+                    session -> session.windowInput().hover(slot),
+                    m -> m.containerHover(slot));
         }
 
         @Override
         public void press(int slot, int button) {
             long now = System.currentTimeMillis();
-            onWindow(input -> input.press(slot, button, shiftHeld(), pickBlock(button), now));
+            onContainer(
+                    session -> session.windowInput().press(slot, button, shiftHeld(), pickBlock(button), now),
+                    m -> m.containerPress(slot, button, shiftHeld(), pickBlock(button), now));
         }
 
         @Override
         public void drag(int slot) {
-            onWindow(input -> input.drag(slot));
+            onContainer(
+                    session -> session.windowInput().drag(slot),
+                    m -> m.containerDrag(slot));
         }
 
         @Override
         public void release(int slot, int button) {
-            onWindow(input -> input.release(slot, button, shiftHeld(), pickBlock(button)));
+            onContainer(
+                    session -> session.windowInput().release(slot, button, shiftHeld(), pickBlock(button)),
+                    m -> m.containerRelease(slot, button, shiftHeld(), pickBlock(button)));
         }
 
         @Override
         public void enchant(int option) {
-            onPlay(session -> session.enchant(option));
+            onContainer(
+                    session -> session.enchant(option),
+                    m -> m.enchant(option));
         }
 
         @Override
         public void selectTrade(int index) {
-            onPlay(session -> session.selectTrade(index));
+            onContainer(
+                    session -> session.selectTrade(index),
+                    m -> m.selectTrade(index));
         }
 
         @Override
         public void rename(String name) {
-            onPlay(session -> session.rename(name));
+            onContainer(
+                    session -> session.rename(name),
+                    m -> m.rename(name));
         }
 
         @Override
         public void beacon(int primary, int secondary) {
-            onPlay(session -> {
-                session.beacon(primary, secondary);
-                ui.post(() -> {
-                    menu.inventoryClosedByServer();
-                    return kotlin.Unit.INSTANCE;
-                });
-            });
+            onContainer(
+                    session -> {
+                        session.beacon(primary, secondary);
+                        ui.post(() -> {
+                            menu.inventoryClosedByServer();
+                            return kotlin.Unit.INSTANCE;
+                        });
+                    },
+                    m -> {
+                        m.beacon(primary, secondary);
+                        ui.post(() -> {
+                            menu.inventoryClosedByServer();
+                            return kotlin.Unit.INSTANCE;
+                        });
+                    });
         }
 
-        private void onWindow(java.util.function.Consumer<alkaline.game.inventory.WindowInput> action) {
-            onPlay(session -> action.accept(session.windowInput()));
-        }
-
-        private void onPlay(java.util.function.Consumer<PlaySession> action) {
+        private void onContainer(java.util.function.Consumer<PlaySession> legacyAction,
+                                 java.util.function.Consumer<ModernPlay> modernAction) {
             mainThreadTasks.add(() -> {
-                if (play != null && play.containerOpen()) {
-                    action.accept(play);
+                if (modern != null && modern.containerOpen()) {
+                    modernAction.accept(modern);
+                    publishHud(config.snapshot());
+                } else if (play != null && play.containerOpen()) {
+                    legacyAction.accept(play);
                     publishHud(config.snapshot());
                 }
             });
@@ -574,11 +700,15 @@ final class ClientApp implements AutoCloseable {
             return;
         }
         if (background == null) {
-            if (!assetLoad.isDone() || !paletteLoad.isDone() || !worldLoad.isDone()) {
+            if (!assetLoad.isDone() || (paletteLoad != null && !paletteLoad.isDone())
+                    || (worldLoad != null && !worldLoad.isDone())) {
                 return;
             }
             assets = assetLoad.join();
-            palette = paletteLoad.join();
+            palette = paletteLoad != null ? paletteLoad.join() : null;
+            PreparedWorld initialWorld = worldLoad != null ? worldLoad.join() : null;
+            paletteLoad = null;
+            worldLoad = null;
             if (assets != null) {
                 audio.assets(GameSounds.assets(assets));
             }
@@ -586,6 +716,7 @@ final class ClientApp implements AutoCloseable {
             itemCatalog = new ItemCatalog(assets);
             hudGlint = new HudGlint(renderer, itemCatalog);
             alkaline.ui.hud.HudSprites sprites = new alkaline.ui.hud.HudSprites(assets);
+            legacyHudSprites = sprites;
             hudBridge = new HudBridge(itemCatalog, sprites, chatText);
             String loadedPacks = startupPacks;
             ui.post(() -> {
@@ -593,7 +724,7 @@ final class ClientApp implements AutoCloseable {
                 menu.setAppliedResourcePacks(loadedPacks);
                 return kotlin.Unit.INSTANCE;
             });
-            background = createBackground(config.snapshot().get(ClientSettings.MENU_BACKGROUND), worldLoad.join());
+            background = createBackground(config.snapshot().get(ClientSettings.MENU_BACKGROUND), initialWorld);
             ui.post(() -> {
                 menu.setLoadingStatus("Preparing " + backgroundName(background));
                 return kotlin.Unit.INSTANCE;
@@ -642,7 +773,8 @@ final class ClientApp implements AutoCloseable {
                     stats.shown(lastShownLatency());
                 }
                 renderer.awaitFrameSlot(SLOT_WAIT_NANOS);
-                stats.waited(System.nanoTime() - waitStart);
+                long slotWaitNanos = System.nanoTime() - waitStart;
+                stats.waited(slotWaitNanos);
                 if (options.stats() && !paced) {
                     measurePresents();
                 }
@@ -664,7 +796,7 @@ final class ClientApp implements AutoCloseable {
                 // and the backlog after a single stall is spread over the next few frames.
                 int allowed = (int) Math.min(MAX_TICK_BACKLOG,
                         (smoothedLoopNanos + TICK_NANOS - 1) / TICK_NANOS + 1);
-                if (play != null && !worldShown) {
+                if ((play != null || modern != null) && !worldShown) {
                     // Joining stalls this thread several times (building the view, its first frame, streaming in),
                     // and the loading screen is up meanwhile, so the player cannot act. Catching those frames up
                     // would send movement packets in bursts, which Grim's Timer checks flag: it allows a client no
@@ -685,11 +817,26 @@ final class ClientApp implements AutoCloseable {
                 float partialTick = Math.min(1f, (now - previousTick) / (float) TICK_NANOS);
                 long frameStart = System.nanoTime();
                 if (windowHidden) {
-                    sleepMillis(4); // hidden: keep ticking, draw nothing
+                    // Hidden: sleep until the next tick deadline instead of waking every 4 ms.
+                    long nextTickNanos = previousTick + TICK_NANOS - System.nanoTime();
+                    sleepMillis(Math.max(4L, Math.min(45L, nextTickNanos / 1_000_000L)));
                 } else if (renderFrame(partialTick) && running) {
-                    stats.recorded(System.nanoTime() - frameStart, renderer.gpuFrameNanos());
+                    long cpuNanos = System.nanoTime() - frameStart;
+                    long gpuNanos = renderer.gpuFrameNanos();
+                    stats.recorded(cpuNanos, gpuNanos);
+                    if (windowFocused) {
+                        int meshPending = background instanceof GameView v ? v.meshPending()
+                                : background instanceof ModernGameView mv ? mv.meshPending() : 0;
+                        int pendingUploads = background instanceof GameView v ? v.pendingUploads()
+                                : background instanceof ModernGameView mv ? mv.pendingUploads() : 0;
+                        if (hardwareTuner.recordFrame(System.nanoTime(), cpuNanos, gpuNanos, slotWaitNanos,
+                                targetFrameNanos(config.snapshot()), meshPending, pendingUploads)) {
+                            applyHardwareTuning();
+                        }
+                    }
                 } else if (window.pixelSize().width() <= 0 || window.pixelSize().height() <= 0) {
-                    sleepMillis(4); // minimized: nothing to present, so do not spin
+                    long nextTickNanos = previousTick + TICK_NANOS - System.nanoTime();
+                    sleepMillis(Math.max(4L, Math.min(45L, nextTickNanos / 1_000_000L)));
                 }
                 limitFrameRate();
             }
@@ -725,9 +872,26 @@ final class ClientApp implements AutoCloseable {
                 alkaline.renderer.world.LeafCulling.valueOf(values.get(ClientSettings.WORLD_LEAF_CULLING).name()));
     }
 
+    private synchronized BlockPalette ensurePalette() {
+        BlockPalette current = palette;
+        if (current != null) {
+            return current;
+        }
+        AssetSource source = assets != null ? assets : assetLoad.join();
+        if (source == null) {
+            return null;
+        }
+        BlockPalette loadedPalette = BlockPalette.load(source);
+        palette = loadedPalette;
+        return loadedPalette;
+    }
+
     /** Sleeps off the remainder of the frame budget when a frame limit is set; spins only the last 0.5 ms. */
     private void limitFrameRate() {
         int limit = config.snapshot().get(ClientSettings.VIDEO_FRAME_LIMIT);
+        if (!windowFocused && !options.stats()) {
+            limit = Math.min(limit, 20);
+        }
         if (config.snapshot().get(ClientSettings.VIDEO_VSYNC) && window.xwayland() && !renderer.presentWaitSupported()
                 && displayRate > 0) {
             // XWayland's FIFO is not refresh-locked (it accepts two frames per refresh): hold V-Sync to the display.
@@ -740,11 +904,17 @@ final class ClientApp implements AutoCloseable {
         }
         long deadline = lastFrameNanos + 1_000_000_000L / limit;
         long remaining = deadline - now;
-        if (remaining > 1_000_000L) {
-            java.util.concurrent.locks.LockSupport.parkNanos(remaining - 500_000L);
-        }
-        while (System.nanoTime() < deadline) {
-            Thread.onSpinWait();
+        if (!windowFocused || windowHidden) {
+            if (remaining > 0L) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remaining);
+            }
+        } else {
+            if (remaining > 300_000L) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remaining - 150_000L);
+            }
+            while (System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
         }
         // After a slow frame, restart the cadence instead of rushing to catch up.
         lastFrameNanos = Math.max(deadline, now - 1_000_000_000L / limit);
@@ -804,7 +974,24 @@ final class ClientApp implements AutoCloseable {
             publishHud(settings);
         } else if (modern != null) {
             ConfigSnapshot settings = config.snapshot();
+            ConfigSnapshot modules = profiles.store().snapshot();
+            boolean toggling = modules.get(alkaline.client.modules.Modules.TOGGLE_SPRINT.enabled());
+            modern.movementToggles(toggling && modules.get(alkaline.client.modules.Modules.TOGGLE_SPRINT_SPRINT),
+                    toggling && modules.get(alkaline.client.modules.Modules.TOGGLE_SPRINT_SNEAK));
             modern.tick(menu.gameHasInput(), settings, heldKeys, heldButtons);
+            if (background instanceof ModernGameView view) {
+                boolean zooming = modules.get(alkaline.client.modules.Modules.ZOOM.enabled()) && menu.gameHasInput()
+                        && PlaySession.held(modules.get(alkaline.client.modules.Modules.ZOOM_KEY), heldKeys, heldButtons);
+                view.zoom(zooming ? modules.get(alkaline.client.modules.Modules.ZOOM_FACTOR) : 1f,
+                        modules.get(alkaline.client.modules.Modules.ZOOM_SMOOTH));
+                boolean freelook = modules.get(alkaline.client.modules.Modules.FREELOOK.enabled()) && menu.gameHasInput()
+                        && PlaySession.held(modules.get(alkaline.client.modules.Modules.FREELOOK_KEY), heldKeys, heldButtons);
+                if (freelook != view.freelooking()) {
+                    view.freelook(freelook);
+                }
+                view.handStyle(handStyle(modules));
+                view.outlineStyle(outlineStyle(modules));
+            }
             publishHud(settings);
         }
     }
@@ -819,33 +1006,46 @@ final class ClientApp implements AutoCloseable {
 
     /** The Animations module as a first-person style, kept while its values stay the same. */
     private alkaline.renderer.model.FirstPersonItem.Style handStyle(ConfigSnapshot modules) {
-        alkaline.renderer.model.FirstPersonItem.Style style = !modules.get(alkaline.client.modules.Modules.ANIMATIONS.enabled())
-                ? alkaline.renderer.model.FirstPersonItem.Style.VANILLA
-                : new alkaline.renderer.model.FirstPersonItem.Style(
-                        modules.get(alkaline.client.modules.Modules.ANIMATIONS_BLOCK_HIT),
-                        modules.get(alkaline.client.modules.Modules.ANIMATIONS_USE_SWING),
-                        modules.get(alkaline.client.modules.Modules.ANIMATIONS_X),
-                        modules.get(alkaline.client.modules.Modules.ANIMATIONS_Y),
-                        modules.get(alkaline.client.modules.Modules.ANIMATIONS_Z),
-                        modules.get(alkaline.client.modules.Modules.ANIMATIONS_SCALE));
-        if (!style.equals(lastHandStyle)) {
-            lastHandStyle = style;
+        if (!modules.get(alkaline.client.modules.Modules.ANIMATIONS.enabled())) {
+            lastHandStyle = alkaline.renderer.model.FirstPersonItem.Style.VANILLA;
+            return lastHandStyle;
+        }
+        boolean blockHit = modules.get(alkaline.client.modules.Modules.ANIMATIONS_BLOCK_HIT);
+        boolean swingWhileUsing = modules.get(alkaline.client.modules.Modules.ANIMATIONS_USE_SWING);
+        float offsetX = modules.get(alkaline.client.modules.Modules.ANIMATIONS_X);
+        float offsetY = modules.get(alkaline.client.modules.Modules.ANIMATIONS_Y);
+        float offsetZ = modules.get(alkaline.client.modules.Modules.ANIMATIONS_Z);
+        float scale = modules.get(alkaline.client.modules.Modules.ANIMATIONS_SCALE);
+        if (lastHandStyle.blockHit() != blockHit
+                || lastHandStyle.swingWhileUsing() != swingWhileUsing
+                || Float.compare(lastHandStyle.offsetX(), offsetX) != 0
+                || Float.compare(lastHandStyle.offsetY(), offsetY) != 0
+                || Float.compare(lastHandStyle.offsetZ(), offsetZ) != 0
+                || Float.compare(lastHandStyle.scale(), scale) != 0) {
+            lastHandStyle = new alkaline.renderer.model.FirstPersonItem.Style(
+                    blockHit, swingWhileUsing, offsetX, offsetY, offsetZ, scale);
         }
         return lastHandStyle;
     }
 
     /** The Block outline and Hitboxes modules as the view's outline style, kept while their values stay the same. */
     private GameView.OutlineStyle outlineStyle(ConfigSnapshot modules) {
-        GameView.OutlineStyle style = new GameView.OutlineStyle(
-                modules.get(alkaline.client.modules.Modules.BLOCK_OUTLINE.enabled()),
-                modules.get(alkaline.client.modules.Modules.BLOCK_OUTLINE_COLOR),
-                modules.get(alkaline.client.modules.Modules.BLOCK_OUTLINE_WIDTH),
-                modules.get(alkaline.client.modules.Modules.HITBOXES.enabled()),
-                modules.get(alkaline.client.modules.Modules.HITBOXES_ALL),
-                modules.get(alkaline.client.modules.Modules.HITBOXES_LOOK),
-                modules.get(alkaline.client.modules.Modules.HITBOXES_COLOR));
-        if (!style.equals(lastOutlineStyle)) {
-            lastOutlineStyle = style;
+        boolean block = modules.get(alkaline.client.modules.Modules.BLOCK_OUTLINE.enabled());
+        int blockArgb = modules.get(alkaline.client.modules.Modules.BLOCK_OUTLINE_COLOR);
+        float blockWidth = modules.get(alkaline.client.modules.Modules.BLOCK_OUTLINE_WIDTH);
+        boolean hitboxes = modules.get(alkaline.client.modules.Modules.HITBOXES.enabled());
+        boolean everyEntity = modules.get(alkaline.client.modules.Modules.HITBOXES_ALL);
+        boolean lookLine = modules.get(alkaline.client.modules.Modules.HITBOXES_LOOK);
+        int hitboxArgb = modules.get(alkaline.client.modules.Modules.HITBOXES_COLOR);
+        if (lastOutlineStyle.block() != block
+                || lastOutlineStyle.blockArgb() != blockArgb
+                || Float.compare(lastOutlineStyle.blockWidth(), blockWidth) != 0
+                || lastOutlineStyle.hitboxes() != hitboxes
+                || lastOutlineStyle.everyEntity() != everyEntity
+                || lastOutlineStyle.lookLine() != lookLine
+                || lastOutlineStyle.hitboxArgb() != hitboxArgb) {
+            lastOutlineStyle = new GameView.OutlineStyle(
+                    block, blockArgb, blockWidth, hitboxes, everyEntity, lookLine, hitboxArgb);
         }
         return lastOutlineStyle;
     }
@@ -857,7 +1057,18 @@ final class ClientApp implements AutoCloseable {
 
     /** Hands the HUD this tick's values when they changed (the UI renders a frame only then). */
     private void publishHud(ConfigSnapshot settings) {
-        if (hudBridge == null || chatText == null) {
+        if (modern == null && (hudBridge == null || chatText == null)) {
+            return;
+        }
+        if (modern != null && modernHud == null) {
+            return;
+        }
+        alkaline.ui.menu.Overlay overlay = menu.currentOverlay();
+        if (menu.currentPage() == alkaline.ui.menu.MenuPage.SETTINGS
+                || overlay == alkaline.ui.menu.Overlay.CLICK_GUI
+                || overlay == alkaline.ui.menu.Overlay.SERVER_PACK
+                || overlay == alkaline.ui.menu.Overlay.DEATH
+                || overlay == alkaline.ui.menu.Overlay.SIGN) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -875,13 +1086,17 @@ final class ClientApp implements AutoCloseable {
         boolean players = input && PlaySession.held(settings.get(ClientSettings.KEY_PLAYER_LIST), heldKeys, heldButtons);
         ConfigSnapshot profile = profiles.store().snapshot();
         ModernPlay preview = modern;
+        int chatFadeSeconds = profile.get(alkaline.client.modules.Modules.CHAT_FADE_SECONDS);
+        int chatLines = profile.get(alkaline.client.modules.Modules.CHAT_LINES);
         alkaline.ui.hud.HudFrame frame = preview != null
                 ? modernHud.frame(preview, settings, fps.fps(), joinedAddress, cps(leftClicks, now),
-                        cps(rightClicks, now), keys, players, profile.get(alkaline.client.modules.Modules.CHAT_STACK))
+                        cps(rightClicks, now), keys, players, profile.get(alkaline.client.modules.Modules.CHAT_STACK),
+                        chatFadeSeconds, chatLines, preview.movementStatus(settings, heldKeys, heldButtons),
+                        profile.get(alkaline.client.modules.Modules.TARGET_SECONDS) * 1000L, profile)
                 : hudBridge.frame(play, settings, fps.fps(), joinedAddress, cps(leftClicks, now),
                         cps(rightClicks, now), keys, players, chatText, play.movementStatus(settings, heldKeys, heldButtons),
                         profile.get(alkaline.client.modules.Modules.TARGET_SECONDS) * 1000L,
-                        profile.get(alkaline.client.modules.Modules.CHAT_STACK));
+                        profile.get(alkaline.client.modules.Modules.CHAT_STACK), chatFadeSeconds, chatLines, profile);
         if (!frame.equals(publishedHud)) {
             publishedHud = frame;
             ui.post(() -> {
@@ -926,20 +1141,31 @@ final class ClientApp implements AutoCloseable {
 
     /**
      * Resolves, connects and logs in off the render thread; hands the session to the render thread. With
-     * {@code detect}, a status ping first asks the server's protocol: a modern release the version store carries
-     * joins as a preview ({@link #connectModern}), anything else as 1.8.9.
+     * {@code detect}, a status ping first checks the server's protocol: online servers speaking an unsupported
+     * protocol are refused client-side with a pop-up, modern releases join through {@link #connectModern}, and
+     * 1.8.9 (or servers that do not answer status pings) join as 1.8.9.
      */
     private void connect(String typed, int attempt, boolean detect) {
         if (detect) {
-            String release = modernRelease(typed);
-            if (release != null) {
-                connectModern(typed, attempt, release);
+            alkaline.client.servers.ServerStatus status = services.pinger().detect(typed);
+            if (attempt != joinAttempt.get()) {
                 return;
+            }
+            if (status.online()) {
+                if (!status.compatible()) {
+                    refuseUnsupported(typed, attempt, status);
+                    return;
+                }
+                String release = alkaline.version.VersionData.release(alkaline.version.Family.MODERN, status.protocol());
+                if (release != null) {
+                    connectModern(typed, attempt, release);
+                    return;
+                }
             }
         }
         // The world's textures are decoded and mipped while the connection is made, not on the render thread.
         AssetSource joinAssets = assets;
-        BlockPalette joinPalette = palette;
+        BlockPalette joinPalette = ensurePalette();
         java.util.concurrent.CompletableFuture<PreparedWorld> textures = java.util.concurrent.CompletableFuture
                 .supplyAsync(() -> PreparedWorld.prepare(joinAssets, joinPalette),
                         runnable -> Thread.ofVirtual().name("alkaline-world-textures").start(runnable));
@@ -978,16 +1204,91 @@ final class ClientApp implements AutoCloseable {
         }
     }
 
-    /** The modern release the server at {@code typed} speaks, or null for 1.8.9, another version, or no answer. */
-    private static String modernRelease(String typed) {
-        alkaline.client.servers.ServerStatus status = new alkaline.client.servers.ServerPinger().ping(typed).join();
-        return status.online()
-                ? alkaline.version.VersionData.release(alkaline.version.Family.MODERN, status.protocol()) : null;
+    /** Refuses joining an online server speaking an unsupported protocol and shows a pop-up to the player. */
+    private void refuseUnsupported(String address, int attempt, alkaline.client.servers.ServerStatus status) {
+        if (attempt != joinAttempt.get()) {
+            return;
+        }
+        String supported = String.join(", ", alkaline.version.VersionData.ids());
+        String versionName = status.versionName() == null ? "" : status.versionName().strip();
+        int protocol = status.protocol();
+        ui.post(() -> {
+            menu.refuseUnsupportedServer(address, versionName, protocol, supported);
+            return kotlin.Unit.INSTANCE;
+        });
     }
 
-    /** Joins a 26.3+ server as a preview off the render thread; hands the session to the render thread. */
+    /** Joins a modern server off the render thread, preparing modern world textures when the release jar is present. */
     private void connectModern(String typed, int attempt, String release) {
+        connectModern(typed, attempt, release, java.util.Map.of());
+    }
+
+    private void connectModern(String typed, int attempt, String release, java.util.Map<String, byte[]> cookies) {
+        AssetSource openedBase = null;
+        AssetSource layeredAssets = null;
+        synchronized (modernServerPacks) {
+            modernServerPacks.clear();
+        }
         try {
+            alkaline.version.VersionData version = alkaline.version.VersionData.load(release);
+            // Download the release's vanilla client jar before opening the TCP session when not already cached,
+            // so the server never times out waiting while a first-time download runs.
+            Optional<Path> releaseJar = MinecraftInstallation.locateClientJar(release, minecraftDirectory,
+                    alkalineDirectory);
+            if (releaseJar.isEmpty()) {
+                ui.post(() -> {
+                    menu.setConnectStatus("Downloading Minecraft " + release + " assets...");
+                    return kotlin.Unit.INSTANCE;
+                });
+                try {
+                    releaseJar = VersionAssets.ensureClientJar(version, minecraftDirectory, alkalineDirectory,
+                            percent -> ui.post(() -> {
+                                menu.setConnectStatus("Downloading Minecraft " + release + " assets ("
+                                        + percent + "%)...");
+                                return kotlin.Unit.INSTANCE;
+                            }),
+                            () -> attempt != joinAttempt.get());
+                } catch (IOException | RuntimeException failure) {
+                    System.err.println("Alkaline: could not download " + release + " client jar ("
+                            + failure.getMessage() + "); falling back to HUD preview.");
+                }
+                if (attempt != joinAttempt.get()) {
+                    return;
+                }
+                ui.post(() -> {
+                    menu.setConnectStatus("Connecting...");
+                    return kotlin.Unit.INSTANCE;
+                });
+            }
+            Path resolvedJar = releaseJar.orElse(null);
+            String selection = config.snapshot().get(ClientSettings.RESOURCE_PACKS);
+            // Prepare the modern base assets (jar + release asset index), user packs, block palette, translations
+            // and texture arrays in parallel with connecting when the client jar exists.
+            alkaline.renderer.world.ModernBlockPalette[] builtPalette = new alkaline.renderer.world.ModernBlockPalette[1];
+            AssetSource[] baseHolder = new AssetSource[1];
+            AssetSource[] layeredHolder = new AssetSource[1];
+            java.util.concurrent.CompletableFuture<alkaline.renderer.vulkan.world.WorldRenderer.Textures> modernTextures =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        try {
+                            AssetSource base = openModernBaseAssets(resolvedJar, version, attempt);
+                            if (base == null) {
+                                return null;
+                            }
+                            baseHolder[0] = base;
+                            AssetSource layered = layerModernAssets(base, selection, List.of());
+                            layeredHolder[0] = layered;
+                            loadModernTranslations(layered);
+                            alkaline.renderer.world.ModernBlockPalette pal =
+                                    alkaline.renderer.world.ModernBlockPalette.load(layered, version);
+                            builtPalette[0] = pal;
+                            return alkaline.renderer.vulkan.world.WorldRenderer.loadTextures(layered, pal.textures());
+                        } catch (IOException | RuntimeException failure) {
+                            System.err.println("Alkaline: " + version.displayName() + " world rendering unavailable ("
+                                    + failure.getMessage() + "); falling back to HUD preview.");
+                            return null;
+                        }
+                    }, runnable -> Thread.ofVirtual().name("alkaline-modern-textures").start(runnable));
+
             alkaline.client.servers.ServerAddress address = alkaline.client.servers.ServerAddress.parse(typed);
             alkaline.client.servers.ServerAddress target = address.resolve();
             alkaline.client.account.MinecraftSession account = services.accounts().session();
@@ -995,18 +1296,76 @@ final class ClientApp implements AutoCloseable {
             boolean online = account != null && !account.accessToken().isEmpty();
             alkaline.game.net.Login.SessionJoin join = !online ? null
                     : hash -> new alkaline.client.account.SessionService().join(account, hash);
-            // The code of conduct and server packs are declined: the preview has no screen to show them on.
             alkaline.protocol.modern.ModernSession session = alkaline.protocol.modern.ModernSession.connect(
-                    alkaline.version.VersionData.load(release), target.host(), target.port(), address.host(), username,
+                    version, target.host(), target.port(), address.host(), username,
                     online ? profileId(account.profile().uuid()) : null, join,
-                    alkaline.protocol.modern.ServerPolicy.DECLINE, alkaline.protocol.modern.ClientOptions.defaults(
-                            config.snapshot().get(ClientSettings.WORLD_RENDER_DISTANCE)));
+                    modernPolicy(typed, attempt), alkaline.protocol.modern.ClientOptions.defaults(
+                            config.snapshot().get(ClientSettings.WORLD_RENDER_DISTANCE)),
+                    cookies);
+            alkaline.renderer.vulkan.world.WorldRenderer.Textures textures = modernTextures.join();
+            openedBase = baseHolder[0];
+            layeredAssets = layeredHolder[0];
+            alkaline.renderer.world.ModernBlockPalette modernPalette = builtPalette[0];
+
+            // If the server pushed one or more resource packs during configuration, layer them on top now.
+            List<Path> configServerPacks;
+            synchronized (modernServerPacks) {
+                configServerPacks = List.copyOf(modernServerPacks.values());
+            }
+            if (!configServerPacks.isEmpty() && openedBase != null) {
+                AssetSource repacked = layerModernAssets(openedBase, selection, configServerPacks);
+                try {
+                    loadModernTranslations(repacked);
+                    alkaline.renderer.world.ModernBlockPalette nextPalette =
+                            alkaline.renderer.world.ModernBlockPalette.load(repacked, version);
+                    alkaline.renderer.vulkan.world.WorldRenderer.Textures nextTextures =
+                            alkaline.renderer.vulkan.world.WorldRenderer.loadTextures(repacked, nextPalette.textures());
+                    if (layeredAssets != null && layeredAssets != openedBase) {
+                        try { layeredAssets.close(); } catch (IOException ignored) {}
+                    }
+                    layeredAssets = repacked;
+                    modernPalette = nextPalette;
+                    textures = nextTextures;
+                } catch (RuntimeException failure) {
+                    System.err.println("Alkaline: server pack reload failed (" + failure.getMessage() + ")");
+                    if (repacked != openedBase) {
+                        try { repacked.close(); } catch (IOException ignored) {}
+                    }
+                }
+            }
             if (attempt != joinAttempt.get()) {
                 session.close();
+                closeModernAssets(layeredAssets, openedBase);
                 return;
             }
-            mainThreadTasks.add(() -> startModern(session, attempt));
+            AssetSource viewBase = openedBase;
+            AssetSource viewAssets = layeredAssets;
+            alkaline.renderer.world.ModernBlockPalette viewPalette = modernPalette;
+            alkaline.renderer.vulkan.world.WorldRenderer.Textures viewTextures = textures;
+            mainThreadTasks.add(() -> startModern(session, attempt, viewBase, viewAssets, viewPalette, viewTextures));
+        } catch (alkaline.protocol.modern.ModernLogin.TransferException transfer) {
+            closeModernAssets(layeredAssets, openedBase);
+            if (attempt == joinAttempt.get()) {
+                String nextTarget = transfer.host() + ":" + transfer.port();
+                alkaline.client.servers.ServerStatus status = services.pinger().detect(nextTarget);
+                if (attempt != joinAttempt.get()) {
+                    return;
+                }
+                if (status.online() && !status.compatible()) {
+                    refuseUnsupported(nextTarget, attempt, status);
+                    return;
+                }
+                String nextRelease = status.online()
+                        ? alkaline.version.VersionData.release(alkaline.version.Family.MODERN, status.protocol()) : null;
+                if (nextRelease != null) {
+                    joinedAddress = nextTarget;
+                    connectModern(nextTarget, attempt, nextRelease, transfer.cookies());
+                } else {
+                    connect(nextTarget, attempt, false);
+                }
+            }
         } catch (java.io.IOException | RuntimeException failure) {
+            closeModernAssets(layeredAssets, openedBase);
             if (attempt == joinAttempt.get()) {
                 String reason = failure.getMessage();
                 ui.post(() -> {
@@ -1017,39 +1376,405 @@ final class ClientApp implements AutoCloseable {
         }
     }
 
+    /** Opens the modern release's client jar layered over its hashed launcher/cached asset index. */
+    private AssetSource openModernBaseAssets(Path jar, alkaline.version.VersionData version, int attempt)
+            throws IOException {
+        if (jar == null) {
+            return null;
+        }
+        AssetSource jarSource = new ZipAssetSource(jar);
+        AssetSource index = VersionAssets.openAssetIndex(version, options.assetsDirectory(), minecraftDirectory,
+                alkalineDirectory, () -> attempt != joinAttempt.get());
+        return index == null ? jarSource : AssetSource.layered(jarSource, index);
+    }
+
+    private AssetSource layerModernAssets(AssetSource base, String selection, List<Path> serverPackPaths) {
+        java.util.List<alkaline.renderer.asset.ResourcePacks.Pack> packs = new java.util.ArrayList<>();
+        // Server packs sit above user resource packs, newest first.
+        for (int i = serverPackPaths.size() - 1; i >= 0; i--) {
+            Path file = serverPackPaths.get(i);
+            packs.add(new alkaline.renderer.asset.ResourcePacks.Pack("server/" + file.getFileName(), file,
+                    "Server resource pack", "", null, alkaline.renderer.asset.ResourcePacks.FORMAT));
+        }
+        packs.addAll(selected(selection));
+        return packs.isEmpty() ? base : alkaline.renderer.asset.ResourcePacks.layer(packs, base);
+    }
+
+    private static void closeModernAssets(AssetSource layered, AssetSource base) {
+        if (layered != null && layered != base) {
+            try { layered.close(); } catch (IOException ignored) {}
+        }
+        if (base != null) {
+            try { base.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    /** Rebuilds modern assets, translations, textures, HUD sprites and ModernGameView after a pack push/pop/apply. */
+    private void reloadModernResourcePacks(String selection) {
+        ModernPlay active = modern;
+        AssetSource base = modernVanillaAssets;
+        if (active == null || base == null) {
+            return;
+        }
+        List<Path> serverList;
+        synchronized (modernServerPacks) {
+            serverList = List.copyOf(modernServerPacks.values());
+        }
+        int reload = modernPackReload.incrementAndGet();
+        alkaline.version.VersionData version = active.session().version();
+        Thread.ofPlatform().name("alkaline-modern-pack-reload").daemon().start(() -> {
+            AssetSource layered = layerModernAssets(base, selection, serverList);
+            try {
+                loadModernTranslations(layered);
+                alkaline.renderer.world.ModernBlockPalette nextPalette =
+                        alkaline.renderer.world.ModernBlockPalette.load(layered, version);
+                alkaline.renderer.vulkan.world.WorldRenderer.Textures nextTextures =
+                        alkaline.renderer.vulkan.world.WorldRenderer.loadTextures(layered, nextPalette.textures());
+                if (reload != modernPackReload.get()) {
+                    if (layered != base) {
+                        layered.close();
+                    }
+                    return;
+                }
+                mainThreadTasks.add(() -> {
+                    if (modern != active || reload != modernPackReload.get()) {
+                        if (layered != base) {
+                            try { layered.close(); } catch (IOException ignored) {}
+                        }
+                        return;
+                    }
+                    AssetSource previous = modernAssets;
+                    modernAssets = layered;
+                    audio.assets(GameSounds.assets(layered));
+                    alkaline.ui.hud.HudSprites nextSprites = new alkaline.ui.hud.HudSprites(layered);
+                    ModernItemCatalog nextCatalog = new ModernItemCatalog(version, layered, nextSprites);
+                    modernCatalog = nextCatalog;
+                    modernHud = new ModernHudBridge(nextCatalog);
+                    if (hudGlint != null) {
+                        hudGlint.modernCatalog(nextCatalog);
+                    }
+                    if (background instanceof ModernGameView old) {
+                        try {
+                            ModernGameView[] createdView = new ModernGameView[1];
+                            renderer.batchUploads(() -> {
+                                try {
+                                    createdView[0] = new ModernGameView(renderer, layered, nextPalette, nextTextures,
+                                            active, skins, nextCatalog, config::snapshot);
+                                } catch (IOException failure) {
+                                    throw new java.io.UncheckedIOException(failure);
+                                }
+                            });
+                            createdView[0].inherit(old);
+                            old.close();
+                            background = createdView[0];
+                            applyHardwareTuning();
+                        } catch (RuntimeException failure) {
+                            System.err.println("Modern world reload failed: " + failure.getMessage());
+                        }
+                    }
+                    if (previous != null && previous != base) {
+                        try { previous.close(); } catch (IOException ignored) {}
+                    }
+                    ui.post(() -> {
+                        menu.setHudSprites(nextSprites);
+                        return kotlin.Unit.INSTANCE;
+                    });
+                });
+            } catch (IOException | RuntimeException failure) {
+                System.err.println("Alkaline: modern pack reload failed: " + failure.getMessage());
+                if (layered != base) {
+                    try { layered.close(); } catch (IOException ignored) {}
+                }
+            }
+        });
+    }
+
+    private static void loadModernTranslations(AssetSource source) {
+        try (java.io.InputStream in = source.open("assets/minecraft/lang/en_us.json")) {
+            if (in == null) {
+                return;
+            }
+            Object parsed = alkaline.config.Json.parse(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            if (parsed instanceof java.util.Map<?, ?> raw) {
+                java.util.Map<String, String> map = new java.util.HashMap<>(raw.size() * 2);
+                for (var entry : raw.entrySet()) {
+                    if (entry.getKey() instanceof String k && entry.getValue() instanceof String v) {
+                        map.put(k, v);
+                    }
+                }
+                alkaline.protocol.modern.Text.setTranslations(map);
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Optional language table.
+        }
+    }
+
+    private alkaline.protocol.modern.ServerPolicy modernPolicy(String serverAddress, int attempt) {
+        return new alkaline.protocol.modern.ServerPolicy() {
+            @Override
+            public boolean acceptCodeOfConduct(String text) {
+                if (text != null && !text.isBlank()) {
+                    notifyPlayer("Server code of conduct", text.strip(), alkaline.ui.hud.Notification.Kind.INFO);
+                }
+                return true;
+            }
+
+            @Override
+            public PackAnswer resourcePack(java.util.UUID id, String url, String hash, boolean required, String prompt) {
+                if (!ServerPacks.downloadable(url)) {
+                    return PackAnswer.INVALID_URL;
+                }
+                alkaline.client.servers.ServerEntry entry = services.servers().find(serverAddress);
+                alkaline.client.servers.ServerEntry.Packs mode = entry == null
+                        ? alkaline.client.servers.ServerEntry.Packs.PROMPT : entry.packs();
+                boolean accepted;
+                if (mode == alkaline.client.servers.ServerEntry.Packs.ENABLED) {
+                    accepted = true;
+                } else if (mode == alkaline.client.servers.ServerEntry.Packs.DISABLED) {
+                    accepted = false;
+                } else {
+                    String name = entry != null ? entry.name() : serverAddress;
+                    java.util.concurrent.CompletableFuture<Boolean> choice = new java.util.concurrent.CompletableFuture<>();
+                    ui.post(() -> {
+                        menu.offerServerPack(name, use -> {
+                            choice.complete(use);
+                            return kotlin.Unit.INSTANCE;
+                        });
+                        return kotlin.Unit.INSTANCE;
+                    });
+                    while (!choice.isDone()) {
+                        if (attempt != joinAttempt.get()) {
+                            return PackAnswer.DECLINED;
+                        }
+                        try {
+                            accepted = choice.get(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            break;
+                        } catch (java.util.concurrent.TimeoutException waiting) {
+                            // Poll joinAttempt while user decides.
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            return PackAnswer.DECLINED;
+                        } catch (java.util.concurrent.ExecutionException ignored) {
+                            return PackAnswer.DECLINED;
+                        }
+                    }
+                    accepted = choice.getNow(false);
+                    if (entry != null) {
+                        services.servers().replace(entry, entry.withPacks(accepted
+                                ? alkaline.client.servers.ServerEntry.Packs.ENABLED
+                                : alkaline.client.servers.ServerEntry.Packs.DISABLED));
+                    }
+                }
+                if (!accepted) {
+                    return PackAnswer.DECLINED;
+                }
+                try {
+                    Path cached = serverPacks.cached(hash);
+                    if (cached == null) {
+                        alkaline.client.account.MinecraftSession account = services.accounts().session();
+                        String user = account != null ? account.profile().name() : "Player";
+                        String uuid = account != null ? account.profile().uuid() : "";
+                        int[] shown = {-1};
+                        serverPackProgress("Downloading server pack", -1f);
+                        cached = serverPacks.download(url, hash, user, uuid, (received, total) -> {
+                            int step = total > 0 ? (int) (received * 100 / total) : (int) (received >> 20);
+                            if (step != shown[0]) {
+                                shown[0] = step;
+                                serverPackProgress(total > 0 ? "Downloading server pack"
+                                        : "Downloading server pack · " + step + " MB",
+                                        total > 0 ? step / 100f : -1f);
+                            }
+                        }, () -> attempt != joinAttempt.get());
+                        serverPackProgress(null, 0f);
+                    }
+                    if (cached != null) {
+                        synchronized (modernServerPacks) {
+                            modernServerPacks.put(id, cached);
+                        }
+                        if (modern != null) {
+                            mainThreadTasks.add(() -> reloadModernResourcePacks(appliedPacks));
+                        }
+                        return PackAnswer.SUCCESSFULLY_LOADED;
+                    }
+                    return PackAnswer.FAILED_DOWNLOAD;
+                } catch (IOException | RuntimeException failure) {
+                    serverPackProgress(null, 0f);
+                    return PackAnswer.FAILED_DOWNLOAD;
+                }
+            }
+
+            @Override
+            public void resourcePackPop(java.util.UUID id) {
+                boolean changed;
+                synchronized (modernServerPacks) {
+                    if (id == null) {
+                        changed = !modernServerPacks.isEmpty();
+                        modernServerPacks.clear();
+                    } else {
+                        changed = modernServerPacks.remove(id) != null;
+                    }
+                }
+                if (changed && modern != null) {
+                    mainThreadTasks.add(() -> reloadModernResourcePacks(appliedPacks));
+                }
+            }
+        };
+    }
+
     /** A profile id from Mojang's undashed hex. */
     private static java.util.UUID profileId(String hex) {
         return new java.util.UUID(Long.parseUnsignedLong(hex.substring(0, 16), 16),
                 Long.parseUnsignedLong(hex.substring(16, 32), 16));
     }
 
-    private void startModern(alkaline.protocol.modern.ModernSession session, int attempt) {
+    private void startModern(alkaline.protocol.modern.ModernSession session, int attempt,
+                             AssetSource baseAssets, AssetSource layeredAssets,
+                             alkaline.renderer.world.ModernBlockPalette modernPalette,
+                             alkaline.renderer.vulkan.world.WorldRenderer.Textures modernTextures) {
         if (attempt != joinAttempt.get()) {
             session.close();
+            closeModernAssets(layeredAssets, baseAssets);
             return;
         }
-        modernHud = new ModernHudBridge();
-        modern = new ModernPlay(session, reason -> mainThreadTasks.add(() -> endGame(reason)), new ModernPlay.Life() {
-            @Override
-            public void died(boolean hardcore) {
-                // 26.3's death screen score is the player's synced score, which the preview does not decode
-                ui.post(() -> {
-                    menu.died(0, hardcore);
-                    return kotlin.Unit.INSTANCE;
-                });
-            }
+        modernVanillaAssets = baseAssets;
+        modernAssets = layeredAssets;
+        alkaline.ui.hud.HudSprites modernSprites = layeredAssets != null
+                ? new alkaline.ui.hud.HudSprites(layeredAssets) : null;
+        if (modernSprites != null) {
+            audio.assets(GameSounds.assets(layeredAssets));
+            ui.post(() -> {
+                menu.setHudSprites(modernSprites);
+                return kotlin.Unit.INSTANCE;
+            });
+        }
+        ModernItemCatalog catalog = layeredAssets != null
+                ? new ModernItemCatalog(session.version(), layeredAssets, modernSprites) : null;
+        modernCatalog = catalog;
+        if (hudGlint != null) {
+            hudGlint.modernCatalog(catalog);
+        }
+        modernHud = new ModernHudBridge(catalog);
+        ModernPlay created = new ModernPlay(session, reason -> mainThreadTasks.add(() -> endGame(reason)),
+                new ModernPlay.Life() {
+                    @Override
+                    public void died(boolean hardcore) {
+                        ui.post(() -> {
+                            menu.died(0, hardcore);
+                            return kotlin.Unit.INSTANCE;
+                        });
+                    }
 
-            @Override
-            public void alive() {
-                ui.post(() -> {
-                    menu.alive();
-                    return kotlin.Unit.INSTANCE;
-                });
+                    @Override
+                    public void alive() {
+                        ui.post(() -> {
+                            menu.alive();
+                            return kotlin.Unit.INSTANCE;
+                        });
+                    }
+                }, audio);
+        created.onTabComplete(matches -> ui.post(() -> {
+            menu.getChat().completed(matches);
+            return kotlin.Unit.INSTANCE;
+        }));
+        created.onContainerOpened(() -> {
+            publishHud(config.snapshot());
+            ui.post(() -> {
+                menu.openWindow();
+                return kotlin.Unit.INSTANCE;
+            });
+        });
+        created.onContainerClosed(() -> {
+            publishHud(config.snapshot());
+            ui.post(() -> {
+                menu.inventoryClosedByServer();
+                return kotlin.Unit.INSTANCE;
+            });
+        });
+        created.onSignEditorOpened(lines -> ui.post(() -> {
+            menu.openSign(java.util.List.of(lines));
+            return kotlin.Unit.INSTANCE;
+        }));
+        created.onResourcePackPopped(id -> {
+            boolean changed;
+            synchronized (modernServerPacks) {
+                if (id == null) {
+                    changed = !modernServerPacks.isEmpty();
+                    modernServerPacks.clear();
+                } else {
+                    changed = modernServerPacks.remove(id) != null;
+                }
+            }
+            if (changed) {
+                reloadModernResourcePacks(appliedPacks);
             }
         });
-        ui.post(() -> {
-            menu.joined();
-            return kotlin.Unit.INSTANCE;
+        created.onTransfer(transfer -> transferModern(transfer));
+        modern = created;
+        inGame = true;
+        boolean hasWorldView = false;
+        if (layeredAssets != null && modernPalette != null && modernTextures != null) {
+            try {
+                ModernGameView[] createdView = new ModernGameView[1];
+                renderer.batchUploads(() -> {
+                    try {
+                        createdView[0] = new ModernGameView(renderer, layeredAssets, modernPalette, modernTextures,
+                                created, skins, catalog, config::snapshot);
+                    } catch (IOException failure) {
+                        throw new java.io.UncheckedIOException(failure);
+                    }
+                });
+                menuBackground = background;
+                background = createdView[0];
+                applyHardwareTuning();
+                worldShown = false;
+                loggedInNanos = System.nanoTime();
+                if (menuBackground != null) {
+                    compositor.hold(menuBackground);
+                }
+                hasWorldView = true;
+            } catch (RuntimeException failure) {
+                System.err.println("Alkaline: could not build " + session.version().displayName()
+                        + " world view (" + failure.getMessage() + "); keeping HUD preview.");
+            }
+        }
+        if (!hasWorldView) {
+            worldShown = true;
+            ui.post(() -> {
+                menu.joined();
+                return kotlin.Unit.INSTANCE;
+            });
+        }
+    }
+
+    private void transferModern(alkaline.protocol.modern.ModernSession.Transfer transfer) {
+        String nextTarget = transfer.host() + ":" + transfer.port();
+        String currentRelease = modern != null ? modern.session().version().id() : null;
+        int nextAttempt = joinAttempt.incrementAndGet();
+        mainThreadTasks.add(() -> {
+            endGame(null);
+            joinedAddress = nextTarget;
+            ui.post(() -> {
+                menu.setConnectStatus("Transferring...");
+                return kotlin.Unit.INSTANCE;
+            });
+            Thread.ofVirtual().name("alkaline-transfer").start(() -> {
+                alkaline.client.servers.ServerStatus status = services.pinger().detect(nextTarget);
+                if (nextAttempt != joinAttempt.get()) {
+                    return;
+                }
+                if (status.online() && !status.compatible()) {
+                    refuseUnsupported(nextTarget, nextAttempt, status);
+                    return;
+                }
+                String detected = status.online()
+                        ? alkaline.version.VersionData.release(alkaline.version.Family.MODERN, status.protocol()) : null;
+                String targetRelease = detected != null ? detected : currentRelease;
+                if (targetRelease != null) {
+                    connectModern(nextTarget, nextAttempt, targetRelease, transfer.cookies());
+                } else {
+                    connect(nextTarget, nextAttempt, false);
+                }
+            });
         });
     }
 
@@ -1102,7 +1827,7 @@ final class ClientApp implements AutoCloseable {
 
     private void startGame(alkaline.game.net.ServerSession session, int attempt, PreparedWorld prepared,
                            alkaline.game.replay.ReplayWriter replay) {
-        BlockPalette palette = this.palette;
+        BlockPalette palette = ensurePalette();
         if (attempt != joinAttempt.get() || palette == null) {
             session.close();
             closeReplay(replay);
@@ -1165,6 +1890,7 @@ final class ClientApp implements AutoCloseable {
             plugins.joined(joinedAddress);
             menuBackground = background;
             background = view;
+            applyHardwareTuning();
             worldShown = false;
             loggedInNanos = System.nanoTime();
             if (menuBackground != null) {
@@ -1230,13 +1956,46 @@ final class ClientApp implements AutoCloseable {
             if (background instanceof GameView view) {
                 view.close();
             }
-            background = menuBackground;
+            background = menuBackground != null ? menuBackground
+                    : createBackground(config.snapshot().get(ClientSettings.MENU_BACKGROUND), null);
             menuBackground = null;
         }
         if (modern != null) {
+            modernPackReload.incrementAndGet();
+            compositor.cancelHandOff();
+            worldShown = false;
+            inGame = false;
             modern.close();
             modern = null;
             modernHud = null;
+            modernCatalog = null;
+            synchronized (modernServerPacks) {
+                modernServerPacks.clear();
+            }
+            if (hudGlint != null) {
+                hudGlint.modernCatalog(null);
+            }
+            if (assets != null) {
+                audio.assets(GameSounds.assets(assets));
+            }
+            alkaline.ui.hud.HudSprites restoreSprites = legacyHudSprites;
+            if (restoreSprites != null) {
+                ui.post(() -> {
+                    menu.setHudSprites(restoreSprites);
+                    return kotlin.Unit.INSTANCE;
+                });
+            }
+            if (background instanceof ModernGameView view) {
+                view.close();
+                background = menuBackground != null ? menuBackground
+                        : createBackground(config.snapshot().get(ClientSettings.MENU_BACKGROUND), null);
+                menuBackground = null;
+            }
+            AssetSource closeLayered = modernAssets;
+            AssetSource closeBase = modernVanillaAssets;
+            modernAssets = null;
+            modernVanillaAssets = null;
+            closeModernAssets(closeLayered, closeBase);
         }
         captureMouse(false);
         String shown = reason == null ? null : chatText(reason);
@@ -1279,7 +2038,7 @@ final class ClientApp implements AutoCloseable {
      * still opens): the compositor cross-fades from the menu background while the joining card fades out.
      */
     private void revealWorld() {
-        if (play == null || worldShown) {
+        if ((play == null && modern == null) || worldShown) {
             return;
         }
         boolean ready = background.ready();
@@ -1298,7 +2057,7 @@ final class ClientApp implements AutoCloseable {
 
     /** Whether the menu background still draws: over the unseen world until it is shown, then in the cross-fade. */
     private boolean menuBackgroundDrawn() {
-        return play != null && menuBackground != null && compositor.handingOff();
+        return (play != null || modern != null) && menuBackground != null && compositor.handingOff();
     }
 
 
@@ -1308,8 +2067,14 @@ final class ClientApp implements AutoCloseable {
         applySettings();
         revealWorld();
         ui.checkHealthy();
+        if ((play != null || modern != null) && worldShown && !compositor.handingOff() && menuBackground != null) {
+            menuBackground.close();
+            menuBackground = null;
+        }
         SdlWindow.PixelSize size = window.pixelSize();
-        compositor.update(size.width(), size.height(), background != null && background.needsDepth());
+        boolean menuGlass = config.snapshot().get(ClientSettings.MENU_GLASS);
+        compositor.update(size.width(), size.height(), background != null && background.needsDepth(),
+                menuGlass, compositor.uiPresented() ? background : null);
         if (hudGlint != null) {
             hudGlint.update(compositor);
         }
@@ -1328,13 +2093,20 @@ final class ClientApp implements AutoCloseable {
                 lastTurnNanos = now;
             }
             audio.listener(self.eyeX(partialTick), self.eyeY(partialTick), self.eyeZ(partialTick), self.yaw, self.pitch);
+        } else if (modern != null) {
+            audio.listener(modern.eyeX(partialTick), modern.eyeY(partialTick), modern.eyeZ(partialTick),
+                    modern.yaw(), modern.pitch());
         }
         VulkanFrame frame = renderer.acquireFrame();
         if (frame == null) {
             return false;
         }
-        if (play != null && !worldShown && !compositor.handingOff() && background instanceof GameView view) {
-            view.preload(frame); // nothing draws the world (the loading screen is still up), but it streams in
+        if ((play != null || modern != null) && !worldShown && !compositor.handingOff()) {
+            if (background instanceof GameView view) {
+                view.preload(frame); // nothing draws the world (the loading screen is still up), but it streams in
+            } else if (background instanceof ModernGameView view) {
+                view.preload(frame);
+            }
         }
         ConfigSnapshot settings = config.snapshot();
         applyUiRate(settings);
@@ -1392,7 +2164,7 @@ final class ClientApp implements AutoCloseable {
         }
         if (loaded && appliedSettings != null
                 && appliedSettings.get(ClientSettings.MENU_BACKGROUND) != snapshot.get(ClientSettings.MENU_BACKGROUND)) {
-            if (play == null) {
+            if (play == null && modern == null) {
                 background.close();
                 background = createBackground(snapshot.get(ClientSettings.MENU_BACKGROUND), null);
             } else if (menuBackground != null) {
@@ -1410,6 +2182,21 @@ final class ClientApp implements AutoCloseable {
         }
         if (appliedSettings != null && appliedSettings.get(ClientSettings.VIDEO_VSYNC) != snapshot.get(ClientSettings.VIDEO_VSYNC)) {
             renderer.presentMode(presentMode(snapshot.get(ClientSettings.VIDEO_VSYNC), window.xwayland()));
+        }
+        if (appliedSettings != null
+                && appliedSettings.get(ClientSettings.HARDWARE_PROFILE) != snapshot.get(ClientSettings.HARDWARE_PROFILE)) {
+            if (hardwareTuner.setSelectedProfile(snapshot.get(ClientSettings.HARDWARE_PROFILE), System.nanoTime())) {
+                applyHardwareTuning();
+            } else {
+                String status = hardwareTuner.statusLabel();
+                if (!status.equals(lastHardwareStatus)) {
+                    lastHardwareStatus = status;
+                    ui.post(() -> {
+                        menu.setHardwareStatus(status);
+                        return kotlin.Unit.INSTANCE;
+                    });
+                }
+            }
         }
         appliedSettings = snapshot;
         GameSounds.volumes(audio, snapshot);
@@ -1432,13 +2219,19 @@ final class ClientApp implements AutoCloseable {
      */
     private MenuBackground createBackground(ClientSettings.Background choice, PreparedWorld prepared) {
         if (choice == ClientSettings.Background.FLUID) {
-            return new FluidBackground(renderer, this::fluidLook);
+            FluidBackground fluid = new FluidBackground(renderer, this::fluidLook);
+            HardwareTuning tuning = hardwareTuner.tuning();
+            fluid.setQuality(tuning.fluidPressureIterations(), tuning.fluidMaxRows());
+            return fluid;
         }
         if (choice == ClientSettings.Background.OVERWORLD && assets != null) {
             try {
-                MenuTerrain terrain = new MenuTerrain(1_8_9L);
-                return new OverworldBackground(renderer, worldTextures(prepared), palette, terrain,
-                        terrain.eyeHeight(36.0), () -> worldSettings(config.snapshot()));
+                BlockPalette pal = ensurePalette();
+                if (pal != null) {
+                    MenuTerrain terrain = new MenuTerrain(1_8_9L);
+                    return new OverworldBackground(renderer, worldTextures(prepared), pal, terrain,
+                            terrain.eyeHeight(36.0), () -> worldSettings(config.snapshot()));
+                }
             } catch (RuntimeException failure) {
                 System.err.println("Overworld unavailable: " + failure.getMessage());
             }
@@ -1653,12 +2446,14 @@ final class ClientApp implements AutoCloseable {
             packs.addAll(selected(selection));
             AssetSource layered = alkaline.renderer.asset.ResourcePacks.layer(packs, vanilla);
             try {
-                BlockPalette loadedPalette = BlockPalette.load(layered);
+                ClientSettings.Background reloadChoice = config.snapshot().get(ClientSettings.MENU_BACKGROUND);
+                boolean needsPalette = palette != null || inGame || reloadChoice == ClientSettings.Background.OVERWORLD;
+                BlockPalette loadedPalette = needsPalette ? BlockPalette.load(layered) : null;
                 ChatText loadedText = ChatText.load(layered);
                 // A game view or the Overworld background is rebuilt from the new packs: prepare their textures
                 // here, so the render thread only uploads them.
-                PreparedWorld world = inGame || config.snapshot().get(ClientSettings.MENU_BACKGROUND)
-                        == ClientSettings.Background.OVERWORLD ? PreparedWorld.prepare(layered, loadedPalette) : null;
+                PreparedWorld world = inGame || reloadChoice == ClientSettings.Background.OVERWORLD
+                        ? PreparedWorld.prepare(layered, loadedPalette) : null;
                 if (reload != packReload.get()) {
                     layered.close();
                     mainThreadTasks.add(() -> done.accept(false));
@@ -1688,16 +2483,26 @@ final class ClientApp implements AutoCloseable {
     private void swapAssets(AssetSource layered, BlockPalette loadedPalette, ChatText loadedText, String selection,
                             PreparedWorld world) {
         AssetSource previous = assets;
-        audio.assets(GameSounds.assets(layered));
+        if (modern == null) {
+            audio.assets(GameSounds.assets(layered));
+        }
         assets = layered;
         appliedPacks = selection;
         palette = loadedPalette;
         chatText = loadedText;
         itemCatalog.assets(layered);
         alkaline.ui.hud.HudSprites sprites = new alkaline.ui.hud.HudSprites(layered);
+        legacyHudSprites = sprites;
         hudBridge = new HudBridge(itemCatalog, sprites, chatText);
         ClientSettings.Background choice = config.snapshot().get(ClientSettings.MENU_BACKGROUND);
-        if (play != null && background instanceof GameView old) {
+        if (modern != null) {
+            if (menuBackground != null) {
+                compositor.cancelHandOff();
+                menuBackground.close();
+                menuBackground = createBackground(choice, world);
+            }
+            reloadModernResourcePacks(selection);
+        } else if (play != null && background instanceof GameView old) {
             try {
                 GameView view = batched(() -> new GameView(renderer, layered, loadedPalette, worldTextures(world),
                         play, skins, itemCatalog, config::snapshot));
@@ -1705,6 +2510,7 @@ final class ClientApp implements AutoCloseable {
                 old.close();
                 play.view(view);
                 background = view;
+                applyHardwareTuning();
             } catch (IOException | RuntimeException failure) {
                 System.err.println("World reload failed: " + failure.getMessage());
             }
@@ -1724,8 +2530,11 @@ final class ClientApp implements AutoCloseable {
         } catch (IOException failure) {
             System.err.println("Closing the previous packs failed: " + failure.getMessage());
         }
+        boolean keepModernSprites = modern != null && modernAssets != null;
         ui.post(() -> {
-            menu.setHudSprites(sprites);
+            if (!keepModernSprites) {
+                menu.setHudSprites(sprites);
+            }
             menu.setAppliedResourcePacks(selection);
             menu.setResourcePackStatus("");
             return kotlin.Unit.INSTANCE;
@@ -1764,8 +2573,22 @@ final class ClientApp implements AutoCloseable {
         return alkaline.renderer.vulkan.world.WorldRenderer.loadTextures(assets, palette.textures());
     }
 
-    private static AssetSource openVanillaAssets() {
-        Optional<Path> jar = MinecraftInstallation.locateClientJar();
+    private static AssetSource openVanillaAssets(ClientMain.LaunchOptions options, Path minecraftDirectory,
+                                                 Path alkalineDirectory) {
+        Optional<Path> jar = MinecraftInstallation.locateClientJar(minecraftDirectory);
+        if (jar.isEmpty()) {
+            jar = MinecraftInstallation.locateClientJar(MinecraftInstallation.VERSION, minecraftDirectory,
+                    alkalineDirectory);
+        }
+        if (jar.isEmpty()) {
+            try {
+                jar = VersionAssets.ensureClientJar(alkaline.version.VersionData.load(MinecraftInstallation.VERSION),
+                        minecraftDirectory, alkalineDirectory, null, null);
+            } catch (IOException | RuntimeException failure) {
+                System.err.println("Could not download Minecraft " + MinecraftInstallation.VERSION
+                        + " client jar: " + failure.getMessage());
+            }
+        }
         if (jar.isEmpty()) {
             System.err.println("No Minecraft " + MinecraftInstallation.VERSION
                     + " client jar found; set ALKALINE_MINECRAFT_JAR to use vanilla assets.");
@@ -1774,12 +2597,29 @@ final class ClientApp implements AutoCloseable {
         try {
             // The jar, with the launcher's asset objects (sounds.json and every sound) under it, as 1.8.9 reads them.
             AssetSource vanilla = new ZipAssetSource(jar.get());
-            AssetSource index = alkaline.renderer.asset.AssetIndexSource.open(MinecraftInstallation.gameDirectory());
+            AssetSource index = openLauncherAssetIndex(options, minecraftDirectory, alkalineDirectory);
             return index == null ? vanilla : AssetSource.layered(vanilla, index);
         } catch (IOException failure) {
             System.err.println("Cannot open " + jar.get() + ": " + failure.getMessage());
             return null;
         }
+    }
+
+    private static AssetSource openLauncherAssetIndex(ClientMain.LaunchOptions options, Path minecraftDirectory,
+                                                      Path alkalineDirectory) {
+        String requestedIndex = options.assetIndex();
+        List<Path> dirs = MinecraftInstallation.assetDirectories(options.assetsDirectory(), minecraftDirectory,
+                alkalineDirectory, MinecraftInstallation.VERSION);
+        for (Path dir : dirs) {
+            if (AssetIndexSource.hasIndex(dir, requestedIndex)) {
+                return AssetIndexSource.openAssetsDirectory(dir, requestedIndex);
+            }
+            if (AssetIndexSource.hasIndex(dir, AssetIndexSource.INDEX)) {
+                return AssetIndexSource.openAssetsDirectory(dir, AssetIndexSource.INDEX);
+            }
+        }
+        return VersionAssets.openAssetIndex(alkaline.version.VersionData.load(MinecraftInstallation.VERSION),
+                options.assetsDirectory(), minecraftDirectory, alkalineDirectory, null);
     }
 
     private void handleEvent(SDL_Event event) {
@@ -1792,6 +2632,9 @@ final class ClientApp implements AutoCloseable {
                 || type == SDLEvents.SDL_EVENT_WINDOW_FOCUS_GAINED || type == SDLEvents.SDL_EVENT_WINDOW_MOUSE_ENTER) {
             // Wayland cannot report a window coming back from minimized; focus or the pointer arriving says so.
             windowHidden = false;
+            if (type == SDLEvents.SDL_EVENT_WINDOW_FOCUS_GAINED) {
+                windowFocused = true;
+            }
         }
         int windowId = window.windowId();
         if (type == SDLEvents.SDL_EVENT_KEY_DOWN || type == SDLEvents.SDL_EVENT_KEY_UP) {
@@ -1805,6 +2648,7 @@ final class ClientApp implements AutoCloseable {
                 heldButtons[button] = type == SDLEvents.SDL_EVENT_MOUSE_BUTTON_DOWN;
             }
         } else if (type == SDLEvents.SDL_EVENT_WINDOW_FOCUS_LOST) {
+            windowFocused = false;
             java.util.Arrays.fill(heldKeys, false);
             java.util.Arrays.fill(heldButtons, false);
         }
@@ -1823,7 +2667,15 @@ final class ClientApp implements AutoCloseable {
             refreshDisplayRate();
         } else if (type == SDLEvents.SDL_EVENT_MOUSE_MOTION && event.motion().windowID() == windowId
                 && mouseCaptured && modern != null) {
-            modern.look(event.motion().xrel(), event.motion().yrel(), config.snapshot());
+            ConfigSnapshot settings = config.snapshot();
+            if (background instanceof ModernGameView view && view.freelooking()) {
+                float degrees = PlaySession.degreesPerCount(settings, view.magnification());
+                int invert = settings.get(ClientSettings.INVERT_MOUSE) ? -1 : 1;
+                view.freeLook(event.motion().xrel() * degrees, event.motion().yrel() * degrees * invert);
+            } else {
+                modern.look(event.motion().xrel(), event.motion().yrel(), settings,
+                        background instanceof ModernGameView view ? view.magnification() : 1f);
+            }
         } else if (type == SDLEvents.SDL_EVENT_MOUSE_MOTION && event.motion().windowID() == windowId
                 && mouseCaptured && play != null) {
             ConfigSnapshot settings = config.snapshot();
@@ -1841,8 +2693,8 @@ final class ClientApp implements AutoCloseable {
                 handlePointerEvent(event, type, windowId);
             } else if (play != null) {
                 handleGameMouse(event, type);
-            } else if (modern != null && type == SDLEvents.SDL_EVENT_MOUSE_WHEEL && event.wheel().y() != 0f) {
-                modern.select(modern.selected() + (event.wheel().y() < 0 ? 1 : -1));
+            } else if (modern != null) {
+                handleModernMouse(event, type);
             }
         } else if (type == SDLEvents.SDL_EVENT_TEXT_INPUT && event.text().windowID() == windowId && !mouseCaptured) {
             String text = event.text().textString();
@@ -1909,33 +2761,56 @@ final class ClientApp implements AutoCloseable {
                 config.set(ClientSettings.VIDEO_FULLSCREEN, next);
                 return;
             }
+            if (binding.equals(settings.get(ClientSettings.KEY_SCREENSHOT))) {
+                takeScreenshot();
+                return;
+            }
             if (musicKey(event.key().key(), binding, settings)) {
                 return;
             }
-            if (play != null && binding.equals(settings.get(ClientSettings.KEY_CLICK_GUI))
-                    && (mouseCaptured || menu.getOverlay() == alkaline.ui.menu.Overlay.CLICK_GUI)) {
+            if ((play != null || modern != null) && binding.equals(settings.get(ClientSettings.KEY_CLICK_GUI))
+                    && (mouseCaptured || menu.currentOverlay() == alkaline.ui.menu.Overlay.CLICK_GUI)) {
                 ui.post(() -> {
                     menu.toggleClickGui();
                     return kotlin.Unit.INSTANCE;
                 });
                 return;
             }
-            if (play != null && binding.equals(settings.get(ClientSettings.KEY_INVENTORY))) {
-                if (mouseCaptured) {
-                    play.openInventory();
-                    publishHud(settings);
-                    ui.post(() -> {
-                        menu.openInventory();
-                        return kotlin.Unit.INSTANCE;
-                    });
-                    return;
-                }
-                if (play.containerOpen()) {
-                    ui.post(() -> {
-                        menu.closeOverlay();
-                        return kotlin.Unit.INSTANCE;
-                    });
-                    return;
+            if (binding.equals(settings.get(ClientSettings.KEY_INVENTORY))) {
+                if (modern != null) {
+                    if (mouseCaptured) {
+                        modern.openInventory();
+                        publishHud(settings);
+                        ui.post(() -> {
+                            menu.openInventory();
+                            return kotlin.Unit.INSTANCE;
+                        });
+                        return;
+                    }
+                    if (modern.containerOpen()) {
+                        ui.post(() -> {
+                            menu.closeOverlay();
+                            return kotlin.Unit.INSTANCE;
+                        });
+                        return;
+                    }
+                } else if (play != null) {
+                    if (mouseCaptured) {
+                        play.openInventory();
+                        publishHud(settings);
+                        ui.post(() -> {
+                            menu.openInventory();
+                            return kotlin.Unit.INSTANCE;
+                        });
+                        return;
+                    }
+                    if (play.containerOpen()) {
+                        ui.post(() -> {
+                            menu.closeOverlay();
+                            return kotlin.Unit.INSTANCE;
+                        });
+                        return;
+                    }
                 }
             }
             String chatStart = binding.equals(settings.get(ClientSettings.KEY_CHAT)) ? ""
@@ -1952,11 +2827,24 @@ final class ClientApp implements AutoCloseable {
                     ClientSettings.KEY_HOTBAR_6, ClientSettings.KEY_HOTBAR_7, ClientSettings.KEY_HOTBAR_8,
                     ClientSettings.KEY_HOTBAR_9};
             if (modern != null && mouseCaptured) {
+                pressedMovementKey(binding, settings);
                 for (int slot = 0; slot < hotbar.length; slot++) {
                     if (binding.equals(settings.get(hotbar[slot]))) {
                         modern.select(slot);
                         return;
                     }
+                }
+                if (binding.equals(settings.get(ClientSettings.KEY_DROP))) {
+                    modern.dropHeld(ctrlHeld());
+                    return;
+                }
+                if (binding.equals(settings.get(ClientSettings.KEY_SWAP_HANDS))) {
+                    modern.swapOffhand();
+                    return;
+                }
+                if (binding.equals(settings.get(ClientSettings.KEY_PICK_BLOCK))) {
+                    modern.pickItem(ctrlHeld());
+                    return;
                 }
             }
             if (play != null && mouseCaptured && plugins.getListensForKeys()) {
@@ -1977,6 +2865,36 @@ final class ClientApp implements AutoCloseable {
                         play.select(slot);
                         return;
                     }
+                }
+            }
+            if (modern != null && modern.containerOpen() && modern.hoveredSlot() >= 0) {
+                int containerId = Math.max(0, modern.session().inventory().openId());
+                int hovered = modern.hoveredSlot();
+                for (int slot = 0; slot < hotbar.length; slot++) {
+                    if (binding.equals(settings.get(hotbar[slot]))) {
+                        modern.clickContainer(containerId, hovered, slot,
+                                alkaline.protocol.modern.ModernSession.ClickType.SWAP);
+                        publishHud(settings);
+                        return;
+                    }
+                }
+                if (binding.equals(settings.get(ClientSettings.KEY_SWAP_HANDS))) {
+                    modern.clickContainer(containerId, hovered, 40,
+                            alkaline.protocol.modern.ModernSession.ClickType.SWAP);
+                    publishHud(settings);
+                    return;
+                }
+                if (binding.equals(settings.get(ClientSettings.KEY_DROP))) {
+                    modern.clickContainer(containerId, hovered, ctrlHeld() ? 1 : 0,
+                            alkaline.protocol.modern.ModernSession.ClickType.THROW);
+                    publishHud(settings);
+                    return;
+                }
+                if (binding.equals(settings.get(ClientSettings.KEY_PICK_BLOCK))) {
+                    modern.clickContainer(containerId, hovered, 2,
+                            alkaline.protocol.modern.ModernSession.ClickType.CLONE);
+                    publishHud(settings);
+                    return;
                 }
             }
             if (play != null && play.containerOpen()) {
@@ -2027,7 +2945,7 @@ final class ClientApp implements AutoCloseable {
     }
 
     private boolean chatOpen() {
-        return menu.getOverlay() == alkaline.ui.menu.Overlay.CHAT;
+        return menu.currentOverlay() == alkaline.ui.menu.Overlay.CHAT;
     }
 
     /**
@@ -2035,14 +2953,26 @@ final class ClientApp implements AutoCloseable {
      * module's toggles.
      */
     private void pressedMovementKey(String binding, ConfigSnapshot settings) {
-        if (binding.equals(settings.get(ClientSettings.KEY_PERSPECTIVE)) && background instanceof GameView view) {
-            view.cyclePerspective();
+        if (binding.equals(settings.get(ClientSettings.KEY_PERSPECTIVE))) {
+            if (background instanceof GameView view) {
+                view.cyclePerspective();
+            } else if (background instanceof ModernGameView view) {
+                view.cyclePerspective();
+            }
         }
         if (binding.equals(settings.get(ClientSettings.KEY_SPRINT))) {
-            play.sprintPressed();
+            if (play != null) {
+                play.sprintPressed();
+            } else if (modern != null) {
+                modern.sprintPressed();
+            }
         }
         if (binding.equals(settings.get(ClientSettings.KEY_SNEAK))) {
-            play.sneakPressed();
+            if (play != null) {
+                play.sneakPressed();
+            } else if (modern != null) {
+                modern.sneakPressed();
+            }
         }
     }
 
@@ -2093,6 +3023,43 @@ final class ClientApp implements AutoCloseable {
         }
     }
 
+    /** Mouse input for 26.3+: attack/dig, use/place/interact, pick block, and hotbar wheel. */
+    private void handleModernMouse(SDL_Event event, int type) {
+        ConfigSnapshot settings = config.snapshot();
+        if (type == SDLEvents.SDL_EVENT_MOUSE_WHEEL) {
+            float delta = event.wheel().y();
+            if (delta != 0f) {
+                modern.select(modern.selected() + (delta < 0 ? 1 : -1));
+            }
+            return;
+        }
+        if (type != SDLEvents.SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            return;
+        }
+        int button = Byte.toUnsignedInt(event.button().button());
+        long now = System.currentTimeMillis();
+        String name = switch (button) {
+            case SDLMouse.SDL_BUTTON_LEFT -> "mouse:left";
+            case SDLMouse.SDL_BUTTON_RIGHT -> "mouse:right";
+            case SDLMouse.SDL_BUTTON_MIDDLE -> "mouse:middle";
+            case SDLMouse.SDL_BUTTON_X1 -> "mouse:x1";
+            default -> "mouse:x2";
+        };
+        pressedMovementKey(name, settings);
+        String attack = settings.get(ClientSettings.KEY_ATTACK);
+        String use = settings.get(ClientSettings.KEY_USE);
+        String pick = settings.get(ClientSettings.KEY_PICK_BLOCK);
+        if (attack.startsWith("mouse:") && PlaySession.mouseButton(attack) == button) {
+            leftClicks.addLast(now);
+            modern.attack();
+        } else if (use.startsWith("mouse:") && PlaySession.mouseButton(use) == button) {
+            rightClicks.addLast(now);
+            modern.use();
+        } else if (pick.startsWith("mouse:") && PlaySession.mouseButton(pick) == button) {
+            modern.pickItem(ctrlHeld());
+        }
+    }
+
     /** Text input (and the IME) runs only while the interface has the keyboard. */
     private void textInput(boolean enabled) {
         if (enabled != textInput) {
@@ -2135,9 +3102,9 @@ final class ClientApp implements AutoCloseable {
                         type == SDLEvents.SDL_EVENT_MOUSE_BUTTON_DOWN);
             }
         } else if (type == SDLEvents.SDL_EVENT_MOUSE_WHEEL && event.wheel().windowID() == windowId) {
-            // SDL wheel +y scrolls up; Compose expects positive deltas to scroll content down.
+            // SDL wheel +y scrolls up (~1 unit per notch); scale to match Compose desktop scroll expectations.
             ui.scroll(event.wheel().mouse_x() * pixelScaleX(), event.wheel().mouse_y() * pixelScaleY(),
-                    -event.wheel().x(), -event.wheel().y());
+                    -event.wheel().x() * 2.0f, -event.wheel().y() * 2.0f);
         }
     }
 
@@ -2308,6 +3275,48 @@ final class ClientApp implements AutoCloseable {
         return scaleY;
     }
 
+    private void takeScreenshot() {
+        if (!renderer.captureNextFrame(this::saveUserScreenshot)) {
+            ui.post(() -> {
+                menu.showNotification("Screenshot unavailable", "Screen readback is unavailable on this GPU.",
+                        alkaline.ui.hud.Notification.Kind.WARNING, null);
+                return kotlin.Unit.INSTANCE;
+            });
+        }
+    }
+
+    private void saveUserScreenshot(RgbaImage image) {
+        Path folder = minecraftDirectory.resolve("screenshots");
+        String timestamp = java.time.LocalDateTime.now()
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ss"));
+        Thread.ofVirtual().name("alkaline-screenshot").start(() -> {
+            Path target = folder.resolve(timestamp + ".png");
+            int suffix = 1;
+            while (Files.exists(target)) {
+                target = folder.resolve(timestamp + "_" + suffix + ".png");
+                suffix++;
+            }
+            Path saved = target;
+            try {
+                writePng(image, saved);
+                String name = saved.getFileName().toString();
+                System.out.println("[screenshot] Saved " + saved);
+                ui.post(() -> {
+                    menu.showNotification("Screenshot saved", name, alkaline.ui.hud.Notification.Kind.SUCCESS, null);
+                    return kotlin.Unit.INSTANCE;
+                });
+            } catch (IOException failure) {
+                String message = failure.getMessage();
+                System.err.println("Screenshot failed: " + message);
+                ui.post(() -> {
+                    menu.showNotification("Screenshot failed", message == null ? "Write error" : message,
+                            alkaline.ui.hud.Notification.Kind.WARNING, null);
+                    return kotlin.Unit.INSTANCE;
+                });
+            }
+        });
+    }
+
     private void saveScreenshotAndExit(RgbaImage image) {
         try {
             writePng(image, options.screenshot());
@@ -2380,6 +3389,16 @@ final class ClientApp implements AutoCloseable {
                             : 100.0 * compositor.blurredPixels() / refreshes / Math.max(1, compositor.fullBlurPixels()));
             if (background instanceof OverworldBackground overworld) {
                 System.out.println(overworld.describe());
+            } else if (background instanceof GameView view) {
+                String geom = view.geometryStats();
+                if (geom != null) {
+                    System.out.println(geom);
+                }
+            } else if (background instanceof ModernGameView view) {
+                String geom = view.geometryStats();
+                if (geom != null) {
+                    System.out.println(geom);
+                }
             }
         }
         if (hudGlint != null) {
@@ -2398,10 +3417,21 @@ final class ClientApp implements AutoCloseable {
         } catch (IOException failure) {
             System.err.println("Saving the profile failed: " + failure.getMessage());
         }
+        if (modern != null) {
+            modern.close();
+            modern = null;
+        }
         if (background != null) {
             background.close();
             background = null;
         }
+        if (menuBackground != null) {
+            menuBackground.close();
+            menuBackground = null;
+        }
+        closeModernAssets(modernAssets, modernVanillaAssets);
+        modernAssets = null;
+        modernVanillaAssets = null;
         try {
             AssetSource opened = assets != null ? assets : assetLoad.getNow(null);
             if (opened != null) {

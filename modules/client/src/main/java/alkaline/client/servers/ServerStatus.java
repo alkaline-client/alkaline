@@ -20,9 +20,9 @@ public record ServerStatus(boolean online, String error, long latencyMillis, Str
         return new ServerStatus(false, error, -1, "", -1, 0, 0, "", null, List.of());
     }
 
-    /** True when the server reports the same protocol as this client, so a join would be accepted. */
+    /** True when the server speaks a supported protocol (1.8.9 or any registered modern release). */
     public boolean compatible() {
-        return online && protocol == CLIENT_PROTOCOL;
+        return online && (protocol == CLIENT_PROTOCOL || VersionData.release(Family.MODERN, protocol) != null);
     }
 
     /**

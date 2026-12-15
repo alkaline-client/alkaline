@@ -8,7 +8,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Or
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer FrameTable { uint values[]; };
 layout(push_constant) uniform Scene {
     mat4 viewProjection;  // camera-relative: rotation and projection only
-    vec4 fogColor;        // rgb: linear fog color; w: fog start in blocks
+    vec4 fogColor;        // rgb: sRGB fog color; w: fog start in blocks
     vec4 params;          // x: fog end in blocks; y: 1 when fog is enabled; z: exponential fog density, or 0
     Origins origins;      // per draw (instance index): section minimum corner relative to the camera
     FrameTable table;
@@ -22,13 +22,12 @@ vec3 linearToSrgb(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
 }
 
-// Vanilla's fixed-function fog blends the gamma-encoded color toward the fog color. Blending linear values instead
-// lets a bright surface (lava, a torch-lit wall) shine through dark fog, two or three times too bright in the Nether.
+// Vanilla's fixed-function fog blends the gamma-encoded color toward the sRGB fog color.
 vec3 fogMix(vec3 linear, float fog) {
     if (fog <= 0.0) {
         return linear;
     }
-    return srgbToLinear(mix(linearToSrgb(linear), linearToSrgb(pc.fogColor.rgb), fog));
+    return srgbToLinear(mix(linearToSrgb(linear), pc.fogColor.rgb, fog));
 }
 
 // Vanilla's 16x16 lightmap (x: block light, y: sky light), gamma-encoded, computed on the CPU when its inputs change

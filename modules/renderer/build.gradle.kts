@@ -19,6 +19,7 @@ val jmhSourceSet = sourceSets.create("jmh") {
 
 dependencies {
     api(project(":modules:platform"))
+    api(project(":modules:version"))
     implementation(project(":modules:config"))
     implementation(libs.lwjgl)
     implementation(libs.fastutil.core)
@@ -26,7 +27,6 @@ dependencies {
     implementation(libs.lwjgl.vulkan)
     api(libs.compose.material3)
 
-    testImplementation(project(":modules:version"))
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)

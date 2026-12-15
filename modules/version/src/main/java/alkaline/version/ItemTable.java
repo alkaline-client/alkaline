@@ -52,6 +52,14 @@ public final class ItemTable {
     public record UseCooldown(float seconds, String group) {
     }
 
+    /** One {@code tool} component rule: either a block {@code tag} or direct {@code blocks} list, with optional speed/drop override. */
+    public record ToolRule(String tag, List<String> blocks, Float speed, Boolean correctForDrops) {
+    }
+
+    /** {@code tool}: default mining speed plus ordered matching rules. */
+    public record Tool(float defaultMiningSpeed, List<ToolRule> rules) {
+    }
+
     /**
      * One item's facts. Component fields are null where the item lacks the component; {@code useAnimation} is
      * {@code none} and {@code useDuration} 0 for an item that cannot be used, -1 where the user decides it.
@@ -60,7 +68,7 @@ public final class ItemTable {
                         Weapon weapon, BlocksAttacks blocksAttacks, PiercingWeapon piercingWeapon,
                         KineticWeapon kineticWeapon, AttackRange attackRange, Swing attackAnimation,
                         Swing interactAnimation, float minimumAttackCharge, UseCooldown useCooldown, boolean glider,
-                        String equipSlot) {
+                        String equipSlot, Tool tool, int maxDamage) {
         /** Sum of the {@code add_value} modifiers to {@code attribute} for the main hand. */
         public double mainHandAddition(String attribute) {
             double sum = 0.0;
@@ -77,7 +85,7 @@ public final class ItemTable {
 
     /** A release without item data (the legacy family): no item has facts, and swings are {@code none}. */
     private static final ItemTable EMPTY = new ItemTable(new Facts[0], new Facts(List.of(), "none", 0, null, null,
-            null, null, null, null, new Swing("none", 0), new Swing("none", 0), 0.0F, null, false, null));
+            null, null, null, null, new Swing("none", 0), new Swing("none", 0), 0.0F, null, false, null, null, 0));
 
     private final Facts[] facts;
     private final Facts none;
@@ -96,7 +104,7 @@ public final class ItemTable {
         Map<String, Object> items = Bundle.object(tree, "items");
         Swing defaultSwing = swing(items.get("defaultSwing"));
         Facts none = new Facts(List.of(), "none", 0, null, null, null, null, null, null, defaultSwing, defaultSwing,
-                0.0F, null, false, null);
+                0.0F, null, false, null, null, 0);
         Facts[] facts = new Facts[itemRegistry.size()];
         java.util.Arrays.fill(facts, none);
         for (Map.Entry<String, Object> entry : Bundle.object(items.get("entries"), "items.entries").entrySet()) {
@@ -155,7 +163,36 @@ public final class ItemTable {
                 cooldown == null ? null : new UseCooldown((float) number(cooldown, "seconds"),
                         cooldown.get("group") instanceof String group ? group : null),
                 Boolean.TRUE.equals(entry.get("glider")),
-                entry.get("equipSlot") instanceof String slot ? slot : null);
+                entry.get("equipSlot") instanceof String slot ? slot : null,
+                tool(optional(entry, "tool")),
+                Bundle.integer(entry, "maxDamage", 0));
+    }
+
+    private static Tool tool(Map<String, Object> tool) {
+        if (tool == null) {
+            return null;
+        }
+        List<ToolRule> rules = new ArrayList<>();
+        if (tool.get("rules") instanceof List<?> list) {
+            for (Object raw : list) {
+                Map<String, Object> r = Bundle.object(raw, "tool rule");
+                String tag = r.get("tag") instanceof String t ? t : null;
+                List<String> blocks = List.of();
+                if (r.get("blocks") instanceof List<?> blockList) {
+                    List<String> names = new ArrayList<>(blockList.size());
+                    for (Object b : blockList) {
+                        if (b instanceof String name) {
+                            names.add(name);
+                        }
+                    }
+                    blocks = List.copyOf(names);
+                }
+                Float speed = r.containsKey("speed") ? (float) number(r, "speed") : null;
+                Boolean correct = r.get("correctForDrops") instanceof Boolean b ? b : null;
+                rules.add(new ToolRule(tag, blocks, speed, correct));
+            }
+        }
+        return new Tool((float) number(tool, "defaultMiningSpeed"), List.copyOf(rules));
     }
 
     private static Condition condition(Map<String, Object> kinetic, String key) {

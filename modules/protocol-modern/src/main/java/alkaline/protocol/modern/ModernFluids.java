@@ -35,6 +35,8 @@ final class ModernFluids {
         kind = new byte[count];
         amount = new byte[count];
         source = new boolean[count];
+        int waterBlock = block("water");
+        int lavaBlock = block("lava");
         for (int state = 0; state < count; state++) {
             String fluid = states.fluid(state);
             if (fluid == null) {
@@ -42,7 +44,13 @@ final class ModernFluids {
             }
             kind[state] = (byte) (fluid.endsWith("water") ? WATER : fluid.endsWith("lava") ? LAVA : NONE);
             amount[state] = (byte) states.fluidAmount(state);
-            source[state] = fluid.equals("water") || fluid.equals("lava");
+            int blockId = blocks.blockOfState(state);
+            if (blockId == waterBlock || blockId == lavaBlock) {
+                // 26.4 merged flowing_water/flowing_lava into water/lava with FlowingFluid.SOURCE; level == 0 is source.
+                source[state] = blocks.value(state, "level") == 0;
+            } else {
+                source[state] = fluid.equals("water") || fluid.equals("lava");
+            }
         }
         ice = block("ice");
         frostedIce = block("frosted_ice");

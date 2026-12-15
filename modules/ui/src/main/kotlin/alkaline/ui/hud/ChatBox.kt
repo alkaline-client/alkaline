@@ -1,12 +1,10 @@
 package alkaline.ui.hud
 
-import alkaline.ui.menu.Tooltip
-import androidx.compose.animation.core.Animatable
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.runtime.key
+import alkaline.renderer.vulkan.ui.LocalGlassFade
+import alkaline.ui.foundation.Tooltip
+import alkaline.ui.foundation.rememberCombinedGlassFade
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -27,13 +26,17 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -107,7 +111,7 @@ private class ChatHover {
  * asks before it opens.
  */
 @Composable
-internal fun ChatBox(frame: HudFrame, chat: ChatInput) {
+internal fun ChatBox(slice: HudChatSlice, chat: ChatInput) {
     val density = LocalDensity.current
     val style = MaterialTheme.typography.bodyMedium.copy(shadow = TextShadow, color = Color.White)
     // One message row: the text's line and the gap to the next row.
@@ -121,34 +125,40 @@ internal fun ChatBox(frame: HudFrame, chat: ChatInput) {
         onDispose { chat.scroller = null }
     }
     // Items are keyed by arrival, so a reader scrolled up stays on what they read; at the bottom, follow new lines.
-    LaunchedEffect(frame.chat.firstOrNull()?.serial) {
+    LaunchedEffect(slice.chat.firstOrNull()?.serial) {
         if (scrollback.firstVisibleItemIndex <= 1) scrollback.scrollToItem(0)
     }
     // Only the surface fades in; the lines stay where the closed chat showed them, so the chat reads as opening.
     val appear = remember { Animatable(0f) }
-    LaunchedEffect(Unit) { appear.animateTo(1f, tween(140, easing = FastOutSlowInEasing)) }
+    val appearSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    LaunchedEffect(Unit) { appear.animateTo(1f, appearSpec) }
+    val appearFade = remember(appear) { derivedStateOf { appear.value } }
     val hover = remember { ChatHover() }
     var origin by remember { mutableStateOf(Offset.Zero) }
     Box(
         Modifier.width(ChatWidth).onGloballyPositioned { origin = it.positionInRoot() },
     ) {
-        Column(
-            Modifier.fillMaxWidth().hudGlass(16.dp, appear.value).clip(ChatShape)
-                .background(ChatScrim.copy(alpha = ChatScrim.alpha * (0.8f + 0.2f * appear.value)))
-                .padding(vertical = 8.dp),
-        ) {
-            if (frame.chat.isNotEmpty()) {
-                LazyColumn(
-                    Modifier.fillMaxWidth().heightIn(max = row * chat.visibleLines),
-                    state = scrollback,
-                    reverseLayout = true,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                ) {
-                    items(frame.chat, key = { it.serial }) { line -> ChatMessage(line, style, chat, hover) }
+        CompositionLocalProvider(LocalGlassFade provides rememberCombinedGlassFade(appearFade)) {
+            Column(
+                Modifier.fillMaxWidth().hudGlass(16.dp).clip(ChatShape)
+                    .drawBehind {
+                        drawRect(ChatScrim.copy(alpha = ChatScrim.alpha * (0.8f + 0.2f * appear.value)))
+                    }
+                    .padding(vertical = 8.dp),
+            ) {
+                if (slice.chat.isNotEmpty()) {
+                    LazyColumn(
+                        Modifier.fillMaxWidth().heightIn(max = row * chat.visibleLines),
+                        state = scrollback,
+                        reverseLayout = true,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                    ) {
+                        items(slice.chat, key = { it.serial }) { line -> ChatMessage(line, style, chat, hover) }
+                    }
                 }
+                if (chat.suggestions.isNotEmpty()) Suggestions(chat)
+                if (chat.pendingUrl != null) LinkPrompt(chat) else ChatField(chat, style)
             }
-            if (chat.suggestions.isNotEmpty()) Suggestions(chat)
-            if (chat.pendingUrl != null) LinkPrompt(chat) else ChatField(chat, style)
         }
         val shown = hover.action?.hover
         if (shown != null) {
@@ -174,22 +184,24 @@ internal fun ChatBox(frame: HudFrame, chat: ChatInput) {
  * The surface follows its newest line's fade and resizes smoothly as lines arrive and leave; a new line rises into
  * place. [tick] is null in the HUD editor, where nothing fades.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun RecentChat(visible: List<HudChat>, tick: Long?, fadeTicks: Long) {
     // GuiNewChat fades a line over its last second.
     fun alphaOf(line: HudChat) = if (tick == null) 1f else ((fadeTicks - (tick - line.ageTicks)) / 20f).coerceIn(0f, 1f)
     val surface = visible.maxOf(::alphaOf)
     val style = MaterialTheme.typography.bodyMedium.copy(shadow = TextShadow, color = Color.White)
+    val riseSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     Column(
         Modifier.widthIn(max = ChatWidth).hudGlass(16.dp, surface).clip(ChatShape)
             .background(ChatScrim.copy(alpha = ChatScrim.alpha * 0.8f * surface))
-            .animateContentSize(tween(180, easing = FastOutSlowInEasing))
+            .animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec())
             .padding(ChatPadding),
     ) {
         for (line in visible.asReversed()) {
             key(line.serial) {
                 val rise = remember { Animatable(if (tick == null) 1f else 0f) }
-                LaunchedEffect(Unit) { rise.animateTo(1f, tween(220, easing = FastOutSlowInEasing)) }
+                LaunchedEffect(Unit) { rise.animateTo(1f, riseSpec) }
                 ChatLineText(
                     line, style,
                     Modifier.padding(vertical = 1.dp).graphicsLayer {
@@ -295,13 +307,14 @@ private fun Suggestions(chat: ChatInput) {
     LaunchedEffect(chat.suggestion) {
         if (chat.suggestion >= 0) row.animateScrollToItem(chat.suggestion)
     }
+    val uniqueSuggestions = remember(chat.suggestions) { chat.suggestions.distinct() }
     LazyRow(
         Modifier.fillMaxWidth(),
         state = row,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        itemsIndexed(chat.suggestions) { index, candidate ->
+        itemsIndexed(uniqueSuggestions, key = { _, candidate -> candidate }) { index, candidate ->
             val selected = index == chat.suggestion
             Text(
                 candidate,

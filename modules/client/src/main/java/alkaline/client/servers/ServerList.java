@@ -16,8 +16,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The player's saved servers, persisted as Alkaline JSON. On first use the list is seeded from vanilla's
@@ -37,8 +38,15 @@ public final class ServerList implements AutoCloseable {
 
     private final Path file;
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final ExecutorService writer = Executors.newSingleThreadExecutor(
-            Thread.ofPlatform().name("alkaline-server-list").daemon().factory());
+    private final ThreadPoolExecutor writer = createWriter();
+
+    private static ThreadPoolExecutor createWriter() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1, 1, 10L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                Thread.ofPlatform().name("alkaline-server-list").daemon().factory());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
     private volatile List<ServerEntry> servers;
 
     /**

@@ -90,8 +90,77 @@ public final class ModernSession implements AutoCloseable {
     public record BlockChanged(int x, int y, int z, int state) implements Event {
     }
 
-    /** Game time in ticks. */
-    public record Time(long gameTime) implements Event {
+    /** One world clock's synced state (26.3 {@code ClockNetworkState}): total ticks, partial tick and rate. */
+    public record ClockState(long totalTicks, float partialTick, float rate) {
+    }
+
+    /** Game time in ticks and any synced world clocks (by {@code world_clock} registry id). */
+    public record Time(long gameTime, Map<Integer, ClockState> clocks) implements Event {
+    }
+
+    /** Block Changed Ack: server acknowledged predicted block actions up through {@code sequence}. */
+    public record BlockChangedAck(int sequence) implements Event {
+    }
+
+    /** Block Destruction: {@code breakerId} broke block at (x, y, z) to stage 0..9 (outside 0..9 clears it). */
+    public record BlockDestruction(int breakerId, int x, int y, int z, int stage) implements Event {
+    }
+
+    /** Set Passengers: entities riding {@code vehicleId}. */
+    public record Passengers(int vehicleId, int[] passengerIds) implements Event {
+    }
+
+    /** Set Entity Link: {@code sourceId} leashed to {@code destId} (0 unlinks). */
+    public record EntityLink(int sourceId, int destId) implements Event {
+    }
+
+    /** Take Item Entity: {@code collectorId} picked up {@code amount} of {@code itemId}. */
+    public record TakeItem(int itemId, int collectorId, int amount) implements Event {
+    }
+
+    /** Open Sign Editor: open the sign at (x, y, z) on its front or back side. */
+    public record OpenSignEditor(int x, int y, int z, boolean front) implements Event {
+    }
+
+    /** Player Combat Kill: the player died with {@code message}. */
+    public record CombatKill(int playerId, Nbt message) implements Event {
+    }
+
+    /** Player Look At: face a world point (or an entity's feet/eyes when {@code entityId >= 0}). */
+    public record LookAt(boolean fromEyes, double x, double y, double z, int entityId, boolean toEyes)
+            implements Event {
+    }
+
+    /** Set Camera: spectate {@code entityId}. */
+    public record Camera(int entityId) implements Event {
+    }
+
+    /** One command/chat completion entry. */
+    public record Suggestion(String text, Nbt tooltip) {
+    }
+
+    /** Command Suggestions: completions for request {@code id} replacing {@code [start, start + length)}. */
+    public record CommandSuggestions(int id, int start, int length, java.util.List<Suggestion> suggestions)
+            implements Event {
+    }
+
+    /** One map decoration marker (26.3 {@code MapDecoration}). */
+    public record MapDecoration(int type, byte x, byte y, byte rotation, Nbt name) {
+    }
+
+    /** A rectangular map pixel update (26.3 {@code MapPatch}). */
+    public record MapPatch(int startX, int startY, int width, int height, byte[] colors) {
+    }
+
+    /** Map Item Data (26.3 {@code ClientboundMapItemDataPacket}). */
+    public record MapData(int mapId, byte scale, boolean locked, java.util.List<MapDecoration> decorations,
+                          MapPatch patch) implements Event {
+    }
+
+    /** Explode visual/audio payload (26.3 {@code ClientboundExplodePacket}); knockback also emits {@link Knockback}. */
+    public record Exploded(double x, double y, double z, float radius, int blockCount,
+                           String particle, ModernEffects.ParticleOptions particleOptions,
+                           String sound, float soundRange, boolean playSound) implements Event {
     }
 
     /** The server ran configuration again (a proxy switching servers); a new JoinGame follows. */
@@ -345,6 +414,38 @@ public final class ModernSession implements AutoCloseable {
     public record SharedFlags(int flags) implements Event {
     }
 
+    /** The local player's living entity flags (Set Entity Data index 8): 1 using item, 2 off hand, 4 riptide. */
+    public record LivingFlags(int flags) implements Event {
+    }
+
+    /** The local player's frozen tick count (Set Entity Data index 7). */
+    public record TicksFrozen(int ticks) implements Event {
+    }
+
+    /** The local player's air supply in ticks (Set Entity Data index 1). */
+    public record AirSupply(int air) implements Event {
+    }
+
+    /** The local player's absorption hearts (Set Entity Data index 17). */
+    public record Absorption(float absorption) implements Event {
+    }
+
+    /** Resource Pack Pop: remove one server pack by id, or all when {@code id} is null. */
+    public record ResourcePackPop(UUID id) implements Event {
+    }
+
+    /** Merchant Offers arrived for the open villager container (stored in {@link #inventory()}). */
+    public record MerchantOffers(int containerId) implements Event {
+    }
+
+    /** Mount Screen Open: horse/llama/donkey inventory opened (stored in {@link #inventory()}). */
+    public record MountScreenOpened(int containerId, int columns, int entityId) implements Event {
+    }
+
+    /** Server-initiated transfer to another server, carrying stored cookies for it. */
+    public record Transfer(String host, int port, Map<String, byte[]> cookies) implements Event {
+    }
+
     /**
      * The world border changed; hand to {@link ModernWorldBorder}. Initialize: center, sizes and lerp ticks;
      * a center or size change leaves the other fields NaN, and {@code lerpTicks} is 0 for an immediate size.
@@ -361,6 +462,18 @@ public final class ModernSession implements AutoCloseable {
                 border.lerpSizeBetween(oldSize, newSize, lerpTicks);
             } else {
                 border.setSize(newSize);
+            }
+        }
+    }
+
+    /** Border warning distance or delay changed. */
+    public record BorderWarning(int blocks, int seconds) implements Event {
+        public void applyTo(ModernWorldBorder border) {
+            if (blocks >= 0) {
+                border.setWarningBlocks(blocks);
+            }
+            if (seconds >= 0) {
+                border.setWarningTime(seconds);
             }
         }
     }
@@ -384,6 +497,10 @@ public final class ModernSession implements AutoCloseable {
     private record Ping(int id) implements Event {
     }
 
+    /** Events framed between two {@code bundle_delimiter} packets, drained atomically without interruption. */
+    private record Bundled(java.util.List<Event> events) implements Event {
+    }
+
     /** A packet this release's port cannot decode yet (a component without a reader); it was skipped. */
     public record Unreadable(String packet, String reason) implements Event {
     }
@@ -402,6 +519,7 @@ public final class ModernSession implements AutoCloseable {
     private final ModernWorld world;
     private long pongs;
     private final ModernInventory inventory = new ModernInventory();
+    private int carriedSlot;
     private final ModernEntities entities;
     private final ItemCodec items;
     private final ModernEffects effects;
@@ -418,6 +536,8 @@ public final class ModernSession implements AutoCloseable {
     private volatile boolean playing;
     private ChunkDecoder decoder;
     private Thread reader;
+    /** Open {@code bundle_delimiter} accumulator on the reader thread; null outside a bundle. */
+    private java.util.List<Event> bundle;
     // Chunk batch pacing (26.3 ChunkBatchSizeCalculator); reader thread only.
     private double nanosPerChunk = 2_000_000.0;
     private int oldSamples = 1;
@@ -450,11 +570,27 @@ public final class ModernSession implements AutoCloseable {
     public static ModernSession connect(VersionData version, String host, int port, String hostAsTyped,
                                         String username, UUID profileId, Login.SessionJoin session,
                                         ServerPolicy policy, ClientOptions options) throws IOException {
+        return connect(version, host, port, hostAsTyped, username, profileId, session, policy, options, Map.of());
+    }
+
+    public static ModernSession connect(VersionData version, String host, int port, String hostAsTyped,
+                                        String username, UUID profileId, Login.SessionJoin session,
+                                        ServerPolicy policy, ClientOptions options,
+                                        Map<String, byte[]> initialCookies) throws IOException {
         if (version.family() != Family.MODERN) {
             throw new IllegalArgumentException(version.id() + " is not a modern-family release.");
         }
         Connection connection = Connection.open(host, port, 10_000);
         ModernSession result = new ModernSession(connection, version, policy, options);
+        if (initialCookies != null && !initialCookies.isEmpty()) {
+            synchronized (result.cookies) {
+                for (Map.Entry<String, byte[]> entry : initialCookies.entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null) {
+                        result.cookies.put(entry.getKey(), entry.getValue().clone());
+                    }
+                }
+            }
+        }
         try {
             connection.readTimeout(READ_TIMEOUT_MILLIS);
             result.profile = ModernLogin.login(connection, result.ids, version.protocol(), hostAsTyped, port,
@@ -521,6 +657,11 @@ public final class ModernSession implements AutoCloseable {
         return pongs;
     }
 
+    /** The local player's entity id from Login, or {@link Integer#MIN_VALUE} before Login. */
+    public int playerEntityId() {
+        return playerEntityId;
+    }
+
     public boolean isClosed() {
         return connection.isClosed();
     }
@@ -534,32 +675,42 @@ public final class ModernSession implements AutoCloseable {
      */
     public void drainEvents(Consumer<Event> sink) {
         for (Event event; (event = events.poll()) != null; ) {
-            if (event instanceof WorldChange change) {
-                try {
-                    change.change().apply();
-                } catch (IOException | RuntimeException failure) {
-                    sink.accept(new Unreadable("world change", String.valueOf(failure.getMessage())));
-                }
-                continue;
-            }
-            if (event instanceof BlockEntityUpdate(ChunkColumn.BlockEntity update)) {
-                if (world.updateBlockEntity(update)) {
-                    sink.accept(new BlockEntityChanged(update.x(), update.y(), update.z(),
-                            blockEntityTypes.name(update.type())));
-                }
-                continue;
-            }
-            if (event instanceof Ping ping) {
-                try {
-                    sendPlay(ids.playPong, new PacketBuffer().writeInt(ping.id()));
-                    pongs++;
-                } catch (IOException failure) {
-                    // the reader thread reports the lost connection as Disconnected
-                }
-                continue;
-            }
-            sink.accept(event);
+            drainOne(event, sink);
         }
+    }
+
+    private void drainOne(Event event, Consumer<Event> sink) {
+        if (event instanceof Bundled(java.util.List<Event> inner)) {
+            for (Event item : inner) {
+                drainOne(item, sink);
+            }
+            return;
+        }
+        if (event instanceof WorldChange change) {
+            try {
+                change.change().apply();
+            } catch (IOException | RuntimeException failure) {
+                sink.accept(new Unreadable("world change", String.valueOf(failure.getMessage())));
+            }
+            return;
+        }
+        if (event instanceof BlockEntityUpdate(ChunkColumn.BlockEntity update)) {
+            if (world.updateBlockEntity(update)) {
+                sink.accept(new BlockEntityChanged(update.x(), update.y(), update.z(),
+                        blockEntityTypes.name(update.type())));
+            }
+            return;
+        }
+        if (event instanceof Ping ping) {
+            try {
+                sendPlay(ids.playPong, new PacketBuffer().writeInt(ping.id()));
+                pongs++;
+            } catch (IOException failure) {
+                // the reader thread reports the lost connection as Disconnected
+            }
+            return;
+        }
+        sink.accept(event);
     }
 
     // ---- serverbound ------------------------------------------------------------------------------------
@@ -627,6 +778,43 @@ public final class ModernSession implements AutoCloseable {
      */
     public void sendMovement(ModernMovement movement) throws IOException {
         movementSync.send(movement);
+    }
+
+    /**
+     * Reports a tick's movement while riding a vehicle (26.3/26.4 {@code LocalPlayer.sendChanges} passenger branch).
+     * Game thread only.
+     */
+    public void sendRidingMovement(ModernMovement movement, boolean authoritativeVehicle, double vehicleX,
+                                   double vehicleY, double vehicleZ, float vehicleYaw, float vehiclePitch,
+                                   boolean vehicleOnGround) throws IOException {
+        movementSync.sendRiding(movement, authoritativeVehicle, vehicleX, vehicleY, vehicleZ, vehicleYaw, vehiclePitch,
+                vehicleOnGround);
+    }
+
+    /** Resets movement-sync state on JoinGame, Respawn or Reconfigured. Game thread only. */
+    public void resetMovementSync(boolean keepEntityData) {
+        movementSync.reset(keepEntityData);
+    }
+
+    /** Resets the tracked server-side carried hotbar slot on JoinGame or Reconfigured. Game thread only. */
+    public void resetCarriedSlot() {
+        carriedSlot = 0;
+    }
+
+    /** Move Vehicle (26.3/26.4 {@code ServerboundMoveVehiclePacket}: {@code PositionAndRotation} + {@code onGround}). */
+    public void sendMoveVehicle(double x, double y, double z, float yaw, float pitch, boolean onGround)
+            throws IOException {
+        if (ids.playMoveVehicle >= 0) {
+            sendPlay(ids.playMoveVehicle, new PacketBuffer().writeDouble(x).writeDouble(y).writeDouble(z)
+                    .writeFloat(yaw).writeFloat(pitch).writeBoolean(onGround));
+        }
+    }
+
+    /** Paddle Boat (26.3/26.4 {@code ServerboundPaddleBoatPacket}). */
+    public void sendPaddleBoat(boolean left, boolean right) throws IOException {
+        if (ids.playPaddleBoat >= 0) {
+            sendPlay(ids.playPaddleBoat, new PacketBuffer().writeBoolean(left).writeBoolean(right));
+        }
     }
 
     /** Client Tick End: sent once at the end of every client tick, after that tick's movement. */
@@ -698,20 +886,181 @@ public final class ModernSession implements AutoCloseable {
         inventory.close(containerId);
     }
 
-    /** Selects a hotbar slot, 0..8. */
-    public void selectHotbar(int slot) throws IOException {
-        inventory.setHeldSlot(slot);
-        sendPlay(ids.playSetCarriedItem, new PacketBuffer().writeShort(slot));
+    /**
+     * Sends {@code SetCarriedItem} only if the selected hotbar slot differs from the last slot sent
+     * (26.3/26.4 {@code MultiPlayerGameMode.ensureHasSentCarriedItem}). Avoids duplicate slot packets.
+     */
+    public void ensureCarriedItemSent() throws IOException {
+        int slot = inventory.heldSlot();
+        if (slot != carriedSlot) {
+            carriedSlot = slot;
+            sendPlay(ids.playSetCarriedItem, new PacketBuffer().writeShort(slot));
+        }
     }
 
-    /** Swaps the held item with the offhand (Player Action 7). */
+    /** Selects a hotbar slot, 0..8, sending {@code SetCarriedItem} if it differs from the last sent slot. */
+    public void selectHotbar(int slot) throws IOException {
+        int wrapped = Math.floorMod(slot, 9);
+        inventory.setHeldSlot(wrapped);
+        ensureCarriedItemSent();
+    }
+
+    /** 26.3 {@code InteractionHand}: main hand 0, off hand 1. */
+    public static final int HAND_MAIN = 0;
+    public static final int HAND_OFF = 1;
+
+    /** 26.3 {@code ServerboundPlayerActionPacket.Action} ordinals (26.4 inserts CANCEL_USE_ITEM at 7). */
+    public static final int ACTION_START_DESTROY_BLOCK = 0;
+    public static final int ACTION_CHANGE_DESTROY_DIRECTION = 1;
+    public static final int ACTION_ABORT_DESTROY_BLOCK = 2;
+    public static final int ACTION_STOP_DESTROY_BLOCK = 3;
+    public static final int ACTION_DROP_ALL_ITEMS = 4;
+    public static final int ACTION_DROP_ITEM = 5;
+    public static final int ACTION_RELEASE_USE_ITEM = 6;
+    public static final int ACTION_CANCEL_USE_ITEM_778 = 7;
+    public static final int ACTION_SWAP_ITEM_WITH_OFFHAND = 7;
+    public static final int ACTION_STAB = 8;
+
+    /** Swaps the held item with the offhand (Action 7 in 26.3, 8 in 26.4). */
     public void swapOffhand() throws IOException {
-        playerAction(7);
+        playerAction(version.protocol() >= 778 ? 8 : ACTION_SWAP_ITEM_WITH_OFFHAND);
     }
 
     /** Drops the held item: one, or the whole stack (Player Action 5 or 4). */
     public void dropHeld(boolean wholeStack) throws IOException {
-        playerAction(wholeStack ? 4 : 5);
+        playerAction(wholeStack ? ACTION_DROP_ALL_ITEMS : ACTION_DROP_ITEM);
+    }
+
+    /** Releases a held right-click use item: bow, shield, food, spear charge (Player Action 6). */
+    public void releaseUseItem() throws IOException {
+        playerAction(ACTION_RELEASE_USE_ITEM);
+    }
+
+    /** Cancels an active item use without triggering release effects (Action 7 in 26.4, release in 26.3). */
+    public void cancelUseItem() throws IOException {
+        playerAction(version.protocol() >= 778 ? ACTION_CANCEL_USE_ITEM_778 : ACTION_RELEASE_USE_ITEM);
+    }
+
+    /** Spear jab / piercing weapon attack (Action 8 in 26.3, 9 in 26.4). */
+    public void sendStab() throws IOException {
+        playerAction(version.protocol() >= 778 ? 9 : ACTION_STAB);
+    }
+
+    /** Player Action with block position, face direction (0..5) and prediction sequence. */
+    public void sendPlayerAction(int action, int x, int y, int z, int direction, int sequence) throws IOException {
+        sendPlay(ids.playPlayerAction, new PacketBuffer().writeVarInt(action).writeLong(packBlockPos(x, y, z))
+                .writeByte(direction).writeVarInt(sequence));
+    }
+
+    /** Attacks an entity (26.3 {@code ServerboundAttackPacket}). */
+    public void sendAttack(int entityId) throws IOException {
+        sendPlay(ids.playAttack, new PacketBuffer().writeVarInt(entityId));
+    }
+
+    /**
+     * Interacts with an entity (26.3 {@code ServerboundInteractPacket}): {@code relX/Y/Z} is the hit point
+     * relative to the entity's feet, packed as {@code LpVec3}.
+     */
+    public void sendInteract(int entityId, int hand, double relX, double relY, double relZ, boolean secondaryAction)
+            throws IOException {
+        PacketBuffer body = new PacketBuffer().writeVarInt(entityId).writeVarInt(hand);
+        writeLpVec3(body, relX, relY, relZ);
+        body.writeBoolean(secondaryAction);
+        sendPlay(ids.playInteract, body);
+    }
+
+    /** Swings/punches air or plays the punch packet (26.3 {@code ServerboundPunchPacket}, empty payload). */
+    public void sendPunch() throws IOException {
+        sendPlay(ids.playPunch, null);
+    }
+
+    /**
+     * Uses an item on a block (26.3 {@code ServerboundUseItemOnPacket} with {@code BlockHitResult.STREAM_CODEC}).
+     */
+    public void sendUseItemOn(int hand, int x, int y, int z, int direction, float clickX, float clickY, float clickZ,
+                              boolean inside, boolean worldBorderHit, int sequence) throws IOException {
+        sendPlay(ids.playUseItemOn, new PacketBuffer().writeVarInt(hand).writeLong(packBlockPos(x, y, z))
+                .writeVarInt(direction).writeFloat(clickX).writeFloat(clickY).writeFloat(clickZ)
+                .writeBoolean(inside).writeBoolean(worldBorderHit).writeVarInt(sequence));
+    }
+
+    /** Uses an item in air (26.3 {@code ServerboundUseItemPacket}). */
+    public void sendUseItem(int hand, int sequence, float yaw, float pitch) throws IOException {
+        sendPlay(ids.playUseItem, new PacketBuffer().writeVarInt(hand).writeVarInt(sequence)
+                .writeFloat(yaw).writeFloat(pitch));
+    }
+
+    /** Sign Update (26.3 {@code ServerboundSignUpdatePacket}): position, 4 lines, SignTextSlot (0 BACK, 1 FRONT). */
+    public void sendSignUpdate(int x, int y, int z, boolean front, String[] lines) throws IOException {
+        if (ids.playSignUpdate < 0) {
+            return;
+        }
+        PacketBuffer body = new PacketBuffer().writeLong(packBlockPos(x, y, z));
+        for (int i = 0; i < 4; i++) {
+            body.writeString(lines != null && i < lines.length && lines[i] != null ? lines[i] : "");
+        }
+        body.writeVarInt(front ? 1 : 0);
+        sendPlay(ids.playSignUpdate, body);
+    }
+
+    /** Requests tab completions for a command or chat prefix (26.3 {@code ServerboundCommandSuggestionPacket}). */
+    public void sendCommandSuggestion(int id, String command) throws IOException {
+        if (ids.playCommandSuggestion >= 0) {
+            sendPlay(ids.playCommandSuggestion, new PacketBuffer().writeVarInt(id).writeString(command));
+        }
+    }
+
+    /** Clicks a container button (enchantment table, stonecutter, lectern, loom). */
+    public void sendContainerButtonClick(int containerId, int buttonId) throws IOException {
+        if (ids.playContainerButtonClick >= 0) {
+            sendPlay(ids.playContainerButtonClick, new PacketBuffer().writeVarInt(containerId).writeVarInt(buttonId));
+        }
+    }
+
+    /** Renames an item in an anvil (26.3 {@code ServerboundRenameItemPacket}). */
+    public void sendRenameItem(String name) throws IOException {
+        if (ids.playRenameItem >= 0) {
+            sendPlay(ids.playRenameItem, new PacketBuffer().writeString(name));
+        }
+    }
+
+    /** Selects a villager trade (26.3 {@code ServerboundSelectTradePacket}). */
+    public void sendSelectTrade(int tradeIndex) throws IOException {
+        if (ids.playSelectTrade >= 0) {
+            sendPlay(ids.playSelectTrade, new PacketBuffer().writeVarInt(tradeIndex));
+        }
+    }
+
+    /** Configures a beacon's primary and secondary mob effects (null for none). */
+    public void sendSetBeacon(Integer primaryEffectId, Integer secondaryEffectId) throws IOException {
+        if (ids.playSetBeacon < 0) {
+            return;
+        }
+        PacketBuffer body = new PacketBuffer();
+        body.writeBoolean(primaryEffectId != null);
+        if (primaryEffectId != null) {
+            body.writeVarInt(primaryEffectId);
+        }
+        body.writeBoolean(secondaryEffectId != null);
+        if (secondaryEffectId != null) {
+            body.writeVarInt(secondaryEffectId);
+        }
+        sendPlay(ids.playSetBeacon, body);
+    }
+
+    /** Middle-click pick block (26.3 {@code ServerboundPickItemFromBlockPacket}). */
+    public void sendPickItemFromBlock(int x, int y, int z, boolean includeData) throws IOException {
+        if (ids.playPickItemFromBlock >= 0) {
+            sendPlay(ids.playPickItemFromBlock, new PacketBuffer().writeLong(packBlockPos(x, y, z))
+                    .writeBoolean(includeData));
+        }
+    }
+
+    /** Middle-click pick entity (26.3 {@code ServerboundPickItemFromEntityPacket}). */
+    public void sendPickItemFromEntity(int entityId, boolean includeData) throws IOException {
+        if (ids.playPickItemFromEntity >= 0) {
+            sendPlay(ids.playPickItemFromEntity, new PacketBuffer().writeVarInt(entityId).writeBoolean(includeData));
+        }
     }
 
     private void playerAction(int action) throws IOException {
@@ -747,12 +1096,13 @@ public final class ModernSession implements AutoCloseable {
 
     private void configure(boolean first) throws IOException {
         playing = false;
-        ConfigurationPhase phase = new ConfigurationPhase(connection, ids, registries, policy, cookies);
+        boolean v778 = version.protocol() >= 778;
+        ConfigurationPhase phase = new ConfigurationPhase(connection, ids, registries, policy, cookies, v778);
         phase.run(first, options);
         brand = phase.brand();
         features = phase.features();
         decoder = new ChunkDecoder(version.minSectionY(), version.maxSectionY() - version.minSectionY() + 1,
-                version.blocks().stateCount(), registries.size("worldgen/biome"));
+                version.blocks().stateCount(), registries.size("worldgen/biome"), v778);
         playing = true;
     }
 
@@ -771,6 +1121,7 @@ public final class ModernSession implements AutoCloseable {
         } catch (ModernLogin.RefusedException refused) {
             reason = refused.reason();
         } catch (ModernLogin.TransferException transfer) {
+            emit(new Transfer(transfer.host(), transfer.port(), transfer.cookies()));
             reason = transfer.getMessage();
         } catch (IOException | RuntimeException failure) {
             if (!connection.isClosed()) {
@@ -782,16 +1133,39 @@ public final class ModernSession implements AutoCloseable {
         events.add(new Disconnected(reason));
     }
 
+    /** Enqueues one event, or appends it to the active {@code bundle_delimiter} batch. Reader thread only. */
+    private void emit(Event event) {
+        if (bundle != null) {
+            bundle.add(event);
+        } else {
+            events.add(event);
+        }
+    }
+
     /** Handles one play packet; returns a disconnect reason when the session ends. */
     private String handle(int id, PacketBuffer packet) throws IOException {
+        if (id == ids.playBundleDelimiter && id >= 0) {
+            if (bundle == null) {
+                bundle = new java.util.ArrayList<>();
+            } else {
+                java.util.List<Event> finished = bundle;
+                bundle = null;
+                if (!finished.isEmpty()) {
+                    events.add(new Bundled(finished));
+                }
+            }
+            return null;
+        }
         if (id == ids.playKeepAlive) {
             connection.send(ids.playKeepAliveOut, new PacketBuffer().writeLong(packet.readLong()));
         } else if (id == ids.playPing) {
-            events.add(new Ping(packet.readInt()));
+            emit(new Ping(packet.readInt()));
         } else if (id == ids.playLevelChunk) {
             ChunkColumn column = decoder.readChunk(packet);
-            events.add(new WorldChange(() -> world.put(column)));
-            events.add(new ChunkLoaded(column.x(), column.z()));
+            emit(new WorldChange(() -> world.put(column)));
+            emit(new ChunkLoaded(column.x(), column.z()));
+        } else if (id == ids.playChunksBiomes && id >= 0) {
+            readChunksBiomes(packet);
         } else if (id == ids.playChunkBatchStart) {
             batchStart = System.nanoTime();
         } else if (id == ids.playChunkBatchFinished) {
@@ -800,8 +1174,8 @@ public final class ModernSession implements AutoCloseable {
             long packed = packet.readLong();
             int x = (int) packed;
             int z = (int) (packed >> 32);
-            events.add(new WorldChange(() -> world.remove(x, z)));
-            events.add(new ChunkUnloaded(x, z));
+            emit(new WorldChange(() -> world.remove(x, z)));
+            emit(new ChunkUnloaded(x, z));
         } else if (id == ids.playLightUpdate) {
             readLightUpdate(packet);
         } else if (id == ids.playBlockUpdate) {
@@ -810,44 +1184,53 @@ public final class ModernSession implements AutoCloseable {
             int x = blockX(position);
             int y = blockY(position);
             int z = blockZ(position);
-            events.add(new WorldChange(() -> world.setState(x, y, z, state)));
-            events.add(new BlockChanged(x, y, z, state));
+            emit(new WorldChange(() -> world.setState(x, y, z, state)));
+            emit(new BlockChanged(x, y, z, state));
         } else if (id == ids.playSectionBlocksUpdate) {
             readSectionUpdate(packet);
+        } else if (id == ids.playBlockChangedAck) {
+            emit(new BlockChangedAck(packet.readVarInt()));
+        } else if (id == ids.playBlockDestruction) {
+            int breaker = packet.readVarInt();
+            long position = packet.readLong();
+            emit(new BlockDestruction(breaker, blockX(position), blockY(position), blockZ(position),
+                    packet.readUnsignedByte()));
         } else if (id == ids.playPlayerPosition) {
-            events.add(new Teleport(packet.readVarInt(), packet.readDouble(), packet.readDouble(),
+            emit(new Teleport(packet.readVarInt(), packet.readDouble(), packet.readDouble(),
                     packet.readDouble(), packet.readDouble(), packet.readDouble(), packet.readDouble(),
                     packet.readFloat(), packet.readFloat(), packet.readInt()));
         } else if (id == ids.playPlayerRotation && id >= 0) {
-            events.add(new Rotate(packet.readFloat(), packet.readBoolean(), packet.readFloat(),
+            emit(new Rotate(packet.readFloat(), packet.readBoolean(), packet.readFloat(),
                     packet.readBoolean()));
         } else if (id == ids.playLogin) {
-            events.add(readLogin(packet));
+            emit(readLogin(packet));
         } else if (id == ids.playRespawn) {
-            events.add(readRespawn(packet));
+            emit(readRespawn(packet));
         } else if (id == ids.playSetHealth) {
-            events.add(new Health(packet.readFloat(), packet.readVarInt(), packet.readFloat()));
+            emit(new Health(packet.readFloat(), packet.readVarInt(), packet.readFloat()));
         } else if (id == ids.playGameEvent) {
-            events.add(new GameEvent(packet.readUnsignedByte(), packet.readFloat()));
+            emit(new GameEvent(packet.readUnsignedByte(), packet.readFloat()));
         } else if (id == ids.playSystemChat) {
             Nbt component = packet.readUnnamedNbt();
-            events.add(new SystemChat(Text.plain(component), component, packet.readBoolean()));
+            emit(new SystemChat(Text.plain(component), component, packet.readBoolean()));
         } else if (id == ids.playDefaultSpawn && id >= 0) {
             String dimension = ServerRegistries.shorten(packet.readString());
             long position = packet.readLong();
-            events.add(new SpawnPosition(dimension, blockX(position), blockY(position), blockZ(position),
+            emit(new SpawnPosition(dimension, blockX(position), blockY(position), blockZ(position),
                     packet.readFloat(), packet.readFloat()));
         } else if (id == ids.playSetChunkCacheCenter && id >= 0) {
-            events.add(new ChunkCenter(packet.readVarInt(), packet.readVarInt()));
+            emit(new ChunkCenter(packet.readVarInt(), packet.readVarInt()));
         } else if (id == ids.playSetTime && id >= 0) {
-            events.add(new Time(packet.readLong()));  // world clocks follow; not used yet
+            emit(readTime(packet));
         } else if (id == ids.playUpdateTags) {
-            ConfigurationPhase.readTags(packet, registries);
+            PacketBuffer tags = PacketBuffer.wrap(packet.copyRemaining());
+            emit(new WorldChange(() -> ConfigurationPhase.readTags(tags, registries)));
         } else if (id == ids.playStartConfiguration) {
+            bundle = null;
             playing = false;
             connection.send(ids.playConfigurationAcknowledged, null);
             configure(false);
-            events.add(new Reconfigured(brand));
+            emit(new Reconfigured(brand));
         } else if (id == ids.playDisconnect) {
             return Text.plain(packet.readUnnamedNbt());
         } else if (id == ids.playCustomPayload) {
@@ -856,112 +1239,188 @@ public final class ModernSession implements AutoCloseable {
             }
         } else if (id == ids.playResourcePackPush && id >= 0) {
             ConfigurationPhase.answerResourcePack(connection, ids.playResourcePackOut, packet, policy);
+        } else if (id == ids.playResourcePackPop && id >= 0) {
+            UUID packId = packet.readBoolean() ? packet.readUuid() : null;
+            policy.resourcePackPop(packId);
+            emit(new ResourcePackPop(packId));
         } else if (id == ids.playCookieRequest && id >= 0) {
             ModernLogin.answerCookie(connection, ids.playCookieResponse, packet.readString(), cookies);
         } else if (id == ids.playStoreCookie && id >= 0) {
             ConfigurationPhase.storeCookie(packet, cookies);
         } else if (id == ids.playTransfer && id >= 0) {
-            return "Transferred to " + packet.readString() + ":" + packet.readVarInt();
+            String host = packet.readString();
+            int port = packet.readVarInt();
+            if (version.protocol() >= 778) {
+                ConfigurationPhase.skipTransferProperties(packet);
+            }
+            Map<String, byte[]> snapshot = snapshotCookies();
+            emit(new Transfer(host, port, snapshot));
+            return "Transferred to " + host + ":" + port;
         } else if (id == ids.playPlayerChat) {
             ModernChat.Line line = chat.readPlayerChat(packet);
-            events.add(new PlayerChat(line.sender(), line.senderName(), line.text(), line.signed()));
+            emit(new PlayerChat(line.sender(), line.senderName(), line.text(), line.signed()));
         } else if (id == ids.playDisguisedChat) {
             ModernChat.Line line = chat.readDisguisedChat(packet);
-            events.add(new PlayerChat(null, line.senderName(), line.text(), false));
+            emit(new PlayerChat(null, line.senderName(), line.text(), false));
         } else if (id == ids.playHeldSlot) {
             int slot = packet.readVarInt();
-            inventory.setHeldSlot(slot);
-            events.add(new HeldSlot(slot));
+            emit(new WorldChange(() -> inventory.setHeldSlot(slot)));
+            emit(new HeldSlot(slot));
         } else if (id == ids.playOpenScreen) {
             int container = packet.readVarInt();
             int menu = packet.readVarInt();
             String title = Text.plain(packet.readUnnamedNbt());
-            inventory.open(container, menu, title);
-            events.add(new ContainerOpened(container, menu, title));
+            emit(new WorldChange(() -> inventory.open(container, menu, title)));
+            emit(new ContainerOpened(container, menu, title));
+        } else if (id == ids.playMountScreenOpen && id >= 0) {
+            int container = packet.readVarInt();
+            int columns = packet.readVarInt();
+            int entity = packet.readInt();
+            emit(new WorldChange(() -> inventory.openMount(container, columns, entity)));
+            emit(new MountScreenOpened(container, columns, entity));
+        } else if (id == ids.playMerchantOffers && id >= 0) {
+            readMerchantOffers(packet);
         } else if (id == ids.playContainerClose) {
             int container = packet.readVarInt();
-            inventory.close(container);
-            events.add(new ContainerClosed(container));
+            emit(new WorldChange(() -> inventory.close(container)));
+            emit(new ContainerClosed(container));
         } else if (id == ids.playContainerData) {
-            inventory.setData(packet.readVarInt(), packet.readShort(), packet.readShort());
+            int container = packet.readVarInt();
+            int property = packet.readShort();
+            int value = packet.readShort();
+            emit(new WorldChange(() -> inventory.setData(container, property, value)));
         } else if (id == ids.playUpdateAttributes) {
             readAttributes(packet);
         } else if (id == ids.playSetEntityMotion) {
             if (packet.readVarInt() == playerEntityId) {
                 double[] motion = readLpVec3(packet);
-                events.add(new Motion(motion[0], motion[1], motion[2]));
+                emit(new Motion(motion[0], motion[1], motion[2]));
+            }
+        } else if (id == ids.playAddEntityMotion && id >= 0) {
+            if (packet.readVarInt() == playerEntityId) {
+                double[] impulse = readLpVec3(packet);
+                emit(new Knockback(impulse[0], impulse[1], impulse[2]));
             }
         } else if (id == ids.playExplode) {
-            packet.readDouble();  // center
-            packet.readDouble();
-            packet.readDouble();
-            packet.readFloat();  // radius
-            packet.readInt();  // block count
-            if (packet.readBoolean()) {
-                events.add(new Knockback(packet.readDouble(), packet.readDouble(), packet.readDouble()));
-            }
-            // particles and sound follow; not decoded yet
+            readExplode(packet);
         } else if (id == ids.playPlayerAbilities) {
             int flags = packet.readByte();
-            events.add(new Abilities((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0,
+            emit(new Abilities((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0,
                     packet.readFloat(), packet.readFloat()));
         } else if (id == ids.playUpdateMobEffect) {
             if (packet.readVarInt() == playerEntityId) {
                 int effect = packet.readVarInt();
                 int amplifier = packet.readVarInt();
-                events.add(new Effect(effect, amplifier, packet.readVarInt()));
+                emit(new Effect(effect, amplifier, packet.readVarInt()));
             }
         } else if (id == ids.playRemoveMobEffect) {
             if (packet.readVarInt() == playerEntityId) {
-                events.add(new Effect(packet.readVarInt(), -1, 0));
+                emit(new Effect(packet.readVarInt(), -1, 0));
             }
         } else if (id == ids.playSetEntityData) {
-            ModernEntities.Data data = ModernEntities.readData(packet);
-            if (data.id() == playerEntityId) {
-                if (data.flags() >= 0) {
-                    events.add(new SharedFlags(data.flags()));
+            try {
+                ModernEntities.Data data = ModernEntities.readData(packet, items, effects);
+                if (data.id() == playerEntityId) {
+                    if (data.flags() >= 0) {
+                        emit(new SharedFlags(data.flags()));
+                    }
+                    if (data.livingFlags() >= 0) {
+                        emit(new LivingFlags(data.livingFlags()));
+                    }
+                    if (data.airSupply() >= 0) {
+                        emit(new AirSupply(data.airSupply()));
+                    }
+                    if (data.ticksFrozen() >= 0) {
+                        emit(new TicksFrozen(data.ticksFrozen()));
+                    }
+                    if (!Float.isNaN(data.absorption())) {
+                        emit(new Absorption(data.absorption()));
+                    }
+                } else if (data.hasRemoteFields()) {
+                    entityChange(data);
                 }
-            } else if (data.flags() >= 0 || data.pose() >= 0) {
-                entityChange(data);
+            } catch (IOException failure) {
+                emit(new Unreadable("set_entity_data", failure.getMessage()));
             }
         } else if (id == ids.playAddEntity) {
             ModernEntities.Added added = ModernEntities.readAdd(packet);
             entityChange(added);
-            events.add(new EntityAdded(added.id(), added.type()));
+            emit(new EntityAdded(added.id(), added.type()));
         } else if (id == ids.playRemoveEntities) {
             ModernEntities.Removed removed = ModernEntities.readRemove(packet);
             entityChange(removed);
-            events.add(new EntitiesRemoved(removed.ids()));
+            emit(new EntitiesRemoved(removed.ids()));
         } else if (id == ids.playMoveEntityPos) {
-            entityChange(ModernEntities.readMove(packet, true, false));
+            entityChange(ModernEntities.readMove(packet, true, false, version.protocol() >= 778));
         } else if (id == ids.playMoveEntityPosRot) {
-            entityChange(ModernEntities.readMove(packet, true, true));
+            entityChange(ModernEntities.readMove(packet, true, true, version.protocol() >= 778));
         } else if (id == ids.playMoveEntityRot) {
-            entityChange(ModernEntities.readMove(packet, false, true));
+            entityChange(ModernEntities.readMove(packet, false, true, version.protocol() >= 778));
         } else if (id == ids.playEntityPositionSync) {
-            entityChange(ModernEntities.readPositionSync(packet));
+            entityChange(ModernEntities.readPositionSync(packet, version.protocol() >= 778));
         } else if (id == ids.playTeleportEntity) {
             entityChange(ModernEntities.readTeleport(packet));
         } else if (id == ids.playRotateHead) {
             entityChange(ModernEntities.readHeadRotation(packet));
+        } else if (id == ids.playSetPassengers) {
+            int vehicle = packet.readVarInt();
+            int count = ConfigurationPhase.count(packet);
+            int[] passengers = new int[count];
+            for (int index = 0; index < count; index++) {
+                passengers[index] = packet.readVarInt();
+            }
+            entityChange(tracker -> tracker.passengers(vehicle, passengers));
+            emit(new Passengers(vehicle, passengers));
+        } else if (id == ids.playSetEntityLink && id >= 0) {
+            emit(new EntityLink(packet.readInt(), packet.readInt()));
+        } else if (id == ids.playTakeItemEntity && id >= 0) {
+            emit(new TakeItem(packet.readVarInt(), packet.readVarInt(), packet.readVarInt()));
+        } else if (id == ids.playOpenSignEditor && id >= 0) {
+            long pos = packet.readLong();
+            boolean front = packet.readVarInt() != 0;  // SignTextSlot: 0 BACK, 1 FRONT
+            emit(new OpenSignEditor(blockX(pos), blockY(pos), blockZ(pos), front));
+        } else if (id == ids.playPlayerCombatKill && id >= 0) {
+            emit(new CombatKill(packet.readVarInt(), packet.readUnnamedNbt()));
+        } else if (id == ids.playPlayerLookAt && id >= 0) {
+            boolean fromEyes = packet.readVarInt() == 1;
+            double x = packet.readDouble();
+            double y = packet.readDouble();
+            double z = packet.readDouble();
+            boolean atEntity = packet.readBoolean();
+            int entity = atEntity ? packet.readVarInt() : -1;
+            boolean toEyes = atEntity && packet.readVarInt() == 1;
+            emit(new LookAt(fromEyes, x, y, z, entity, toEyes));
+        } else if (id == ids.playSetCamera && id >= 0) {
+            emit(new Camera(packet.readVarInt()));
+        } else if (id == ids.playCommandSuggestions && id >= 0) {
+            emit(readCommandSuggestions(packet));
+        } else if (id == ids.playMapItemData && id >= 0) {
+            emit(readMapData(packet));
         } else if (id == ids.playSetEquipment) {
             try {
-                events.add(readEquipment(packet));
+                Equipment eq = readEquipment(packet);
+                entityChange(tracker -> tracker.equipment(eq.entityId(), eq.slots(), eq.stacks()));
+                emit(eq);
             } catch (IOException failure) {
                 // Framed on its own: an item the port cannot decode skips this packet only.
-                events.add(new Unreadable("set_equipment", failure.getMessage()));
+                emit(new Unreadable("set_equipment", failure.getMessage()));
             }
         } else if (id == ids.playSwingAnimation) {
             int entity = packet.readVarInt();
             int hand = packet.readVarInt();
             int type = packet.readVarInt();
-            events.add(new Swing(entity, hand, type, packet.readVarInt()));
+            int duration = packet.readVarInt();
+            entityChange(tracker -> tracker.swing(entity, duration));
+            emit(new Swing(entity, hand, type, duration));
         } else if (id == ids.playAnimate) {
-            events.add(new Animate(packet.readVarInt(), packet.readUnsignedByte()));
+            emit(new Animate(packet.readVarInt(), packet.readUnsignedByte()));
         } else if (id == ids.playEntityEvent) {
-            events.add(new EntityEvent(packet.readInt(), packet.readByte()));
+            emit(new EntityEvent(packet.readInt(), packet.readByte()));
         } else if (id == ids.playHurtAnimation) {
-            events.add(new HurtAnimation(packet.readVarInt(), packet.readFloat()));
+            int entity = packet.readVarInt();
+            float yaw = packet.readFloat();
+            entityChange(tracker -> tracker.hurt(entity));
+            emit(new HurtAnimation(entity, yaw));
         } else if (id == ids.playDamageEvent) {
             int entity = packet.readVarInt();
             int type = packet.readVarInt();
@@ -969,41 +1428,42 @@ public final class ModernSession implements AutoCloseable {
             int direct = packet.readVarInt() - 1;
             double[] position = packet.readBoolean()
                     ? new double[]{packet.readDouble(), packet.readDouble(), packet.readDouble()} : null;
-            events.add(new Damage(entity, type, cause, direct, position));
+            entityChange(tracker -> tracker.hurt(entity));
+            emit(new Damage(entity, type, cause, direct, position));
         } else if (id == ids.playPlayerInfoUpdate) {
-            events.add(ModernHud.readPlayerInfo(packet));
+            emit(ModernHud.readPlayerInfo(packet));
         } else if (id == ids.playPlayerInfoRemove) {
-            events.add(ModernHud.readPlayerInfoRemove(packet));
+            emit(ModernHud.readPlayerInfoRemove(packet));
         } else if (id == ids.playSetObjective) {
-            events.add(hud.readObjective(packet));
+            emit(hud.readObjective(packet));
         } else if (id == ids.playSetScore) {
-            events.add(hud.readScore(packet));
+            emit(hud.readScore(packet));
         } else if (id == ids.playResetScore) {
-            events.add(new ScoreReset(packet.readString(), packet.readBoolean() ? packet.readString() : null));
+            emit(new ScoreReset(packet.readString(), packet.readBoolean() ? packet.readString() : null));
         } else if (id == ids.playSetDisplayObjective) {
             int slot = packet.readVarInt();
             String objective = packet.readString();
-            events.add(new DisplayObjective(slot, objective.isEmpty() ? null : objective));
+            emit(new DisplayObjective(slot, objective.isEmpty() ? null : objective));
         } else if (id == ids.playSetPlayerTeam) {
-            events.add(ModernHud.readTeam(packet));
+            emit(ModernHud.readTeam(packet));
         } else if (id == ids.playSetTitleText) {
-            events.add(new Title(packet.readUnnamedNbt()));
+            emit(new Title(packet.readUnnamedNbt()));
         } else if (id == ids.playSetSubtitleText) {
-            events.add(new Subtitle(packet.readUnnamedNbt()));
+            emit(new Subtitle(packet.readUnnamedNbt()));
         } else if (id == ids.playSetTitlesAnimation) {
-            events.add(new TitleTimes(packet.readInt(), packet.readInt(), packet.readInt()));
+            emit(new TitleTimes(packet.readInt(), packet.readInt(), packet.readInt()));
         } else if (id == ids.playClearTitles) {
-            events.add(new ClearTitles(packet.readBoolean()));
+            emit(new ClearTitles(packet.readBoolean()));
         } else if (id == ids.playSetActionBarText) {
-            events.add(new ActionBar(packet.readUnnamedNbt()));
+            emit(new ActionBar(packet.readUnnamedNbt()));
         } else if (id == ids.playTabList) {
-            events.add(new TabListText(packet.readUnnamedNbt(), packet.readUnnamedNbt()));
+            emit(new TabListText(packet.readUnnamedNbt(), packet.readUnnamedNbt()));
         } else if (id == ids.playSetExperience) {
-            events.add(new Experience(packet.readFloat(), packet.readVarInt(), packet.readVarInt()));
+            emit(new Experience(packet.readFloat(), packet.readVarInt(), packet.readVarInt()));
         } else if (id == ids.playCooldown) {
-            events.add(new Cooldown(packet.readString(), packet.readVarInt()));
+            emit(new Cooldown(packet.readString(), packet.readVarInt()));
         } else if (id == ids.playBossEvent) {
-            events.add(ModernHud.readBossEvent(packet));
+            emit(ModernHud.readBossEvent(packet));
         } else if (id == ids.playBlockEntityData) {
             // ClientboundBlockEntityDataPacket: position, block_entity_type id, the update tag
             long position = packet.readLong();
@@ -1014,51 +1474,168 @@ public final class ModernSession implements AutoCloseable {
             NbtCompound tag = packet.readUnnamedNbt() instanceof NbtCompound compound ? compound : new NbtCompound();
             ChunkColumn.BlockEntity update = new ChunkColumn.BlockEntity(blockX(position), blockY(position),
                     blockZ(position), type, tag);
-            events.add(new BlockEntityUpdate(update));
+            emit(new BlockEntityUpdate(update));
         } else if (id == ids.playSound) {
-            events.add(effects.readSound(packet));
+            emit(effects.readSound(packet));
         } else if (id == ids.playSoundEntity) {
-            events.add(effects.readEntitySound(packet));
+            emit(effects.readEntitySound(packet));
         } else if (id == ids.playStopSound) {
-            events.add(ModernEffects.readStopSound(packet));
+            emit(ModernEffects.readStopSound(packet));
         } else if (id == ids.playLevelParticles) {
             try {
-                events.add(effects.readParticles(packet));
+                emit(effects.readParticles(packet));
             } catch (IOException failure) {
                 // Framed on its own: options the port misreads (an item component, a new type) skip this packet.
-                events.add(new Unreadable("level_particles", failure.getMessage()));
+                emit(new Unreadable("level_particles", failure.getMessage()));
             }
         } else if (id == ids.playLevelEvent) {
-            events.add(ModernEffects.readLevelEvent(packet));
+            emit(ModernEffects.readLevelEvent(packet));
         } else if (id == ids.playBlockEvent) {
-            events.add(effects.readBlockEvent(packet));
+            emit(effects.readBlockEvent(packet));
         } else if (id == ids.playInitializeBorder) {
             double centerX = packet.readDouble();
             double centerZ = packet.readDouble();
             double oldSize = packet.readDouble();
             double newSize = packet.readDouble();
             long lerpTicks = packet.readVarLong();
-            events.add(new Border(centerX, centerZ, oldSize, newSize, lerpTicks, packet.readVarInt()));
+            int maxSize = packet.readVarInt();
+            int warningBlocks = packet.remaining() > 0 ? packet.readVarInt() : 5;
+            int warningTime = packet.remaining() > 0 ? packet.readVarInt() : 15;
+            emit(new Border(centerX, centerZ, oldSize, newSize, lerpTicks, maxSize));
+            emit(new BorderWarning(warningBlocks, warningTime));
         } else if (id == ids.playSetBorderCenter) {
-            events.add(new Border(packet.readDouble(), packet.readDouble(), Double.NaN, Double.NaN, 0, 0));
+            emit(new Border(packet.readDouble(), packet.readDouble(), Double.NaN, Double.NaN, 0, 0));
         } else if (id == ids.playSetBorderLerpSize) {
             double oldSize = packet.readDouble();
             double newSize = packet.readDouble();
-            events.add(new Border(Double.NaN, Double.NaN, oldSize, newSize, packet.readVarLong(), 0));
+            emit(new Border(Double.NaN, Double.NaN, oldSize, newSize, packet.readVarLong(), 0));
         } else if (id == ids.playSetBorderSize) {
             double size = packet.readDouble();
-            events.add(new Border(Double.NaN, Double.NaN, size, size, 0, 0));
+            emit(new Border(Double.NaN, Double.NaN, size, size, 0, 0));
+        } else if (id == ids.playSetBorderWarningDelay && id >= 0) {
+            emit(new BorderWarning(-1, packet.readVarInt()));
+        } else if (id == ids.playSetBorderWarningDistance && id >= 0) {
+            emit(new BorderWarning(packet.readVarInt(), -1));
         } else if (id == ids.playContainerContent || id == ids.playContainerSlot || id == ids.playPlayerInventory
                 || id == ids.playCursorItem) {
             readInventory(id, packet);
         }
-        // Other play packets (maps, vehicles, recipes...) are not decoded yet; their frames are skipped.
+        // Other play packets (advancements, recipes, dialogs...) are not decoded yet; their frames are skipped.
         return null;
     }
 
     /** Queues an entity packet for the game thread, in order with the world changes and pings around it. */
     private void entityChange(ModernEntities.Update update) {
-        events.add(new WorldChange(() -> update.applyTo(entities)));
+        emit(new WorldChange(() -> update.applyTo(entities)));
+    }
+
+    /** ClientboundSetTimePacket: game time and a map of WorldClock holder id -> ClockNetworkState. */
+    private static Time readTime(PacketBuffer packet) throws IOException {
+        long gameTime = packet.readLong();
+        int count = ConfigurationPhase.count(packet);
+        Map<Integer, ClockState> clocks = count == 0 ? Map.of() : new java.util.LinkedHashMap<>(count);
+        for (int index = 0; index < count; index++) {
+            int clockId = packet.readVarInt();
+            long totalTicks = packet.readVarLong();
+            float partialTick = packet.readFloat();
+            float rate = packet.readFloat();
+            clocks.put(clockId, new ClockState(totalTicks, partialTick, rate));
+        }
+        return new Time(gameTime, count == 0 ? Map.of() : Map.copyOf(clocks));
+    }
+
+    /** ClientboundExplodePacket: center, radius, blockCount, (777: optional knockback), particle, sound, blockParticles. */
+    private void readExplode(PacketBuffer packet) throws IOException {
+        double x = packet.readDouble();
+        double y = packet.readDouble();
+        double z = packet.readDouble();
+        float radius = packet.readFloat();
+        int blockCount = packet.readInt();
+        boolean v778 = version.protocol() >= 778;
+        if (!v778 && packet.readBoolean()) {
+            emit(new Knockback(packet.readDouble(), packet.readDouble(), packet.readDouble()));
+        }
+        try {
+            ModernEffects.TypedParticle particle = !v778 || packet.readBoolean()
+                    ? effects.readTypedParticle(packet) : null;
+            String[] soundName = new String[1];
+            float soundRange = !v778 || packet.readBoolean()
+                    ? effects.readSoundEvent(packet, soundName) : Float.NaN;
+            int weightedCount = ConfigurationPhase.count(packet);
+            for (int index = 0; index < weightedCount; index++) {
+                // Weighted<ExplosionParticleInfo>: ExplosionParticleInfo (particle, scaling, speed), weight
+                effects.readTypedParticle(packet);
+                packet.readFloat();
+                packet.readFloat();
+                packet.readVarInt();
+            }
+            boolean playSound = v778 ? soundName[0] != null : (packet.remaining() > 0 && packet.readBoolean());
+            emit(new Exploded(x, y, z, radius, blockCount,
+                    particle == null ? null : particle.particle(),
+                    particle == null ? null : particle.options(),
+                    soundName[0], soundRange, playSound));
+        } catch (IOException failure) {
+            // Knockback was already emitted; ignore unreadable explosion particle/sound extensions.
+        }
+    }
+
+    private Map<String, byte[]> snapshotCookies() {
+        Map<String, byte[]> copy = new HashMap<>();
+        synchronized (cookies) {
+            if (cookies.isEmpty()) {
+                return Map.of();
+            }
+            for (Map.Entry<String, byte[]> entry : cookies.entrySet()) {
+                copy.put(entry.getKey(), entry.getValue() == null ? null : entry.getValue().clone());
+            }
+        }
+        return Map.copyOf(copy);
+    }
+
+    /** ClientboundCommandSuggestionsPacket: id, start, length, list of (text, optional tooltip). */
+    private static CommandSuggestions readCommandSuggestions(PacketBuffer packet) throws IOException {
+        int id = packet.readVarInt();
+        int start = packet.readVarInt();
+        int length = packet.readVarInt();
+        int count = ConfigurationPhase.count(packet);
+        java.util.List<Suggestion> list = new java.util.ArrayList<>(count);
+        for (int index = 0; index < count; index++) {
+            String text = packet.readString();
+            Nbt tooltip = packet.readBoolean() ? packet.readUnnamedNbt() : null;
+            list.add(new Suggestion(text, tooltip));
+        }
+        return new CommandSuggestions(id, start, length, java.util.List.copyOf(list));
+    }
+
+    /** ClientboundMapItemDataPacket: mapId, scale, locked, optional decorations, optional MapPatch. */
+    private static MapData readMapData(PacketBuffer packet) throws IOException {
+        int mapId = packet.readVarInt();
+        byte scale = packet.readByte();
+        boolean locked = packet.readBoolean();
+        java.util.List<MapDecoration> decorations = null;
+        if (packet.readBoolean()) {
+            int count = ConfigurationPhase.count(packet);
+            java.util.List<MapDecoration> list = new java.util.ArrayList<>(count);
+            for (int index = 0; index < count; index++) {
+                int type = packet.readVarInt();
+                byte x = packet.readByte();
+                byte y = packet.readByte();
+                byte rot = packet.readByte();
+                Nbt name = packet.readBoolean() ? packet.readUnnamedNbt() : null;
+                list.add(new MapDecoration(type, x, y, rot, name));
+            }
+            decorations = java.util.List.copyOf(list);
+        }
+        MapPatch patch = null;
+        int width = packet.readUnsignedByte();
+        if (width > 0) {
+            int height = packet.readUnsignedByte();
+            int startX = packet.readUnsignedByte();
+            int startY = packet.readUnsignedByte();
+            byte[] colors = packet.readByteArray(128 * 128);
+            patch = new MapPatch(startX, startY, width, height, colors);
+        }
+        return new MapData(mapId, scale, locked, decorations, patch);
     }
 
     /** ClientboundSetEquipmentPacket: slot bytes with the high bit set while more follow, each with a stack. */
@@ -1091,26 +1668,39 @@ public final class ModernSession implements AutoCloseable {
                 int container = packet.readVarInt();
                 int state = packet.readVarInt();
                 java.util.List<ModernItemStack> stacks = items.readStacks(packet);
-                inventory.setContent(container, state, stacks, items.readStack(packet));
-                events.add(new InventoryChanged(container, -1));
+                ModernItemStack carried = items.readStack(packet);
+                if (packet.remaining() != 0) {
+                    throw new IOException(packet.remaining() + " bytes left after the items");
+                }
+                emit(new WorldChange(() -> inventory.setContent(container, state, stacks, carried)));
+                emit(new InventoryChanged(container, -1));
             } else if (id == ids.playContainerSlot) {
                 int container = packet.readVarInt();
                 int state = packet.readVarInt();
                 int slot = packet.readShort();
-                inventory.setSlot(container, state, slot, items.readStack(packet));
-                events.add(new InventoryChanged(container, slot));
+                ModernItemStack stack = items.readStack(packet);
+                if (packet.remaining() != 0) {
+                    throw new IOException(packet.remaining() + " bytes left after the items");
+                }
+                emit(new WorldChange(() -> inventory.setSlot(container, state, slot, stack)));
+                emit(new InventoryChanged(container, slot));
             } else if (id == ids.playPlayerInventory) {
                 int index = packet.readVarInt();
-                inventory.setInventorySlot(index, items.readStack(packet));
-                events.add(new InventoryChanged(ModernInventory.PLAYER_MENU, -1));
+                ModernItemStack stack = items.readStack(packet);
+                if (packet.remaining() != 0) {
+                    throw new IOException(packet.remaining() + " bytes left after the items");
+                }
+                emit(new WorldChange(() -> inventory.setInventorySlot(index, stack)));
+                emit(new InventoryChanged(ModernInventory.PLAYER_MENU, -1));
             } else {
-                inventory.setCarried(items.readStack(packet));
-            }
-            if (packet.remaining() != 0) {
-                throw new IOException(packet.remaining() + " bytes left after the items");
+                ModernItemStack carried = items.readStack(packet);
+                if (packet.remaining() != 0) {
+                    throw new IOException(packet.remaining() + " bytes left after the items");
+                }
+                emit(new WorldChange(() -> inventory.setCarried(carried)));
             }
         } catch (IOException failure) {
-            events.add(new Unreadable(ids.playContainerContent == id ? "container_set_content"
+            emit(new Unreadable(ids.playContainerContent == id ? "container_set_content"
                     : ids.playContainerSlot == id ? "container_set_slot"
                     : ids.playPlayerInventory == id ? "set_player_inventory" : "set_cursor_item",
                     failure.getMessage()));
@@ -1141,13 +1731,16 @@ public final class ModernSession implements AutoCloseable {
             }
         }
         if (entityId == playerEntityId) {
-            events.add(new Attributes(snapshots));
+            emit(new Attributes(snapshots));
             return;
         }
         for (ModernAttributes.Snapshot snapshot : snapshots) {
             if (snapshot.attribute().equals(ModernAttributes.SCALE)) {
                 double scale = ModernAttributes.scale(snapshot);
                 entityChange(entities -> entities.scale(entityId, scale));
+            } else if (snapshot.attribute().equals("max_health")) {
+                double max = ModernAttributes.compute(snapshot);
+                entityChange(entities -> entities.maxHealth(entityId, (float) max));
             }
         }
     }
@@ -1171,6 +1764,36 @@ public final class ModernSession implements AutoCloseable {
 
     private static double unpackLp(long value) {
         return Math.min((double) (value & 32767L), 32766.0) * 2.0 / 32766.0 - 1.0;
+    }
+
+    /** 26.3 {@code LpVec3.write}: inverse of {@link #readLpVec3}. */
+    static void writeLpVec3(PacketBuffer packet, double x, double y, double z) {
+        double sx = sanitizeLp(x);
+        double sy = sanitizeLp(y);
+        double sz = sanitizeLp(z);
+        double max = Math.max(Math.abs(sx), Math.max(Math.abs(sy), Math.abs(sz)));
+        if (max < 3.051944088384301E-5) {
+            packet.writeByte(0);
+            return;
+        }
+        long scale = (long) Math.ceil(max);
+        boolean cont = (scale & 3L) != scale;
+        long header = cont ? (scale & 3L) | 4L : scale;
+        long packed = header | (packLp(sx / scale) << 3) | (packLp(sy / scale) << 18) | (packLp(sz / scale) << 33);
+        packet.writeByte((byte) packed);
+        packet.writeByte((byte) (packed >> 8));
+        packet.writeInt((int) (packed >> 16));
+        if (cont) {
+            packet.writeVarInt((int) (scale >> 2));
+        }
+    }
+
+    private static double sanitizeLp(double value) {
+        return Double.isNaN(value) ? 0.0 : Math.clamp(value, -1.7179869183E10, 1.7179869183E10);
+    }
+
+    private static long packLp(double normalized) {
+        return Math.round((normalized * 0.5 + 0.5) * 32766.0);
     }
 
     /** 26.3 ChunkBatchSizeCalculator: a running average of nanoseconds per chunk, answered as chunks per tick. */
@@ -1202,12 +1825,12 @@ public final class ModernSession implements AutoCloseable {
         packet.readBoolean();  // online mode
         boolean enforcesSecureChat = packet.readBoolean();
         chat.enforcesSecureChat(enforcesSecureChat);
-        events.add(new WorldChange(() -> {
+        emit(new WorldChange(() -> {
             world.reset(spawn.type.minSection(), spawn.type.sections());
             entities.clear();
         }));
         decoder = new ChunkDecoder(spawn.type.minSection(), spawn.type.sections(), version.blocks().stateCount(),
-                registries.size("worldgen/biome"));
+                registries.size("worldgen/biome"), version.protocol() >= 778);
         return new JoinGame(entityId, hardcore, spawn.dimension, spawn.type, spawn.gameMode, spawn.previousGameMode,
                 viewDistance, simulationDistance, reducedDebugInfo, spawn.flat, spawn.seaLevel, enforcesSecureChat);
     }
@@ -1215,12 +1838,12 @@ public final class ModernSession implements AutoCloseable {
     private Respawn readRespawn(PacketBuffer packet) throws IOException {
         SpawnInfo spawn = readSpawnInfo(packet);
         int keep = packet.readByte();
-        events.add(new WorldChange(() -> {
+        emit(new WorldChange(() -> {
             world.reset(spawn.type.minSection(), spawn.type.sections());
             entities.clear();
         }));
         decoder = new ChunkDecoder(spawn.type.minSection(), spawn.type.sections(), version.blocks().stateCount(),
-                registries.size("worldgen/biome"));
+                registries.size("worldgen/biome"), version.protocol() >= 778);
         return new Respawn(spawn.dimension, spawn.type, spawn.gameMode, spawn.previousGameMode, spawn.flat, keep);
     }
 
@@ -1228,14 +1851,19 @@ public final class ModernSession implements AutoCloseable {
                              int previousGameMode, boolean flat, int seaLevel) {
     }
 
-    /** 26.3 {@code CommonPlayerSpawnInfo}. */
+    /** 26.3 / 26.4 {@code CommonPlayerSpawnInfo} (26.4 drops {@code seed} and {@code isDebug}). */
     private SpawnInfo readSpawnInfo(PacketBuffer packet) throws IOException {
+        boolean v778 = version.protocol() >= 778;
         ServerRegistries.DimensionType type = registries.dimensionType(packet.readVarInt());
         String dimension = ServerRegistries.shorten(packet.readString());
-        packet.readLong();  // hashed seed
+        if (!v778) {
+            packet.readLong();  // hashed seed (removed in 26.4)
+        }
         int gameMode = packet.readVarInt();
         int previousGameMode = packet.readVarInt() - 1;  // optional var int: 0 none, else id + 1
-        packet.readBoolean();  // debug world
+        if (!v778) {
+            packet.readBoolean();  // debug world (removed in 26.4)
+        }
         boolean flat = packet.readBoolean();
         if (packet.readBoolean()) {  // last death location
             packet.readString();
@@ -1246,19 +1874,58 @@ public final class ModernSession implements AutoCloseable {
         return new SpawnInfo(type, dimension, gameMode, previousGameMode, flat, seaLevel);
     }
 
+    /** ClientboundChunksBiomesPacket: list of (ChunkPos long, byte[] section biome containers). */
+    private void readChunksBiomes(PacketBuffer packet) throws IOException {
+        int count = ConfigurationPhase.count(packet);
+        ChunkDecoder biomeDecoder = decoder;
+        for (int i = 0; i < count; i++) {
+            long packedPos = packet.readLong();
+            int cx = (int) packedPos;
+            int cz = (int) (packedPos >> 32);
+            byte[] raw = packet.readByteArray(2 * 1024 * 1024);
+            PacketBuffer data = PacketBuffer.wrap(raw);
+            emit(new WorldChange(() -> world.updateColumnBiomes(cx, cz, data, biomeDecoder)));
+        }
+    }
+
+    /** ClientboundMerchantOffersPacket: containerId, list of MerchantOffer, level, xp, showProgress, canRestock. */
+    private void readMerchantOffers(PacketBuffer packet) {
+        try {
+            int containerId = packet.readVarInt();
+            int count = ConfigurationPhase.count(packet);
+            java.util.List<ModernInventory.MerchantOffer> offers = new java.util.ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                ModernItemStack costA = items.readItemCost(packet);
+                ModernItemStack result = items.readStack(packet);
+                ModernItemStack costB = packet.readBoolean() ? items.readItemCost(packet) : null;
+                boolean outOfStock = packet.readBoolean();
+                int uses = packet.readInt();
+                int maxUses = packet.readInt();
+                int xp = packet.readInt();
+                int specialPriceDiff = packet.readInt();
+                float priceMultiplier = packet.readFloat();
+                int demand = packet.readInt();
+                offers.add(new ModernInventory.MerchantOffer(costA, result, costB, outOfStock, uses, maxUses, xp,
+                        specialPriceDiff, priceMultiplier, demand));
+            }
+            int level = packet.readVarInt();
+            int xp = packet.readVarInt();
+            boolean showProgress = packet.readBoolean();
+            boolean canRestock = packet.readBoolean();
+            emit(new WorldChange(() -> inventory.setMerchantOffers(containerId, offers, level, xp,
+                    showProgress, canRestock)));
+            emit(new MerchantOffers(containerId));
+        } catch (IOException failure) {
+            emit(new Unreadable("merchant_offers", failure.getMessage()));
+        }
+    }
+
     private void readLightUpdate(PacketBuffer packet) throws IOException {
         int x = packet.readVarInt();
         int z = packet.readVarInt();
         ChunkDecoder lightDecoder = decoder;
         PacketBuffer light = PacketBuffer.wrap(packet.copyRemaining());
-        events.add(new WorldChange(() -> {
-            synchronized (world) {
-                ChunkColumn column = world.column(x, z);
-                if (column != null) {
-                    lightDecoder.readLight(light, column);
-                }
-            }
-        }));
+        emit(new WorldChange(() -> world.updateColumnLight(x, z, light, lightDecoder)));
     }
 
     private void readSectionUpdate(PacketBuffer packet) throws IOException {
@@ -1277,8 +1944,8 @@ public final class ModernSession implements AutoCloseable {
             int x = baseX + (relative >>> 8 & 15);
             int y = baseY + (relative & 15);
             int z = baseZ + (relative >>> 4 & 15);
-            events.add(new WorldChange(() -> world.setState(x, y, z, state)));
-            events.add(new BlockChanged(x, y, z, state));
+            emit(new WorldChange(() -> world.setState(x, y, z, state)));
+            emit(new BlockChanged(x, y, z, state));
         }
     }
 
@@ -1290,6 +1957,10 @@ public final class ModernSession implements AutoCloseable {
     }
 
     /** 26.x packs a block position as x (26 bits) << 38 | z (26) << 12 | y (12), signed (1.8 put y in the middle). */
+    static long packBlockPos(int x, int y, int z) {
+        return ((long) x & 0x3FFFFFFL) << 38 | ((long) z & 0x3FFFFFFL) << 12 | ((long) y & 0xFFFL);
+    }
+
     static int blockX(long packed) {
         return (int) (packed >> 38);
     }

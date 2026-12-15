@@ -34,4 +34,8 @@ public interface ServerPolicy {
     default PackAnswer resourcePack(UUID id, String url, String hash, boolean required, String prompt) {
         return PackAnswer.DECLINED;
     }
+
+    /** The server popped a previously pushed pack, or all server packs when {@code id} is null. */
+    default void resourcePackPop(UUID id) {
+    }
 }

@@ -1,6 +1,7 @@
 package alkaline.protocol.modern;
 
 import alkaline.version.BlockTable;
+import alkaline.version.EntityTable;
 import alkaline.version.ShapeTable;
 import alkaline.version.StateTable;
 import alkaline.version.VersionData;
@@ -8,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * The local player's movement on 26.x, ported from 26.3's {@code LocalPlayer.aiStep}, {@code Player.travel},
@@ -40,11 +42,12 @@ public final class ModernMovement {
     }
 
     private static final double EPSILON = 1.0E-7;
-    private static final float HALF_WIDTH = 0.6F / 2.0F;
+    private static final float BASE_WIDTH = 0.6F;
 
-    /** The player's poses that movement uses, with 26.3 {@code Avatar.POSES} heights and eye heights. */
+    /** The player's poses that movement uses, with 26.3/26.4 {@code Avatar.POSES} heights and eye heights. */
     public enum Pose {
-        STANDING(1.8F, 1.62F), CROUCHING(1.5F, 1.27F), SWIMMING(0.6F, 0.4F), FALL_FLYING(0.6F, 0.4F);
+        STANDING(1.8F, 1.62F), CROUCHING(1.5F, 1.27F), SWIMMING(0.6F, 0.4F), FALL_FLYING(0.6F, 0.4F),
+        SPIN_ATTACK(0.6F, 0.4F);
 
         final float height;
         final float eyeHeight;
@@ -60,20 +63,36 @@ public final class ModernMovement {
                         double deltaX, double deltaZ) {
     }
     private static final double MIN_STEP_DOWN = -1.0E-5F;
-    /** 26.3 {@code Mth.SIN}: 65536 samples, read through {@link #sin} and {@link #cos}. */
+    /** 26.3/26.4 {@code Mth.SIN}: 65536 samples, read through {@link #sin} and {@link #cos}. */
     private static final float[] SIN = new float[65536];
+    private static final float[] SIN_264 = new float[65536];
 
     static {
         for (int index = 0; index < SIN.length; index++) {
-            SIN[index] = (float) Math.sin(index / 10430.378350470453);
+            float s = (float) Math.sin(index / 10430.378350470453);
+            SIN[index] = s;
+            SIN_264[index] = s;
         }
+        SIN_264[0] = 0.0F;
+        SIN_264[16384] = 1.0F;
+        SIN_264[32768] = 0.0F;
+        SIN_264[49152] = -1.0F;
     }
 
+    private final boolean v778;
     private final ModernWorld world;
+    private final ModernEntities entities;
     private final BlockTable blocks;
     private final StateTable states;
     private final ShapeTable shapes;
     private final ServerRegistries registries;
+    private final boolean[] solidEntityType;
+    private final boolean[] pushableEntityType;
+    private final int happyGhastType;
+    private final int fireworkRocketType;
+    private int selfEntityId = Integer.MIN_VALUE;
+    private int vehicleId = -1;
+    private Predicate<ModernEntities.Entity> entityPushFilter;
     private final ModernAttributes attributes = new ModernAttributes();
     private final ModernFluids fluids;
     private final ModernWorldBorder border = new ModernWorldBorder();
@@ -161,6 +180,7 @@ public final class ModernMovement {
     private double waterHeight;
     private double lavaHeight;
     private boolean eyeInWater;
+    private boolean eyeInLava;
     private boolean touchingWater;
     private boolean wasEyeInWater;
     private boolean firstTick = true;
@@ -168,11 +188,18 @@ public final class ModernMovement {
     private boolean swimming;
     private boolean fallFlying;
     private boolean fallFlyingStarted;
+    private int autoSpinAttackTicks;
+    private boolean autoSpinAttackFlag;
     private boolean inPowderSnow;
     private boolean wasInPowderSnow;
     private double oldX;
     private double oldY;
     private double oldZ;
+    // step / landing / view-bobbing counters (Entity.walkDist, nextStep, fallDistance on landing)
+    private float walkDistance;
+    private float nextStep = 1.0F;
+    private boolean stepped;
+    private float landedFall;
 
     // what the game says about items
     private boolean usingItem;
@@ -182,11 +209,49 @@ public final class ModernMovement {
     private boolean leatherBoots;
 
     public ModernMovement(VersionData version, ServerRegistries registries, ModernWorld world) {
+        this(version, registries, world, null);
+    }
+
+    public ModernMovement(VersionData version, ServerRegistries registries, ModernWorld world,
+                          ModernEntities entities) {
+        this.v778 = version.protocol() >= 778;
         this.world = world;
+        this.entities = entities;
         this.blocks = version.blocks();
         this.states = blocks.states();
         this.shapes = states.shapes();
         this.registries = registries;
+        int entityTypeCount = version.registries().get("entity_type").size();
+        this.solidEntityType = new boolean[entityTypeCount];
+        this.pushableEntityType = new boolean[entityTypeCount];
+        int ghastId = -1;
+        int fireworkId = -1;
+        EntityTable entityTable = version.entities();
+        for (int id = 0; id < entityTypeCount; id++) {
+            EntityTable.Facts facts = entityTable.facts(id);
+            if (facts == null) {
+                continue;
+            }
+            String name = facts.name();
+            boolean boat = name.endsWith("_boat") || name.endsWith("_raft");
+            boolean minecart = name.endsWith("minecart");
+            if (boat || "shulker".equals(name)) {
+                solidEntityType[id] = true;
+            }
+            if ("happy_ghast".equals(name)) {
+                ghastId = id;
+            }
+            if ("firework_rocket".equals(name)) {
+                fireworkId = id;
+            }
+            if (boat || minecart
+                    || (facts.living() && !"armor_stand".equals(name) && !"bat".equals(name)
+                    && !"shulker".equals(name))) {
+                pushableEntityType[id] = true;
+            }
+        }
+        this.happyGhastType = ghastId;
+        this.fireworkRocketType = fireworkId;
         this.water = block("water");
         this.bubbleColumn = block("bubble_column");
         this.ladder = block("ladder");
@@ -290,17 +355,74 @@ public final class ModernMovement {
         return fallFlying;
     }
 
+    /** Server-synced riptide spin-attack flag (LivingEntity DATA_LIVING_ENTITY_FLAGS bit 2). */
+    public boolean autoSpinAttack() {
+        return autoSpinAttackFlag;
+    }
+
+    /** Remaining client-side riptide spin-attack ticks (20 down to 0). */
+    public int autoSpinAttackTicks() {
+        return autoSpinAttackTicks;
+    }
+
     public boolean inWater() {
         return touchingWater;
+    }
+
+    public boolean eyeInWater() {
+        return eyeInWater;
+    }
+
+    public boolean eyeInLava() {
+        return eyeInLava;
+    }
+
+    /** Horizontal walk distance accumulated (Entity.walkDist), used for view bobbing. */
+    public float walkDistance() {
+        return walkDistance;
+    }
+
+    /** Returns and clears whether a footstep/swim step triggered this tick. */
+    public boolean consumeStepped() {
+        boolean result = stepped;
+        stepped = false;
+        return result;
+    }
+
+    /** Returns and clears the fall distance landed this tick (0 when not landed). */
+    public float consumeLandedFall() {
+        float result = landedFall;
+        landedFall = 0.0F;
+        return result;
     }
 
     public boolean inLava() {
         return !firstTick && lavaHeight > 0.0;
     }
 
-    /** The camera's height: feet plus the pose's eye height. */
+    /** The camera's height: feet plus the pose's scaled eye height. */
     public double eyeY() {
-        return y + pose.eyeHeight;
+        return y + scaledEyeHeight(pose);
+    }
+
+    private float scale() {
+        return (float) attributes.value(ModernAttributes.SCALE);
+    }
+
+    private float scaledWidth() {
+        return BASE_WIDTH * scale();
+    }
+
+    private float scaledHalfWidth() {
+        return scaledWidth() / 2.0F;
+    }
+
+    private float scaledHeight(Pose target) {
+        return target.height * scale();
+    }
+
+    private float scaledEyeHeight(Pose target) {
+        return target.eyeHeight * scale();
     }
 
     public float fallDistance() {
@@ -314,6 +436,10 @@ public final class ModernMovement {
 
     public boolean flying() {
         return flying;
+    }
+
+    public boolean mayFly() {
+        return mayFly;
     }
 
     public Input input() {
@@ -429,9 +555,51 @@ public final class ModernMovement {
         }
     }
 
-    /** The local player's shared flags from Set Entity Data (index 0): the server ends gliding with bit 7. */
+    /**
+     * The local player's shared flags from Set Entity Data (index 0): syncs bit 3 (sprinting), bit 4 (swimming),
+     * and bit 7 (gliding) exactly as vanilla {@code SynchedEntityData.assignValues} overwrites
+     * {@code DATA_SHARED_FLAGS_ID} (without modifying attributes directly; {@code UpdateAttributes} arrives separately).
+     */
     public void sharedFlags(int flags) {
+        sprinting = (flags & 0x08) != 0;
+        swimming = (flags & 0x10) != 0;
         fallFlying = (flags & 0x80) != 0;
+    }
+
+    /** The local player's living entity flags from Set Entity Data (index 8): bit 2 controls riptide spin pose. */
+    public void livingFlags(int flags) {
+        autoSpinAttackFlag = (flags & 4) != 0;
+    }
+
+    /**
+     * Client-side trident riptide launch (26.3/26.4 {@code TridentItem.releaseUsing} + {@code Player.startAutoSpinAttack}):
+     * adds the look-aligned spin velocity, arms {@code autoSpinAttackTicks = 20}, and lifts off ground by 1.1999999F.
+     */
+    public void startRiptide(int riptideLevel) {
+        if (riptideLevel <= 0 || vehicleId >= 0) {
+            return;
+        }
+        float strength = 3.0F * ((1.0F + riptideLevel) / 4.0F);
+        float yawRad = yaw * ((float) Math.PI / 180.0F);
+        float pitchRad = pitch * ((float) Math.PI / 180.0F);
+        float xd = -sin(yawRad) * cos(pitchRad);
+        float yd = -sin(pitchRad);
+        float zd = cos(yawRad) * cos(pitchRad);
+        float dist = (float) Math.sqrt(xd * xd + yd * yd + zd * zd);
+        if (dist <= 0.0F) {
+            return;
+        }
+        xd *= strength / dist;
+        yd *= strength / dist;
+        zd *= strength / dist;
+        motionX += xd;
+        motionY += yd;
+        motionZ += zd;
+        autoSpinAttackTicks = 20;
+        if (onGround) {
+            refreshTags();
+            move(0.0, 1.1999999F, 0.0);
+        }
     }
 
     /** Whether the dimension has fast lava (the Nether), which pushes three times harder. */
@@ -456,6 +624,126 @@ public final class ModernMovement {
     public void equipment(boolean glider, boolean leatherBoots) {
         this.glider = glider;
         this.leatherBoots = leatherBoots;
+    }
+
+    /** Sets the local player's entity id so entity collisions and pushing ignore self. */
+    public void setSelfEntityId(int entityId) {
+        this.selfEntityId = entityId;
+    }
+
+    /** Sets the currently ridden vehicle entity id, or -1 when not riding. */
+    public void setVehicleId(int entityId) {
+        this.vehicleId = entityId;
+    }
+
+    /** Optional filter for entity pushing (e.g. scoreboard team collision rules between players). */
+    public void setEntityPushFilter(Predicate<ModernEntities.Entity> filter) {
+        this.entityPushFilter = filter;
+    }
+
+    /**
+     * Melee knockback slowdown (26.3/26.4 {@code Player.causeExtraKnockback}): hitting a hurt-eligible entity
+     * while sprint-attacking or with positive knockback multiplies horizontal velocity by 0.6 and ends sprinting.
+     */
+    public void applyAttackSlowdown() {
+        motionX *= 0.6;
+        motionZ *= 0.6;
+        setSprinting(false);
+    }
+
+    /**
+     * Resets movement physics state on JoinGame, Respawn or Reconfigured (26.4 {@code LocalPlayer.restoreFrom}).
+     * When {@code keepEntityData} is true (Respawn keep bit 2), keeps sprinting, input, food, effects and abilities.
+     */
+    public void reset(boolean keepEntityData) {
+        motionX = 0.0;
+        motionY = 0.0;
+        motionZ = 0.0;
+        onGround = false;
+        horizontalCollision = false;
+        minorHorizontalCollision = false;
+        verticalCollision = false;
+        verticalCollisionBelow = false;
+        fallDistance = 0.0;
+        crouching = false;
+        pose = Pose.STANDING;
+        jumping = false;
+        noJumpDelay = 0;
+        strafe = 0.0F;
+        forwardInput = 0.0F;
+        stuckX = 0.0;
+        stuckY = 0.0;
+        stuckZ = 0.0;
+        jumpTriggerTime = 0;
+        flyingChanged = false;
+        supported = false;
+        onGroundNoBlocks = false;
+        waterHeight = 0.0;
+        lavaHeight = 0.0;
+        eyeInWater = false;
+        eyeInLava = false;
+        touchingWater = false;
+        wasEyeInWater = false;
+        firstTick = true;
+        swimming = false;
+        fallFlying = false;
+        fallFlyingStarted = false;
+        autoSpinAttackTicks = 0;
+        autoSpinAttackFlag = false;
+        inPowderSnow = false;
+        wasInPowderSnow = false;
+        walkDistance = 0.0F;
+        nextStep = 1.0F;
+        stepped = false;
+        landedFall = 0.0F;
+        usingItem = false;
+        vehicleId = -1;
+        if (!keepEntityData) {
+            yaw = -180.0F;
+            pitch = 0.0F;
+            input = Input.NONE;
+            setSprinting(false);
+            flying = false;
+            mayFly = false;
+            flyingSpeed = 0.05F;
+            food = 20;
+            jumpBoostLevel = 0;
+            slowFallingActive = false;
+            levitationLevel = 0;
+            dolphinsGraceActive = false;
+            blindnessActive = false;
+            weavingActive = false;
+        } else {
+            attributes.sprinting(sprinting);
+        }
+    }
+
+    /**
+     * One tick while riding a vehicle ({@code LocalPlayer.rideTick}): tracks input and rotation, clears walking
+     * ground/motion flags, and follows the ridden entity's position without running walking physics.
+     */
+    public void tickRiding(Input next, float yaw, float pitch, ModernEntities.Entity vehicle) {
+        this.yaw = yaw;
+        this.pitch = Math.clamp(pitch, -90.0F, 90.0F);
+        this.input = next;
+        border.tick();
+        onGround = false;
+        horizontalCollision = false;
+        minorHorizontalCollision = false;
+        verticalCollision = false;
+        verticalCollisionBelow = false;
+        fallDistance = 0.0;
+        motionX = 0.0;
+        motionY = 0.0;
+        motionZ = 0.0;
+        if (vehicle != null) {
+            oldX = x;
+            oldY = y;
+            oldZ = z;
+            x = vehicle.x();
+            y = vehicle.y() + vehicle.height() * 0.75;
+            z = vehicle.z();
+        }
     }
 
     // ---- one tick ---------------------------------------------------------------------------------------------
@@ -497,6 +785,8 @@ public final class ModernMovement {
         x = Math.clamp(x, -2.9999999E7, 2.9999999E7);
         z = Math.clamp(z, -2.9999999E7, 2.9999999E7);
         updatePlayerPose();
+        // ClientLevel.tickEntities ticks spawned FireworkRocketEntity after LocalPlayer.tick
+        applyAttachedFireworks();
     }
 
     /** LocalPlayer.aiStep, then Player.aiStep and LivingEntity.aiStep. */
@@ -517,7 +807,7 @@ public final class ModernMovement {
         }
         boolean forwardImpulse = moveForward > 1.0E-5F;
         if (!spectator) {
-            double reach = 0.6F * 0.35;
+            double reach = scaledWidth() * 0.35;
             moveTowardsClosestSpace(x - reach, z + reach);
             moveTowardsClosestSpace(x - reach, z - reach);
             moveTowardsClosestSpace(x + reach, z - reach);
@@ -596,8 +886,14 @@ public final class ModernMovement {
         if (slowFallingActive || levitationLevel > 0) {
             fallDistance = 0.0;
         }
+        double[] beforeTravelBox = currentBox();
         travel();
         applyEffectsFromBlocks();
+        if (autoSpinAttackTicks > 0) {
+            autoSpinAttackTicks--;
+            checkAutoSpinAttack(beforeTravelBox, currentBox());
+        }
+        pushEntities();
         // back in LocalPlayer.aiStep
         if (onGround && flying && !spectator) {
             flying = false;
@@ -607,26 +903,150 @@ public final class ModernMovement {
 
     /** LivingEntity.aiStep's jump: from the ground, or upward through water and lava. */
     private void jumpOrSwimUp() {
-        boolean lava = inLava();
-        double fluidHeight = lava ? lavaHeight : waterHeight;
-        boolean inWaterWithHeight = touchingWater && fluidHeight > 0.0;
-        double threshold = fluidJumpThreshold();
-        if (!inWaterWithHeight || onGround && !(fluidHeight > threshold)) {
-            if (!lava || onGround && lavaHeight <= threshold) {
-                if ((onGround || inWaterWithHeight && fluidHeight <= threshold) && noJumpDelay == 0) {
-                    jumpFromGround();
-                    noJumpDelay = 10;
-                }
-            } else {
-                motionY += 0.04F;  // jumpInLiquid
-            }
-        } else {
-            motionY += 0.04F;
+        double threshold = onGround ? fluidJumpThreshold() : 0.0;
+        boolean jumpInWater = touchingWater && waterHeight > threshold;
+        boolean jumpInLava = inLava() && lavaHeight > threshold;
+        if (jumpInWater || jumpInLava) {
+            motionY += 0.04F;  // jumpInLiquid
+        } else if (onGround && noJumpDelay == 0) {
+            jumpFromGround();
+            noJumpDelay = 10;
         }
     }
 
     private double fluidJumpThreshold() {
-        return pose.eyeHeight < 0.4 ? 0.0 : 0.4;
+        return scaledEyeHeight(pose) < 0.4 ? 0.0 : 0.4;
+    }
+
+    /**
+     * 26.3/26.4 {@code LivingEntity.checkAutoSpinAttack}: hitting a living entity during riptide rebounds motion
+     * by -0.2x and ends the spin; a horizontal wall collision with no overlapping entity also ends the spin.
+     */
+    private void checkAutoSpinAttack(double[] oldBox, double[] currentBox) {
+        boolean anyEntity = false;
+        if (entities != null) {
+            double minX = Math.min(oldBox[0], currentBox[0]);
+            double minY = Math.min(oldBox[1], currentBox[1]);
+            double minZ = Math.min(oldBox[2], currentBox[2]);
+            double maxX = Math.max(oldBox[3], currentBox[3]);
+            double maxY = Math.max(oldBox[4], currentBox[4]);
+            double maxZ = Math.max(oldBox[5], currentBox[5]);
+            for (ModernEntities.Entity other : entities.all()) {
+                if (other.id() == selfEntityId || other.id() == vehicleId) {
+                    continue;
+                }
+                double half = other.width() * 0.5;
+                if (half <= 0.0 || other.height() <= 0.0) {
+                    continue;
+                }
+                if (other.x() - half < maxX && other.x() + half > minX
+                        && other.y() < maxY && other.y() + other.height() > minY
+                        && other.z() - half < maxZ && other.z() + half > minZ) {
+                    anyEntity = true;
+                    if (other.facts() != null && other.facts().living()) {
+                        autoSpinAttackTicks = 0;
+                        motionX *= -0.2;
+                        motionY *= -0.2;
+                        motionZ *= -0.2;
+                        return;
+                    }
+                }
+            }
+        }
+        if (!anyEntity && horizontalCollision) {
+            autoSpinAttackTicks = 0;
+        }
+    }
+
+    /**
+     * 26.3/26.4 {@code FireworkRocketEntity.tick}: each firework rocket attached to the local player boosts
+     * {@code deltaMovement} while fall-flying, taking effect on the next tick's travel.
+     */
+    private void applyAttachedFireworks() {
+        if (!fallFlying || entities == null || fireworkRocketType < 0 || selfEntityId == Integer.MIN_VALUE) {
+            return;
+        }
+        float pitchRad = pitch * ((float) Math.PI / 180.0F);
+        float yawRad = -yaw * ((float) Math.PI / 180.0F);
+        float yCos = cos(yawRad);
+        float ySin = sin(yawRad);
+        float xCos = cos(pitchRad);
+        float xSin = sin(pitchRad);
+        double lookX = ySin * xCos;
+        double lookY = -xSin;
+        double lookZ = yCos * xCos;
+        for (ModernEntities.Entity entity : entities.all()) {
+            if (entity.type() == fireworkRocketType && entity.attachedEntityId() == selfEntityId) {
+                motionX += lookX * 0.1 + (lookX * 1.5 - motionX) * 0.5;
+                motionY += lookY * 0.1 + (lookY * 1.5 - motionY) * 0.5;
+                motionZ += lookZ * 0.1 + (lookZ * 1.5 - motionZ) * 0.5;
+            }
+        }
+    }
+
+    /** LivingEntity.pushEntities + Entity.push(Entity): horizontal repulsion from overlapping pushable entities. */
+    private void pushEntities() {
+        if (entities == null || spectator || vehicleId >= 0 || onClimbable()) {
+            return;
+        }
+        double[] box = currentBox();
+        for (ModernEntities.Entity other : entities.all()) {
+            if (other.id() == selfEntityId || other.id() == vehicleId || !isPushableEntity(other)) {
+                continue;
+            }
+            if (entityPushFilter != null && !entityPushFilter.test(other)) {
+                continue;
+            }
+            double half = other.width() * 0.5;
+            if (half <= 0.0 || other.height() <= 0.0) {
+                continue;
+            }
+            double oMinX = other.x() - half;
+            double oMinY = other.y();
+            double oMinZ = other.z() - half;
+            double oMaxX = other.x() + half;
+            double oMaxY = other.y() + other.height();
+            double oMaxZ = other.z() + half;
+            if (!(oMinX < box[3] && oMaxX > box[0] && oMinY < box[4] && oMaxY > box[1]
+                    && oMinZ < box[5] && oMaxZ > box[2])) {
+                continue;
+            }
+            double dx = other.x() - x;
+            double dz = other.z() - z;
+            double max = Math.max(Math.abs(dx), Math.abs(dz));
+            if (max >= 0.009999999776482582) {
+                max = Math.sqrt(max);
+                dx /= max;
+                dz /= max;
+                double inv = 1.0 / max;
+                if (inv > 1.0) {
+                    inv = 1.0;
+                }
+                dx *= inv;
+                dz *= inv;
+                dx *= 0.05000000074505806;
+                dz *= 0.05000000074505806;
+                motionX -= dx;
+                motionZ -= dz;
+            }
+        }
+    }
+
+    private boolean isSolidEntity(ModernEntities.Entity entity) {
+        int type = entity.type();
+        if (type < 0 || type >= solidEntityType.length) {
+            return false;
+        }
+        if (solidEntityType[type]) {
+            return true;
+        }
+        // HappyGhast.canBeCollidedWith: adult only, when the player stands at or above the ghast's top
+        return type == happyGhastType && entity.height() >= 2.0F && y >= entity.y() + entity.height();
+    }
+
+    private boolean isPushableEntity(ModernEntities.Entity entity) {
+        int type = entity.type();
+        return type >= 0 && type < pushableEntityType.length && pushableEntityType[type];
     }
 
     private static float impulse(boolean positive, boolean negative) {
@@ -728,7 +1148,8 @@ public final class ModernMovement {
 
     /** Player.tryToStartFallFlying with LivingEntity.canGlide. */
     private boolean tryToStartFallFlying() {
-        if (!fallFlying && glider && !flying && !onGround && levitationLevel == 0 && !touchingWater && !inLava()) {
+        if (!fallFlying && glider && !flying && !onGround && vehicleId < 0
+                && levitationLevel == 0 && !touchingWater && !inLava()) {
             fallFlying = true;
             return true;
         }
@@ -1039,6 +1460,7 @@ public final class ModernMovement {
         waterHeight = 0.0;
         lavaHeight = 0.0;
         eyeInWater = false;
+        eyeInLava = false;
         boolean pushed = !flying;
         double[] box = currentBox();
         double minX = box[0] + 0.001;
@@ -1065,7 +1487,7 @@ public final class ModernMovement {
         if (loaded) {
             int eyeX = floor(x);
             int eyeZ = floor(z);
-            double eyeY = y + pose.eyeHeight;
+            double eyeY = y + scaledEyeHeight(pose);
             for (int bx = x0; bx <= x1; bx++) {
                 for (int by = y0; by <= y1; by++) {
                     for (int bz = z0; bz <= z1; bz++) {
@@ -1078,9 +1500,13 @@ public final class ModernMovement {
                         if (top < minY) {
                             continue;
                         }
-                        if (kind == ModernFluids.WATER && bx == eyeX && bz == eyeZ && eyeY >= by
+                        if (bx == eyeX && bz == eyeZ && eyeY >= by
                                 && eyeY <= by + fluids.heightForCamera(world, bx, by, bz, state)) {
-                            eyeInWater = true;
+                            if (kind == ModernFluids.WATER) {
+                                eyeInWater = true;
+                            } else if (kind == ModernFluids.LAVA) {
+                                eyeInLava = true;
+                            }
                         }
                         double depth = top - y;
                         double[] flow = pushed ? fluids.flow(world, bx, by, bz, state, blocksFluidFlow) : null;
@@ -1218,8 +1644,8 @@ public final class ModernMovement {
     }
 
     private int checkInsideBlocks(double[] from, double[] to, int maxIterations) {
-        double half = HALF_WIDTH;
-        double height = pose.height;
+        double half = scaledHalfWidth();
+        double height = scaledHeight(pose);
         double[] target = {to[0] - half + 1.0E-5F, to[1] + 1.0E-5F, to[2] - half + 1.0E-5F,
             to[0] + half - 1.0E-5F, to[1] + height - 1.0E-5F, to[2] + half - 1.0E-5F};
         double dx = to[0] - from[0];
@@ -1270,14 +1696,14 @@ public final class ModernMovement {
 
     /** AABB.collidedAlongVector for the player's box moving from {@code from} to {@code to}. */
     private boolean collidedAlongVector(double[] from, double[] to, double[] boxes, int bx, int by, int bz) {
-        double height = pose.height;
+        double height = scaledHeight(pose);
         double centerX = from[0];
         double centerY = from[1] + height / 2.0;
         double centerZ = from[2];
         double endX = centerX + (to[0] - from[0]);
         double endY = centerY + (to[1] - from[1]);
         double endZ = centerZ + (to[2] - from[2]);
-        double growX = HALF_WIDTH - 1.0E-7;
+        double growX = scaledHalfWidth() - 1.0E-7;
         double growY = height / 2.0 - 1.0E-7;
         for (int at = 0; at < boxes.length; at += 6) {
             double minX = bx + boxes[at] - growX;
@@ -1337,7 +1763,7 @@ public final class ModernMovement {
         }
         double dx = Math.abs(bx + 0.5 - x);
         double dz = Math.abs(bz + 0.5 - z);
-        double overlap = 0.4375 + 0.6F / 2.0F;
+        double overlap = 0.4375 + scaledHalfWidth();
         if (!(dx + 1.0E-7 > overlap || dz + 1.0E-7 > overlap)) {
             return;
         }
@@ -1404,8 +1830,11 @@ public final class ModernMovement {
         if (!fits(Pose.SWIMMING)) {
             return;
         }
-        Pose desired = isSwimming() ? Pose.SWIMMING : fallFlying ? Pose.FALL_FLYING
-                : input.shift() && !flying ? Pose.CROUCHING : Pose.STANDING;
+        Pose desired = isSwimming() ? Pose.SWIMMING
+                : fallFlying ? Pose.FALL_FLYING
+                : autoSpinAttackFlag ? Pose.SPIN_ATTACK
+                : input.shift() && !flying ? Pose.CROUCHING
+                : Pose.STANDING;
         if (spectator || fits(desired)) {
             pose = desired;
         } else if (fits(Pose.CROUCHING)) {
@@ -1517,7 +1946,25 @@ public final class ModernMovement {
             fallDistance -= (float) movement[1];
         }
         if (onGround) {
+            if (fallDistance > 0.0) {
+                landedFall = Math.max(landedFall, (float) fallDistance);
+            }
             fallDistance = 0.0;
+        }
+        double horizontal = Math.sqrt(movement[0] * movement[0] + movement[2] * movement[2]);
+        if (onGround && !flying && !spectator) {
+            walkDistance += (float) (horizontal * 0.6);
+            if (!crouching && walkDistance > nextStep && effectBlock != 0) {
+                nextStep = (int) walkDistance + 1.0F;
+                stepped = true;
+            }
+        } else if (touchingWater && !flying && !spectator) {
+            double total = Math.sqrt(movement[0] * movement[0] + movement[1] * movement[1] + movement[2] * movement[2]);
+            walkDistance += (float) (total * 0.6);
+            if (walkDistance > nextStep) {
+                nextStep = (int) walkDistance + 1.0F;
+                stepped = true;
+            }
         }
         if (movedVertically && verticalCollision || horizontalCollision) {
             restitute(effectBlock, collidedX, collidedZ, movement[1]);
@@ -1730,7 +2177,7 @@ public final class ModernMovement {
                 return new int[] {supportX, supportY, supportZ};
             }
             int block = blocks.blockOfState(world.state(supportX, supportY, supportZ));
-            boolean keep = offset <= 0.5 && has(fences, block) || has(walls, block) || has(fenceGates, block);
+            boolean keep = offset <= 0.5 && (has(fences, block) || has(walls, block) || has(fenceGates, block));
             return keep ? new int[] {supportX, supportY, supportZ}
                     : new int[] {supportX, floor(y - offset), supportZ};
         }
@@ -1771,7 +2218,9 @@ public final class ModernMovement {
 
     /** EntityDimensions.makeBoundingBox: half width and height are floats widened to doubles. */
     private double[] box(float height) {
-        return new double[] {x - HALF_WIDTH, y, z - HALF_WIDTH, x + HALF_WIDTH, y + height, z + HALF_WIDTH};
+        float half = scaledHalfWidth();
+        float scaledH = height * scale();
+        return new double[] {x - half, y, z - half, x + half, y + scaledH, z + half};
     }
 
     private static double[] offset(double[] box, double dx, double dy, double dz) {
@@ -1791,11 +2240,21 @@ public final class ModernMovement {
         return value < truncated ? truncated - 1 : truncated;
     }
 
-    static float sin(float radians) {
+    float sin(float radians) {
+        if (v778) {
+            return radians >= 0.0F
+                    ? SIN_264[(int) ((long) (radians * 10430.378350470453 + 0.5) & 65535L)]
+                    : -SIN_264[(int) ((long) (-radians * 10430.378350470453 + 0.5) & 65535L)];
+        }
         return SIN[(int) ((long) (radians * 10430.378350470453) & 65535L)];
     }
 
-    static float cos(float radians) {
+    float cos(float radians) {
+        if (v778) {
+            return radians >= 0.0F
+                    ? SIN_264[(int) ((long) (radians * 10430.378350470453 + 16384.0 + 0.5) & 65535L)]
+                    : SIN_264[(int) ((long) (-radians * 10430.378350470453 + 16384.0 + 0.5) & 65535L)];
+        }
         return SIN[(int) ((long) (radians * 10430.378350470453 + 16384.0) & 65535L)];
     }
 
@@ -1842,6 +2301,33 @@ public final class ModernMovement {
                 }
                 if (!any) {
                     add(slabs, 0.0, 0.0, 0.0, Integer.MIN_VALUE, 0, 0);
+                }
+            }
+            if (!suffocating && !movement.spectator && movement.entities != null) {
+                for (ModernEntities.Entity entity : movement.entities.all()) {
+                    if (entity.id() == movement.selfEntityId || entity.id() == movement.vehicleId
+                            || !movement.isSolidEntity(entity)) {
+                        continue;
+                    }
+                    double half = entity.width() * 0.5;
+                    if (half <= 0.0 || entity.height() <= 0.0) {
+                        continue;
+                    }
+                    double eMinX = entity.x() - half;
+                    double eMinY = entity.y();
+                    double eMinZ = entity.z() - half;
+                    double eMaxX = entity.x() + half;
+                    double eMaxY = entity.y() + entity.height();
+                    double eMaxZ = entity.z() + half;
+                    if (eMinX < maxX && eMaxX > minX && eMinY < maxY && eMaxY > minY
+                            && eMinZ < maxZ && eMaxZ > minZ) {
+                        if (any) {
+                            count = 1;
+                            return true;
+                        }
+                        add(new double[] {eMinX, eMinY, eMinZ, eMaxX, eMaxY, eMaxZ},
+                                0.0, 0.0, 0.0, Integer.MIN_VALUE, 0, 0);
+                    }
                 }
             }
             int x0 = floor(minX - EPSILON) - 1;

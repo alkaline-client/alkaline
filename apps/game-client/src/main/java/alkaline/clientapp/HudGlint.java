@@ -39,6 +39,7 @@ final class HudGlint implements AutoCloseable {
 
     private final VulkanRenderer renderer;
     private final ItemCatalog catalog;
+    private ModernItemCatalog modernCatalog;
     private final GlintStyles styles;
     private final EnumMap<PipelineSpec.Blend, VulkanPipeline[]> pipelines = new EnumMap<>(PipelineSpec.Blend.class);
     private final ByteBuffer push = MemoryUtil.memCalloc(PUSH_BYTES);
@@ -101,11 +102,25 @@ final class HudGlint implements AutoCloseable {
                 .pushConstants(PUSH_BYTES);
     }
 
+    /** Switches icon/glint lookup to {@code catalog} during a modern session, or null to restore 1.8.9. */
+    void modernCatalog(ModernItemCatalog catalog) {
+        if (this.modernCatalog != catalog) {
+            this.modernCatalog = catalog;
+            closeIcons();
+            parsed.clear();
+            anchors = null;
+            if (glintTexture == null && catalog != null && catalog.assets() != null) {
+                glintLoaded = true;
+                glintTexture = loadGlint(catalog.assets());
+            }
+        }
+    }
+
     /** Follows the UI's newest anchors and uploads the icons they name; call outside frames. */
     void update(MenuCompositor compositor) {
         if (!glintLoaded && catalog.assets() != null) {
             glintLoaded = true;
-            glintTexture = loadGlint();
+            glintTexture = loadGlint(catalog.assets());
         }
         if (catalog.generation() != generation) {
             generation = catalog.generation();
@@ -156,7 +171,7 @@ final class HudGlint implements AutoCloseable {
     private VulkanTexture iconTexture(String key) {
         VulkanTexture texture = iconTextures.get(key);
         if (texture == null) {
-            RgbaImage image = catalog.iconImage(key);
+            RgbaImage image = modernCatalog != null ? modernCatalog.iconImage(key) : catalog.iconImage(key);
             if (image == null) {
                 return null;
             }
@@ -169,18 +184,23 @@ final class HudGlint implements AutoCloseable {
         return texture;
     }
 
-    private VulkanTexture loadGlint() {
-        alkaline.renderer.asset.AssetSource assets = catalog.assets();
-        if (assets == null) {
+    private VulkanTexture loadGlint(alkaline.renderer.asset.AssetSource source) {
+        if (source == null) {
             return null;
         }
-        try (java.io.InputStream input = assets.open("assets/minecraft/textures/misc/enchanted_item_glint.png")) {
-            return input == null ? null : renderer.createTexture(
-                    alkaline.renderer.image.ImageDecoder.decode(input),
-                    new TextureOptions(ImageSampling.LINEAR, false, true, 1));
-        } catch (java.io.IOException | RuntimeException failure) {
-            return null;
+        for (String path : new String[]{
+                "assets/minecraft/textures/misc/enchanted_item_glint.png",
+                "assets/minecraft/textures/misc/enchanted_glint_item.png"}) {
+            try (java.io.InputStream input = source.open(path)) {
+                if (input != null) {
+                    return renderer.createTexture(
+                            alkaline.renderer.image.ImageDecoder.decode(input),
+                            new TextureOptions(ImageSampling.LINEAR, false, true, 1));
+                }
+            } catch (java.io.IOException | RuntimeException ignored) {
+            }
         }
+        return null;
     }
 
     /** Draws the glint over every glinted icon; call in the main pass right after the UI layer. */

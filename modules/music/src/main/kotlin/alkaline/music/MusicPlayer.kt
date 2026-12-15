@@ -4,9 +4,9 @@ import alkaline.audio.AudioEngine
 import java.io.IOException
 import java.nio.file.Path
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -87,9 +87,11 @@ class MusicPlayer(
     var onChange: (State) -> Unit = {}
 
     private val commands = LinkedBlockingQueue<() -> Unit>()
-    private val openers: ExecutorService = Executors.newFixedThreadPool(2) { task ->
+    private val openers: ExecutorService = ThreadPoolExecutor(
+        2, 2, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()
+    ) { task ->
         Thread(task, "alkaline-music-open").apply { isDaemon = true }
-    }
+    }.apply { allowCoreThreadTimeOut(true) }
     private val thread = Thread(::loop, "alkaline-music").apply { isDaemon = true }
     @Volatile private var running = true
     private val ids = AtomicLong()
@@ -275,9 +277,21 @@ class MusicPlayer(
     private fun loop() {
         try {
             while (running) {
-                val busy = decoding != null && feed.bufferedFrames() < TARGET_FRAMES
-                var command = if (busy || opening?.result?.isDone == true || prefetched?.result?.isDone == true) commands.poll()
-                else commands.poll(POLL_MILLIS, TimeUnit.MILLISECONDS)
+                val activePlayback = status != Status.PAUSED && status != Status.STOPPED
+                val busy = decoding != null && activePlayback && feed.bufferedFrames() < TARGET_FRAMES
+                val openingReady = opening?.result?.isDone == true && decoding == null && activePlayback
+                val idle = (status == Status.STOPPED && opening == null && prefetched == null
+                    && decoding == null && segments.isEmpty())
+                    || (status == Status.PAUSED && decoding != null)
+                var command = when {
+                    busy || openingReady -> commands.poll()
+                    idle && dirty -> {
+                        val remaining = (SAVE_NANOS - (System.nanoTime() - lastSave)).coerceAtLeast(1L)
+                        commands.poll(remaining, TimeUnit.NANOSECONDS)
+                    }
+                    idle -> commands.take()
+                    else -> commands.poll(POLL_MILLIS, TimeUnit.MILLISECONDS)
+                }
                 while (command != null) {
                     try {
                         command()

@@ -63,9 +63,11 @@ final class Generate {
         version.put("protocol", clientVersion.get("protocol_version"));
         version.put("family", "modern");
         version.put("dataVersion", clientVersion.get("world_version"));
-        version.put("assetIndex", object(launcherVersion.get("assetIndex")).get("id"));
+        Map<String, Object> assetIndexObj = object(launcherVersion.get("assetIndex"));
+        version.put("assetIndex", assetIndexObj.get("id"));
         Map<String, Object> pack = object(clientVersion.get("pack_version"));
         version.put("resourcePack", pack.get("resource_major") + "." + pack.get("resource_minor"));
+        version.put("downloads", convertDownloads(launcherVersion, assetIndexObj));
         Map<String, Object> sections = new LinkedHashMap<>();
         sections.put("min", (long) Math.floorDiv(minY, 16));
         sections.put("max", (long) (Math.floorDiv(minY + height, 16) - 1));
@@ -78,6 +80,10 @@ final class Generate {
         Map<String, Object> probe = object(Json.parse(Files.readString(runProbe(cacheDir, id)), MAX_JSON));
         Map<String, Object> converted = convertBlocks(blocks, registries, overlay);
         mergeProbe(converted, probe);
+        Map<String, Object> soundSets = readBlockSoundSets(cacheDir.resolve("server.jar"), id);
+        if (!soundSets.isEmpty()) {
+            converted.put("soundSets", soundSets);
+        }
         version.put("blocks", converted);
         Map<String, Object> packets = object(Json.parse(Files.readString(reports.resolve("packets.json")),
                 MAX_JSON));
@@ -389,6 +395,69 @@ final class Generate {
             }
             return new String(bytes, StandardCharsets.UTF_8);
         }
+    }
+
+    private static Map<String, Object> convertDownloads(Map<String, Object> launcherVersion,
+                                                        Map<String, Object> assetIndexObj) {
+        Map<String, Object> clientObj = object(object(launcherVersion.get("downloads")).get("client"));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("client", artifactEntry(clientObj));
+        out.put("assetIndex", artifactEntry(assetIndexObj));
+        return out;
+    }
+
+    private static Map<String, Object> artifactEntry(Map<String, Object> source) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("url", source.get("url"));
+        out.put("sha1", source.get("sha1"));
+        out.put("size", ((Number) source.get("size")).longValue());
+        return out;
+    }
+
+    /** Reads built-in {@code data/minecraft/block_sound_set/*.json} entries (26.4+), sorted by name. */
+    private static Map<String, Object> readBlockSoundSets(Path bundler, String id) throws IOException {
+        Map<String, Object> sorted = new TreeMap<>();
+        String prefix = "data/minecraft/block_sound_set/";
+        try (InputStream outer = Files.newInputStream(bundler)) {
+            byte[] inner = find(outer, "META-INF/versions/" + id + "/server-" + id + ".jar");
+            if (inner == null) {
+                throw new IOException(bundler + " has no inner server jar for " + id + ".");
+            }
+            ZipInputStream zip = new ZipInputStream(new java.io.ByteArrayInputStream(inner));
+            for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
+                String name = entry.getName();
+                if (entry.isDirectory() || !name.startsWith(prefix) || !name.endsWith(".json")) {
+                    continue;
+                }
+                String key = name.substring(prefix.length(), name.length() - ".json".length());
+                Map<String, Object> raw = object(Json.parse(new String(zip.readAllBytes(), StandardCharsets.UTF_8),
+                        MAX_JSON));
+                Map<String, Object> sound = new LinkedHashMap<>();
+                sound.put("break", soundEventName(raw.get("break_sound")));
+                sound.put("step", soundEventName(raw.get("step_sound")));
+                sound.put("place", soundEventName(raw.get("place_sound")));
+                sound.put("hit", soundEventName(raw.get("hit_sound")));
+                sound.put("fall", soundEventName(raw.get("fall_sound")));
+                sound.put("volume", soundFloat(raw.get("volume")));
+                sound.put("pitch", soundFloat(raw.get("pitch")));
+                sorted.put(key, sound);
+            }
+        }
+        return new LinkedHashMap<>(sorted);
+    }
+
+    private static String soundEventName(Object value) {
+        if (value instanceof String s) {
+            return strip(s);
+        }
+        if (value instanceof Map<?, ?> m && m.get("sound_id") instanceof String s) {
+            return strip(s);
+        }
+        return "";
+    }
+
+    private static Double soundFloat(Object value) {
+        return value instanceof Number n ? n.doubleValue() : 1.0;
     }
 
     /** Reads a file from the server's inner jar ({@code META-INF/versions/<id>/server-<id>.jar}). */

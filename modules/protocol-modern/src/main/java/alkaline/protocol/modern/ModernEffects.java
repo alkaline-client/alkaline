@@ -75,11 +75,19 @@ public final class ModernEffects {
     public record Shriek(int delayTicks) implements ParticleOptions {
     }
 
+    /** 26.4 BubbleColumnUpParticleOptions ({@code bubble_column_up}). */
+    public record BubbleColumnUp(float popChance) implements ParticleOptions {
+    }
+
+    /** 26.4 WaterCurrentDownParticleOptions ({@code current_down}). */
+    public record CurrentDown(float radius) implements ParticleOptions {
+    }
+
     private static final None NONE = new None();
 
-    // The options codec of each 26.3 ParticleTypes entry that has one; every other type is simple.
+    // The options codec of each 26.3+ ParticleTypes entry that has one; every other type is simple.
     private enum Kind { SIMPLE, BLOCK, DUST, DUST_TRANSITION, COLOR, SPELL, POWER, ITEM, VIBRATION, TRAIL, GEYSER,
-        GEYSER_BASE, SCULK_CHARGE, SHRIEK }
+        GEYSER_BASE, SCULK_CHARGE, SHRIEK, BUBBLE_COLUMN_UP, CURRENT_DOWN }
 
     private static final Map<String, Kind> KINDS = Map.ofEntries(
             Map.entry("block", Kind.BLOCK), Map.entry("block_marker", Kind.BLOCK),
@@ -113,9 +121,17 @@ public final class ModernEffects {
         sounds = version.registries().get("sound_event");
         particles = version.registries().get("particle_type");
         blocks = version.registries().get("block");
+        boolean v778 = version.protocol() >= 778;
         kinds = new Kind[particles.size()];
         for (int id = 0; id < kinds.length; id++) {
-            kinds[id] = KINDS.getOrDefault(particles.name(id), Kind.SIMPLE);
+            String name = particles.name(id);
+            if (v778 && "bubble_column_up".equals(name)) {
+                kinds[id] = Kind.BUBBLE_COLUMN_UP;
+            } else if (v778 && "current_down".equals(name)) {
+                kinds[id] = Kind.CURRENT_DOWN;
+            } else {
+                kinds[id] = KINDS.getOrDefault(name, Kind.SIMPLE);
+            }
         }
         entitySource = version.registries().get("position_source_type").id("entity");
     }
@@ -155,7 +171,7 @@ public final class ModernEffects {
      * itself (identifier and optional fixed range). Writes the name to {@code name}; returns the range, NaN for
      * a registry event or a variable range.
      */
-    private float readSoundEvent(PacketBuffer packet, String[] name) throws IOException {
+    float readSoundEvent(PacketBuffer packet, String[] name) throws IOException {
         int holder = packet.readVarInt();
         if (holder != 0) {
             name[0] = sounds.name(holder - 1);
@@ -166,6 +182,18 @@ public final class ModernEffects {
         }
         name[0] = ServerRegistries.shorten(packet.readString());
         return packet.readBoolean() ? packet.readFloat() : Float.NaN;
+    }
+
+    /** A particle type id and its {@link ParticleOptions} (26.3 {@code ParticleTypes.STREAM_CODEC}). */
+    record TypedParticle(String particle, ParticleOptions options) {
+    }
+
+    TypedParticle readTypedParticle(PacketBuffer packet) throws IOException {
+        int type = packet.readVarInt();
+        if (type < 0 || type >= kinds.length) {
+            throw new IOException("Particle type " + type + " out of range " + kinds.length + ".");
+        }
+        return new TypedParticle(particles.name(type), readOptions(kinds[type], packet));
     }
 
     /**
@@ -219,6 +247,8 @@ public final class ModernEffects {
             case GEYSER_BASE -> new GeyserBase(packet.readInt(), packet.readFloat());
             case SCULK_CHARGE -> new SculkCharge(packet.readFloat());
             case SHRIEK -> new Shriek(packet.readVarInt());
+            case BUBBLE_COLUMN_UP -> new BubbleColumnUp(packet.readFloat());
+            case CURRENT_DOWN -> new CurrentDown(packet.readFloat());
         };
     }
 

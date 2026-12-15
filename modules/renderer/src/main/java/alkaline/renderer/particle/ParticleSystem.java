@@ -174,16 +174,36 @@ public final class ParticleSystem {
                 mz *= particle.velocityScale();
             }
             case SPREAD -> {
-                double[] launched = launch(vx, vy, vz);
-                mx = launched[0] * particle.velocityScale();
-                my = launched[1] * particle.velocityScale();
-                mz = launched[2] * particle.velocityScale();
+                double jx = vx + (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jy = vy + (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jz = vz + (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double speed = (random.nextDouble() + random.nextDouble() + 1.0) * 0.15;
+                double length = Math.sqrt(jx * jx + jy * jy + jz * jz);
+                if (length > 1e-9) {
+                    double factor = speed * 0.4 / length;
+                    jx *= factor;
+                    jy = jy * factor + 0.1;
+                    jz *= factor;
+                }
+                mx = jx * particle.velocityScale();
+                my = jy * particle.velocityScale();
+                mz = jz * particle.velocityScale();
             }
             case SPREAD_ADD -> {
-                double[] launched = launch(0, 0, 0);
-                mx = launched[0] * particle.velocityScale() + vx * particle.inherit();
-                my = launched[1] * particle.velocityScale() + vy * particle.inherit();
-                mz = launched[2] * particle.velocityScale() + vz * particle.inherit();
+                double jx = (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jy = (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double jz = (random.nextDouble() * 2.0 - 1.0) * 0.4;
+                double speed = (random.nextDouble() + random.nextDouble() + 1.0) * 0.15;
+                double length = Math.sqrt(jx * jx + jy * jy + jz * jz);
+                if (length > 1e-9) {
+                    double factor = speed * 0.4 / length;
+                    jx *= factor;
+                    jy = jy * factor + 0.1;
+                    jz *= factor;
+                }
+                mx = jx * particle.velocityScale() + vx * particle.inherit();
+                my = jy * particle.velocityScale() + vy * particle.inherit();
+                mz = jz * particle.velocityScale() + vz * particle.inherit();
             }
         }
         velocityX[index] = (float) mx;
@@ -228,22 +248,9 @@ public final class ParticleSystem {
         size[index] *= scale;
     }
 
-    /** EntityFX's randomized launch: jitter, normalize to a random speed, and add 0.1 upward. */
-    private double[] launch(double vx, double vy, double vz) {
-        vx += (random.nextDouble() * 2.0 - 1.0) * 0.4;
-        vy += (random.nextDouble() * 2.0 - 1.0) * 0.4;
-        vz += (random.nextDouble() * 2.0 - 1.0) * 0.4;
-        double speed = (random.nextDouble() + random.nextDouble() + 1.0) * 0.15;
-        double length = Math.sqrt(vx * vx + vy * vy + vz * vz);
-        if (length > 1e-9) {
-            vx = vx / length * speed * 0.4;
-            vy = vy / length * speed * 0.4 + 0.1;
-            vz = vz / length * speed * 0.4;
-        }
-        return new double[]{vx, vy, vz};
-    }
-
-    /** Advances every particle by one 20 Hz tick. */
+    /**
+     * Advances every particle by one 20 Hz tick.
+     */
     public void tick() {
         if (count > 0) {
             generation++;
@@ -299,7 +306,9 @@ public final class ParticleSystem {
                 cell[index] = (short) (particle.firstCell() + frame);
                 mapCell(index, particle);
             }
-            light[index] = (short) sampleLight(x[index], y[index], z[index]);
+            if (!particle.fullBright()) {
+                light[index] = (short) sampleLight(x[index], y[index], z[index]);
+            }
             index++;
         }
     }

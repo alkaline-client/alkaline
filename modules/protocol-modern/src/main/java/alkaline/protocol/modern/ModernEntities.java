@@ -1,5 +1,6 @@
 package alkaline.protocol.modern;
 
+import alkaline.game.data.nbt.Nbt;
 import alkaline.game.net.PacketBuffer;
 import alkaline.version.EntityTable;
 
@@ -44,10 +45,35 @@ public final class ModernEntities {
         private float yaw;
         private float pitch;
         private float headYaw;
+        private double prevX;
+        private double prevY;
+        private double prevZ;
+        private float prevYaw;
+        private float prevPitch;
+        private float prevHeadYaw;
         private boolean onGround;
         private int flags;
         private int pose;
+        private int ticksFrozen;
+        private Nbt customName;
+        private boolean customNameVisible;
+        private int livingFlags;
+        private float health = Float.NaN;
+        private float maxHealth = 20.0F;
+        private float absorption;
+        private ModernItemStack itemStack;
+        private int mainHand = 1; // HumanoidArm.RIGHT
+        private int skinLayers = 0x7F;
+        private final ModernItemStack[] equipment = new ModernItemStack[6];
+        private int hurtTicks;
+        private int swingTicks;
+        private int swingDuration = 6;
+        private float prevSwingProgress;
+        private float swingProgress;
         private double scale = 1.0;
+        private int vehicle = -1;
+        private int[] passengers = new int[0];
+        private int attachedEntityId = -1;
         // LivingEntity.lerpHeadTo: the head turns toward the server's yaw over a few ticks
         private float headTarget;
         private int headSteps;
@@ -117,6 +143,30 @@ public final class ModernEntities {
             return headYaw;
         }
 
+        public double prevX() {
+            return prevX;
+        }
+
+        public double prevY() {
+            return prevY;
+        }
+
+        public double prevZ() {
+            return prevZ;
+        }
+
+        public float prevYaw() {
+            return prevYaw;
+        }
+
+        public float prevPitch() {
+            return prevPitch;
+        }
+
+        public float prevHeadYaw() {
+            return prevHeadYaw;
+        }
+
         public boolean onGround() {
             return onGround;
         }
@@ -131,9 +181,93 @@ public final class ModernEntities {
             return pose;
         }
 
+        /** Entity data index 7 frozen ticks. */
+        public int ticksFrozen() {
+            return ticksFrozen;
+        }
+
+        /** Entity data index 2 custom name component, or null. */
+        public Nbt customName() {
+            return customName;
+        }
+
+        /** Entity data index 3 custom name always visible. */
+        public boolean customNameVisible() {
+            return customNameVisible;
+        }
+
+        /** LivingEntity data index 8 flags (bit 0 using item, bit 1 offhand, bit 2 riptide). */
+        public int livingFlags() {
+            return livingFlags;
+        }
+
+        /** LivingEntity data index 9 health, or {@link Float#NaN} when not yet synced. */
+        public float health() {
+            return health;
+        }
+
+        /** Remote entity {@code max_health} attribute (default 20). */
+        public float maxHealth() {
+            return maxHealth;
+        }
+
+        /** Player data index 17 absorption hearts. */
+        public float absorption() {
+            return absorption;
+        }
+
+        /** ItemEntity data index 8 item stack, or null. */
+        public ModernItemStack itemStack() {
+            return itemStack;
+        }
+
+        /** Avatar data index 15 main hand (0 left, 1 right). */
+        public int mainHand() {
+            return mainHand;
+        }
+
+        /** Avatar data index 16 skin layer bitmask. */
+        public int skinLayers() {
+            return skinLayers;
+        }
+
+        /** Equipment slot (0 mainhand, 1 offhand, 2 feet, 3 legs, 4 chest, 5 head), or null. */
+        public ModernItemStack equipment(int slot) {
+            return slot >= 0 && slot < equipment.length ? equipment[slot] : null;
+        }
+
+        /** Remaining hurt flash ticks (10 down to 0). */
+        public int hurtTicks() {
+            return hurtTicks;
+        }
+
+        /** Interpolated arm swing progress 0..1. */
+        public float swingProgress(float partialTick) {
+            float delta = swingProgress - prevSwingProgress;
+            if (delta < 0.0F) {
+                delta += 1.0F;
+            }
+            return prevSwingProgress + delta * partialTick;
+        }
+
         /** The {@code scale} attribute (players and other living entities). */
         public double scale() {
             return scale;
+        }
+
+        /** The vehicle entity id this entity rides, or -1 when not riding. */
+        public int vehicle() {
+            return vehicle;
+        }
+
+        /** Passenger entity ids currently riding this entity. */
+        public int[] passengers() {
+            return passengers.clone();
+        }
+
+        /** FireworkRocketEntity data index 9 attached target entity id, or -1 when unattached. */
+        public int attachedEntityId() {
+            return attachedEntityId;
         }
 
         /**
@@ -206,6 +340,11 @@ public final class ModernEntities {
             setPosition(x, y, z);
             this.yaw = yaw;
             this.pitch = pitch;
+            this.prevX = x;
+            this.prevY = y;
+            this.prevZ = z;
+            this.prevYaw = yaw;
+            this.prevPitch = pitch;
             if (interpolator != null) {
                 interpolator.cancel();
             }
@@ -240,15 +379,36 @@ public final class ModernEntities {
         return Collections.unmodifiableCollection(byId.values());
     }
 
-    /** ClientLevel.tickEntities for remote entities: each moves one interpolation step. */
+    /** ClientLevel.tickEntities for remote entities: each snapshots previous state then steps interpolation. */
     public void tick() {
         for (Entity entity : byId.values()) {
+            entity.prevX = entity.x;
+            entity.prevY = entity.y;
+            entity.prevZ = entity.z;
+            entity.prevYaw = entity.yaw;
+            entity.prevPitch = entity.pitch;
+            entity.prevHeadYaw = entity.headYaw;
             if (entity.interpolator != null) {
                 entity.interpolator.interpolate(entity);
             }
             if (entity.headSteps > 0) {  // LivingEntity.aiStep after the interpolation
                 entity.headYaw = (float) rotLerp(1.0 / entity.headSteps, entity.headYaw, entity.headTarget);
                 entity.headSteps--;
+            }
+            if (entity.hurtTicks > 0) {
+                entity.hurtTicks--;
+            }
+            entity.prevSwingProgress = entity.swingProgress;
+            if (entity.swingTicks > 0) {
+                entity.swingTicks++;
+                if (entity.swingTicks >= entity.swingDuration) {
+                    entity.swingTicks = 0;
+                    entity.swingProgress = 0.0F;
+                } else {
+                    entity.swingProgress = (float) entity.swingTicks / entity.swingDuration;
+                }
+            } else {
+                entity.swingProgress = 0.0F;
             }
         }
     }
@@ -267,6 +427,12 @@ public final class ModernEntities {
         entity.yaw = yaw;
         entity.pitch = pitch;
         entity.headYaw = headYaw;
+        entity.prevX = x;
+        entity.prevY = y;
+        entity.prevZ = z;
+        entity.prevYaw = yaw;
+        entity.prevPitch = pitch;
+        entity.prevHeadYaw = headYaw;
         byId.put(id, entity);
     }
 
@@ -297,7 +463,7 @@ public final class ModernEntities {
     }
 
     /** Entity Position Sync: a full position; interpolated when close, otherwise snapped. */
-    void sync(int id, Path path, float yaw, float pitch, boolean onGround) {
+    void sync(int id, Path path, float yaw, float pitch, boolean hasHeadYaw, float headYaw, boolean onGround) {
         Entity entity = byId.get(id);
         if (entity == null) {
             return;
@@ -310,10 +476,22 @@ public final class ModernEntities {
         double dz = entity.z - path.endZ();
         if (dx * dx + dy * dy + dz * dz > 4096.0) {
             entity.snapTo(path.endX(), path.endY(), path.endZ(), yaw, pitch);
+            if (hasHeadYaw && entity.facts != null && entity.facts.living()) {
+                entity.headYaw = headYaw;
+                entity.prevHeadYaw = headYaw;
+                entity.headSteps = 0;
+            }
         } else {
             entity.moveOrInterpolateTo(path, yaw, pitch, true);
+            if (hasHeadYaw) {
+                headYaw(id, headYaw);
+            }
         }
         entity.onGround = onGround;
+    }
+
+    void sync(int id, Path path, float yaw, float pitch, boolean onGround) {
+        sync(id, path, yaw, pitch, false, 0.0F, onGround);
     }
 
     /** Teleport Entity: PositionMoveRotation.calculateAbsolute with the relative flags, interpolated. */
@@ -347,8 +525,8 @@ public final class ModernEntities {
         }
     }
 
-    /** Set Entity Data indexes 0 and 6; -1 where the packet did not carry the index. */
-    void data(int id, int flags, int pose) {
+    /** Set Entity Data indexes 0, 6 and 7; -1 where the packet did not carry the index. */
+    void data(int id, int flags, int pose, int ticksFrozen) {
         Entity entity = byId.get(id);
         if (entity == null) {
             return;
@@ -359,12 +537,114 @@ public final class ModernEntities {
         if (pose >= 0) {
             entity.pose = pose;
         }
+        if (ticksFrozen >= 0) {
+            entity.ticksFrozen = ticksFrozen;
+        }
     }
 
     void scale(int id, double scale) {
         Entity entity = byId.get(id);
         if (entity != null) {
             entity.scale = scale;
+        }
+    }
+
+    void maxHealth(int id, float maxHealth) {
+        Entity entity = byId.get(id);
+        if (entity != null && maxHealth > 0.0F) {
+            entity.maxHealth = maxHealth;
+        }
+    }
+
+    void equipment(int id, int[] slots, ModernItemStack[] stacks) {
+        Entity entity = byId.get(id);
+        if (entity == null) {
+            return;
+        }
+        for (int i = 0; i < slots.length; i++) {
+            int slot = slots[i];
+            if (slot >= 0 && slot < entity.equipment.length) {
+                entity.equipment[slot] = stacks[i];
+            }
+        }
+    }
+
+    void hurt(int id) {
+        Entity entity = byId.get(id);
+        if (entity != null) {
+            entity.hurtTicks = 10;
+        }
+    }
+
+    void swing(int id, int duration) {
+        Entity entity = byId.get(id);
+        if (entity != null) {
+            entity.swingDuration = Math.max(1, duration);
+            entity.swingTicks = 1;
+            entity.swingProgress = 1.0F / entity.swingDuration;
+        }
+    }
+
+    void applyFullData(Data data) {
+        Entity entity = byId.get(data.id);
+        if (entity == null) {
+            return;
+        }
+        if (data.flags >= 0) {
+            entity.flags = data.flags;
+        }
+        if (data.pose >= 0) {
+            entity.pose = data.pose;
+        }
+        if (data.ticksFrozen >= 0) {
+            entity.ticksFrozen = data.ticksFrozen;
+        }
+        if (data.hasCustomName) {
+            entity.customName = data.customName;
+        }
+        if (data.customNameVisible >= 0) {
+            entity.customNameVisible = data.customNameVisible != 0;
+        }
+        if (data.livingFlags >= 0) {
+            entity.livingFlags = data.livingFlags;
+        }
+        if (!Float.isNaN(data.health)) {
+            entity.health = data.health;
+        }
+        if (data.hasItemStack) {
+            entity.itemStack = data.itemStack;
+        }
+        if (data.mainHand >= 0) {
+            entity.mainHand = data.mainHand;
+        }
+        if (data.skinLayers >= 0) {
+            entity.skinLayers = data.skinLayers;
+        }
+        if (!Float.isNaN(data.absorption)) {
+            entity.absorption = data.absorption;
+        }
+        if (data.attachedTarget != -2) {
+            entity.attachedEntityId = data.attachedTarget;
+        }
+    }
+
+    /** Set Passengers: replaces the vehicle's passenger list and updates each passenger's vehicle pointer. */
+    void passengers(int vehicleId, int[] passengerIds) {
+        Entity vehicle = byId.get(vehicleId);
+        if (vehicle != null) {
+            for (int old : vehicle.passengers) {
+                Entity passenger = byId.get(old);
+                if (passenger != null && passenger.vehicle == vehicleId) {
+                    passenger.vehicle = -1;
+                }
+            }
+            vehicle.passengers = passengerIds.clone();
+        }
+        for (int pid : passengerIds) {
+            Entity passenger = byId.get(pid);
+            if (passenger != null) {
+                passenger.vehicle = vehicleId;
+            }
         }
     }
 
@@ -394,11 +674,37 @@ public final class ModernEntities {
         }
     }
 
-    /** Set Entity Data: shared flags (index 0) and pose (index 6), -1 where the packet did not carry them. */
-    record Data(int id, int flags, int pose) implements Update {
+    /**
+     * Set Entity Data: shared Entity fields (0..7) plus LivingEntity (8, 9), ItemEntity (8 item), FireworkRocketEntity
+     * (9 attached target), Avatar (15, 16), and Player absorption (17). Absent integer fields are -1 (or -2 for
+     * {@code attachedTarget}, where -1 represents an empty {@code OptionalInt}); absent float fields are NaN.
+     */
+    record Data(int id, int flags, int pose, int ticksFrozen, int airSupply,
+                boolean hasCustomName, Nbt customName, int customNameVisible,
+                int livingFlags, float health, boolean hasItemStack, ModernItemStack itemStack,
+                int mainHand, int skinLayers, float absorption, int attachedTarget) implements Update {
+        Data(int id, int flags, int pose) {
+            this(id, flags, pose, -1, -1, false, null, -1, -1, Float.NaN, false, null, -1, -1, Float.NaN, -2);
+        }
+
+        Data(int id, int flags, int pose, int ticksFrozen) {
+            this(id, flags, pose, ticksFrozen, -1, false, null, -1, -1, Float.NaN, false, null, -1, -1, Float.NaN, -2);
+        }
+
+        Data(int id, int flags, int pose, int ticksFrozen, int airSupply) {
+            this(id, flags, pose, ticksFrozen, airSupply, false, null, -1, -1, Float.NaN, false, null, -1, -1,
+                    Float.NaN, -2);
+        }
+
+        boolean hasRemoteFields() {
+            return flags >= 0 || pose >= 0 || ticksFrozen >= 0 || hasCustomName || customNameVisible >= 0
+                    || livingFlags >= 0 || !Float.isNaN(health) || hasItemStack || mainHand >= 0
+                    || skinLayers >= 0 || !Float.isNaN(absorption) || attachedTarget != -2;
+        }
+
         @Override
         public void applyTo(ModernEntities entities) {
-            entities.data(id, flags, pose);
+            entities.applyFullData(this);
         }
     }
 
@@ -432,6 +738,11 @@ public final class ModernEntities {
      * otherwise per step a tick offset and three shorts.
      */
     static Update readMove(PacketBuffer packet, boolean hasPosition, boolean hasRotation) throws IOException {
+        return readMove(packet, hasPosition, hasRotation, false);
+    }
+
+    static Update readMove(PacketBuffer packet, boolean hasPosition, boolean hasRotation, boolean v778)
+            throws IOException {
         int id = packet.readVarInt();
         long[] deltas = null;
         int[] offsets = null;
@@ -443,6 +754,9 @@ public final class ModernEntities {
             if (steps <= 0) {
                 deltas = new long[] {packet.readShort(), packet.readShort(), packet.readShort()};
             } else {
+                if (v778) {
+                    packet.readBoolean();  // VecDelta$Stepped.startImmediately
+                }
                 if (steps > packet.remaining() / 7) {
                     throw new IOException("VecDelta with " + steps + " steps in " + packet.remaining() + " bytes.");
                 }
@@ -465,8 +779,12 @@ public final class ModernEntities {
         return entities -> entities.move(id, path, ticks, hasRotation, yaw, pitch, onGround);
     }
 
-    /** Entity Position Sync: id, a {@code PositionPath} (type 0 linear vec3, 1 stepped list), yaw, pitch, ground. */
+    /** Entity Position Sync: id, a {@code PositionPath}, yaw, pitch, optional 778 headYaw, ground. */
     static Update readPositionSync(PacketBuffer packet) throws IOException {
+        return readPositionSync(packet, false);
+    }
+
+    static Update readPositionSync(PacketBuffer packet, boolean v778) throws IOException {
         int id = packet.readVarInt();
         Path path;
         int kind = packet.readVarInt();
@@ -483,14 +801,18 @@ public final class ModernEntities {
                 steps[step * 3 + 2] = packet.readDouble();
                 offsets[step] = packet.readVarInt();
             }
+            if (v778) {
+                packet.readBoolean();  // PositionPath$Stepped.startImmediately
+            }
             path = new Path(steps[count * 3 - 3], steps[count * 3 - 2], steps[count * 3 - 1], steps, offsets);
         } else {  // ByIdMap.OutOfBoundsStrategy.ZERO: unknown types read as linear
             path = Path.linear(packet.readDouble(), packet.readDouble(), packet.readDouble());
         }
         float yaw = packet.readFloat();
         float pitch = packet.readFloat();
+        float headYaw = v778 ? packet.readFloat() : 0.0F;
         boolean onGround = packet.readBoolean();
-        return entities -> entities.sync(id, path, yaw, pitch, onGround);
+        return entities -> entities.sync(id, path, yaw, pitch, v778, headYaw, onGround);
     }
 
     /** Teleport Entity: id, {@code PositionMoveRotation} (position, velocity, yaw, pitch), relative flags, ground. */
@@ -515,7 +837,7 @@ public final class ModernEntities {
         return entities -> entities.headYaw(id, yaw);
     }
 
-    // 26.3 EntityDataSerializers registration ids of the types that can precede the pose
+    // 26.3 / 26.4 EntityDataSerializers registration ids (identical 0..43 across both releases)
     private static final int DATA_BYTE = 0;
     private static final int DATA_INT = 1;
     private static final int DATA_LONG = 2;
@@ -523,23 +845,66 @@ public final class ModernEntities {
     private static final int DATA_STRING = 4;
     private static final int DATA_COMPONENT = 5;
     private static final int DATA_OPTIONAL_COMPONENT = 6;
+    private static final int DATA_ITEM_STACK = 7;
     private static final int DATA_BOOLEAN = 8;
+    private static final int DATA_ROTATIONS = 9;
+    private static final int DATA_BLOCK_POS = 10;
+    private static final int DATA_OPTIONAL_BLOCK_POS = 11;
+    private static final int DATA_DIRECTION = 12;
+    private static final int DATA_OPTIONAL_LIVING_ENTITY_REFERENCE = 13;
+    private static final int DATA_BLOCK_STATE = 14;
+    private static final int DATA_OPTIONAL_BLOCK_STATE = 15;
+    private static final int DATA_PARTICLE = 16;
+    private static final int DATA_PARTICLES = 17;
+    private static final int DATA_VILLAGER_DATA = 18;
+    private static final int DATA_OPTIONAL_UNSIGNED_INT = 19;
     private static final int DATA_POSE = 20;
+    private static final int DATA_CAT_VARIANT = 21;
+    private static final int DATA_ZOMBIE_NAUTILUS_VARIANT = 32;
+    private static final int DATA_OPTIONAL_GLOBAL_POS = 33;
+    private static final int DATA_PAINTING_VARIANT = 34;
+    private static final int DATA_SNIFFER_STATE = 35;
+    private static final int DATA_WEATHERING_COPPER_STATE = 38;
+    private static final int DATA_VECTOR3 = 39;
+    private static final int DATA_QUATERNION = 40;
+    private static final int DATA_RESOLVABLE_PROFILE = 41;
+    private static final int DATA_HUMANOID_ARM = 42;
+    private static final int DATA_DYE_COLOR = 43;
     private static final int DATA_END = 0xFF;
 
-    /**
-     * Set Entity Data (26.3 {@code SynchedEntityData.pack}): entries of index byte, serializer id and value, in
-     * index order, ended by 0xFF. Only {@code Entity}'s own indexes (0 to 6) are wanted, and their types are all
-     * simple, so reading stops at the first entry past the pose or of a type this reader does not skip; the rest
-     * of the frame is dropped with the packet.
-     */
+    /** Convenience overload without item/particle codecs (reads indices 0..7 only, used by unit tests). */
     static Data readData(PacketBuffer packet) throws IOException {
+        return readData(packet, null, null);
+    }
+
+    /**
+     * Set Entity Data (26.3+ {@code SynchedEntityData.pack}): entries of index byte, serializer id and value,
+     * ended by 0xFF. Reads all standard Entity/LivingEntity/ItemEntity/Avatar/Player indices and skips every
+     * registered serializer (0..43) so trailing indices such as health (9) and absorption (17) are never lost.
+     */
+    static Data readData(PacketBuffer packet, ItemCodec items, ModernEffects effects) throws IOException {
         int id = packet.readVarInt();
         int flags = -1;
         int pose = -1;
-        while (true) {
+        int ticksFrozen = -1;
+        int airSupply = -1;
+        boolean hasCustomName = false;
+        Nbt customName = null;
+        int customNameVisible = -1;
+        int livingFlags = -1;
+        float health = Float.NaN;
+        boolean hasItemStack = false;
+        ModernItemStack itemStack = null;
+        int mainHand = -1;
+        int skinLayers = -1;
+        float absorption = Float.NaN;
+        int attachedTarget = -2;
+        while (packet.remaining() > 0) {
             int index = packet.readUnsignedByte();
-            if (index == DATA_END || index > 6) {
+            if (index == DATA_END) {
+                break;
+            }
+            if (items == null && index > 7) {
                 break;
             }
             int serializer = packet.readVarInt();
@@ -548,7 +913,103 @@ public final class ModernEntities {
                     int value = packet.readUnsignedByte();
                     if (index == 0) {
                         flags = value;
+                    } else if (index == 8) {
+                        livingFlags = value;
+                    } else if (index == 16) {
+                        skinLayers = value;
                     }
+                }
+                case DATA_INT -> {
+                    int value = packet.readVarInt();
+                    if (index == 1) {
+                        airSupply = value;
+                    } else if (index == 7) {
+                        ticksFrozen = value;
+                    }
+                }
+                case DATA_LONG -> packet.readVarLong();
+                case DATA_FLOAT -> {
+                    float value = packet.readFloat();
+                    if (index == 9) {
+                        health = value;
+                    } else if (index == 17) {
+                        absorption = value;
+                    }
+                }
+                case DATA_STRING -> packet.readString();
+                case DATA_COMPONENT -> packet.readUnnamedNbt();
+                case DATA_OPTIONAL_COMPONENT -> {
+                    Nbt value = packet.readBoolean() ? packet.readUnnamedNbt() : null;
+                    if (index == 2) {
+                        hasCustomName = true;
+                        customName = value;
+                    }
+                }
+                case DATA_ITEM_STACK -> {
+                    if (items == null) {
+                        return new Data(id, flags, pose, ticksFrozen, airSupply, hasCustomName, customName,
+                                customNameVisible, livingFlags, health, hasItemStack, itemStack, mainHand,
+                                skinLayers, absorption, attachedTarget);
+                    }
+                    ModernItemStack stack = items.readStack(packet);
+                    if (index == 8) {
+                        hasItemStack = true;
+                        itemStack = stack;
+                    }
+                }
+                case DATA_BOOLEAN -> {
+                    boolean value = packet.readBoolean();
+                    if (index == 3) {
+                        customNameVisible = value ? 1 : 0;
+                    }
+                }
+                case DATA_ROTATIONS -> {
+                    packet.readFloat();
+                    packet.readFloat();
+                    packet.readFloat();
+                }
+                case DATA_BLOCK_POS -> packet.readLong();
+                case DATA_OPTIONAL_BLOCK_POS -> {
+                    if (packet.readBoolean()) {
+                        packet.readLong();
+                    }
+                }
+                case DATA_DIRECTION, DATA_BLOCK_STATE, DATA_OPTIONAL_BLOCK_STATE,
+                        DATA_DYE_COLOR -> packet.readVarInt();
+                case DATA_OPTIONAL_UNSIGNED_INT -> {
+                    int raw = packet.readVarInt();
+                    if (index == 9) {
+                        attachedTarget = raw > 0 ? raw - 1 : -1;
+                    }
+                }
+                case DATA_OPTIONAL_LIVING_ENTITY_REFERENCE -> {
+                    if (packet.readBoolean()) {
+                        packet.readUuid();
+                    }
+                }
+                case DATA_PARTICLE -> {
+                    if (effects == null) {
+                        return new Data(id, flags, pose, ticksFrozen, airSupply, hasCustomName, customName,
+                                customNameVisible, livingFlags, health, hasItemStack, itemStack, mainHand,
+                                skinLayers, absorption, attachedTarget);
+                    }
+                    effects.readTypedParticle(packet);
+                }
+                case DATA_PARTICLES -> {
+                    if (effects == null) {
+                        return new Data(id, flags, pose, ticksFrozen, airSupply, hasCustomName, customName,
+                                customNameVisible, livingFlags, health, hasItemStack, itemStack, mainHand,
+                                skinLayers, absorption, attachedTarget);
+                    }
+                    int count = ConfigurationPhase.count(packet);
+                    for (int i = 0; i < count; i++) {
+                        effects.readTypedParticle(packet);
+                    }
+                }
+                case DATA_VILLAGER_DATA -> {
+                    packet.readVarInt(); // type
+                    packet.readVarInt(); // profession
+                    packet.readVarInt(); // level
                 }
                 case DATA_POSE -> {
                     int value = packet.readVarInt();
@@ -556,23 +1017,60 @@ public final class ModernEntities {
                         pose = value;
                     }
                 }
-                case DATA_INT -> packet.readVarInt();
-                case DATA_LONG -> packet.readVarLong();
-                case DATA_FLOAT -> packet.readFloat();
-                case DATA_STRING -> packet.readString();
-                case DATA_COMPONENT -> packet.readUnnamedNbt();
-                case DATA_OPTIONAL_COMPONENT -> {
+                case DATA_OPTIONAL_GLOBAL_POS -> {
                     if (packet.readBoolean()) {
-                        packet.readUnnamedNbt();
+                        packet.readString();
+                        packet.readLong();
                     }
                 }
-                case DATA_BOOLEAN -> packet.readBoolean();
+                case DATA_PAINTING_VARIANT -> {
+                    if (items == null) {
+                        return new Data(id, flags, pose, ticksFrozen, airSupply, hasCustomName, customName,
+                                customNameVisible, livingFlags, health, hasItemStack, itemStack, mainHand,
+                                skinLayers, absorption, attachedTarget);
+                    }
+                    items.skipPaintingVariant(packet);
+                }
+                case DATA_VECTOR3 -> {
+                    packet.readFloat();
+                    packet.readFloat();
+                    packet.readFloat();
+                }
+                case DATA_QUATERNION -> {
+                    packet.readFloat();
+                    packet.readFloat();
+                    packet.readFloat();
+                    packet.readFloat();
+                }
+                case DATA_RESOLVABLE_PROFILE -> {
+                    if (items == null) {
+                        return new Data(id, flags, pose, ticksFrozen, airSupply, hasCustomName, customName,
+                                customNameVisible, livingFlags, health, hasItemStack, itemStack, mainHand,
+                                skinLayers, absorption, attachedTarget);
+                    }
+                    items.skipResolvableProfile(packet);
+                }
+                case DATA_HUMANOID_ARM -> {
+                    int value = packet.readVarInt();
+                    if (index == 15) {
+                        mainHand = value;
+                    }
+                }
                 default -> {
-                    return new Data(id, flags, pose);
+                    // Animal/variant holders (21..32) and enum states (35..38) are single VarInts.
+                    if ((serializer >= DATA_CAT_VARIANT && serializer <= DATA_ZOMBIE_NAUTILUS_VARIANT)
+                            || (serializer >= DATA_SNIFFER_STATE && serializer <= DATA_WEATHERING_COPPER_STATE)) {
+                        packet.readVarInt();
+                    } else {
+                        return new Data(id, flags, pose, ticksFrozen, airSupply, hasCustomName, customName,
+                                customNameVisible, livingFlags, health, hasItemStack, itemStack, mainHand,
+                                skinLayers, absorption, attachedTarget);
+                    }
                 }
             }
         }
-        return new Data(id, flags, pose);
+        return new Data(id, flags, pose, ticksFrozen, airSupply, hasCustomName, customName, customNameVisible,
+                livingFlags, health, hasItemStack, itemStack, mainHand, skinLayers, absorption, attachedTarget);
     }
 
     /** Mth.unpackDegrees. */

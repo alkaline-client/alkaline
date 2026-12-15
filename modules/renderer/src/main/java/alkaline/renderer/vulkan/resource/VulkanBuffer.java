@@ -16,8 +16,6 @@ import org.lwjgl.vulkan.VkMemoryAllocateInfo;
 import org.lwjgl.vulkan.VkMappedMemoryRange;
 import org.lwjgl.vulkan.VkMemoryRequirements;
 import org.lwjgl.vulkan.VkPhysicalDevice;
-import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
-import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 
 import static org.lwjgl.system.MemoryUtil.memByteBuffer;
 import static org.lwjgl.vulkan.VK10.VK_SHARING_MODE_EXCLUSIVE;
@@ -31,8 +29,6 @@ import static org.lwjgl.vulkan.VK10.vkCreateBuffer;
 import static org.lwjgl.vulkan.VK10.vkDestroyBuffer;
 import static org.lwjgl.vulkan.VK10.vkFreeMemory;
 import static org.lwjgl.vulkan.VK10.vkGetBufferMemoryRequirements;
-import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties;
-import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceProperties;
 import static org.lwjgl.vulkan.VK10.vkFlushMappedMemoryRanges;
 import static org.lwjgl.vulkan.VK10.vkMapMemory;
 import static org.lwjgl.vulkan.VK10.vkUnmapMemory;
@@ -88,6 +84,7 @@ public final class VulkanBuffer implements RenderBuffer {
         validateSize(size);
         long buffer = 0;
         long memory = 0;
+        long allocatedSize = 0;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
@@ -100,12 +97,9 @@ public final class VulkanBuffer implements RenderBuffer {
 
             VkMemoryRequirements requirements = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device, buffer, requirements);
-            VkPhysicalDeviceMemoryProperties memoryProperties = VkPhysicalDeviceMemoryProperties.malloc(stack);
-            vkGetPhysicalDeviceMemoryProperties(physicalDevice, memoryProperties);
-            VkPhysicalDeviceProperties deviceProperties = VkPhysicalDeviceProperties.malloc(stack);
-            vkGetPhysicalDeviceProperties(physicalDevice, deviceProperties);
+            VulkanDeviceContext.CachedDeviceMemory memoryInfo = VulkanDeviceContext.cachedMemory(physicalDevice, device);
             MemoryType memoryType = findMemoryType(
-                    memoryProperties,
+                    memoryInfo,
                     requirements.memoryTypeBits(),
                     requiredMemoryProperties,
                     preferredMemoryProperties
@@ -123,6 +117,8 @@ public final class VulkanBuffer implements RenderBuffer {
             LongBuffer memoryAddress = stack.mallocLong(1);
             requireSuccess(vkAllocateMemory(device, allocation, null, memoryAddress), "vkAllocateMemory");
             memory = memoryAddress.get(0);
+            allocatedSize = requirements.size();
+            VulkanRenderer.recordVkMemoryAllocated(allocatedSize);
             requireSuccess(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
             long address = 0L;
             if (deviceAddress) {
@@ -133,7 +129,7 @@ public final class VulkanBuffer implements RenderBuffer {
                 }
             }
             VulkanBuffer created = new VulkanBuffer(device, buffer, memory, size, requirements.size(),
-                    memoryType.hostVisible(), memoryType.coherent(), deviceProperties.limits().nonCoherentAtomSize());
+                    memoryType.hostVisible(), memoryType.coherent(), memoryInfo.nonCoherentAtomSize);
             created.deviceAddress = address;
             return created;
         } catch (RuntimeException | Error failure) {
@@ -142,6 +138,9 @@ public final class VulkanBuffer implements RenderBuffer {
             }
             if (memory != 0) {
                 vkFreeMemory(device, memory, null);
+                if (allocatedSize > 0) {
+                    VulkanRenderer.recordVkMemoryFreed(allocatedSize);
+                }
             }
             throw failure;
         }
@@ -217,6 +216,7 @@ public final class VulkanBuffer implements RenderBuffer {
         }
         vkDestroyBuffer(device, buffer, null);
         vkFreeMemory(device, memory, null);
+        VulkanRenderer.recordVkMemoryFreed(allocationSize);
     }
 
     static void validateSize(long size) {
@@ -252,17 +252,17 @@ public final class VulkanBuffer implements RenderBuffer {
     }
 
     private static MemoryType findMemoryType(
-            VkPhysicalDeviceMemoryProperties properties,
+            VulkanDeviceContext.CachedDeviceMemory properties,
             int typeBits,
             int required,
             int preferred
     ) {
         MemoryType firstCompatible = null;
-        for (int index = 0; index < properties.memoryTypeCount(); index++) {
+        for (int index = 0; index < properties.memoryTypeCount; index++) {
             if ((typeBits & (1 << index)) == 0) {
                 continue;
             }
-            int flags = properties.memoryTypes(index).propertyFlags();
+            int flags = properties.memoryTypeFlags[index];
             if ((flags & required) != required) {
                 continue;
             }

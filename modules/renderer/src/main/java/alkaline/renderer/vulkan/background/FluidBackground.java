@@ -31,6 +31,8 @@ public final class FluidBackground implements MenuBackground {
     private static final int MAX_STEPS_PER_FRAME = 3;
     private static final int PRESSURE_ITERATIONS = 18;
     private static final int MAX_SIMULATION_ROWS = 384;
+    private int pressureIterations = PRESSURE_ITERATIONS;
+    private int maxSimulationRows = MAX_SIMULATION_ROWS;
 
     private static final int MODE_INIT = 0;
     private static final int MODE_ADVECT = 1;
@@ -110,12 +112,18 @@ public final class FluidBackground implements MenuBackground {
         pointerY = y;
     }
 
+    /** Adjusts solver iterations and maximum simulation height; applied cleanly in the next {@link #beforeFrame}. */
+    public void setQuality(int pressureIterations, int maxSimulationRows) {
+        this.pressureIterations = Math.max(6, Math.min(18, pressureIterations));
+        this.maxSimulationRows = Math.max(128, Math.min(384, maxSimulationRows));
+    }
+
     @Override
     public void beforeFrame(int width, int height) {
         if (width <= 0 || height <= 0) {
             return;
         }
-        int rows = Math.min(MAX_SIMULATION_ROWS, Math.max(64, height / 2));
+        int rows = Math.min(maxSimulationRows, Math.max(64, height / 2));
         int columns = Math.max(64, Math.round(rows * width / (float) height));
         if (fields[0] == null || fields[0].width() != columns || fields[0].height() != rows) {
             closeFields();
@@ -136,7 +144,7 @@ public final class FluidBackground implements MenuBackground {
             return;
         }
         simulate(frame, seconds);
-        frame.beginRendering(scene, false, 0f, 0f, 0f, 1f);
+        frame.beginRendering(scene, VulkanFrame.LoadOp.DONT_CARE, 0f, 0f, 0f, 1f);
         drawComposite(frame, composite, scene.width(), scene.height(), seconds);
     }
 
@@ -177,7 +185,7 @@ public final class FluidBackground implements MenuBackground {
             boolean stir = index == 0 && (pendingDeltaX != 0f || pendingDeltaY != 0f);
             float stepSeconds = (stepsDone + index + 1) / (float) STEPS_PER_SECOND;
             pass(frame, MODE_ADVECT, stepSeconds, stir);
-            for (int iteration = 0; iteration < PRESSURE_ITERATIONS; iteration++) {
+            for (int iteration = 0; iteration < pressureIterations; iteration++) {
                 pass(frame, MODE_PRESSURE, stepSeconds, false);
             }
             pass(frame, MODE_PROJECT, stepSeconds, stir);
@@ -216,7 +224,7 @@ public final class FluidBackground implements MenuBackground {
                 .putFloat(24, 1f / STEPS_PER_SECOND).putFloat(28, seconds).putFloat(32, aspect)
                 .putInt(36, mode).putFloat(40, stir ? 1f : 0f).putFloat(44, 0f);
         push.limit(STEP_BYTES);
-        frame.beginRendering(target, false, 0f, 0f, 0f, 0f);
+        frame.beginRendering(target, VulkanFrame.LoadOp.DONT_CARE, 0f, 0f, 0f, 0f);
         frame.bindPipeline(step);
         frame.bindImage(source);
         frame.pushConstants(push);

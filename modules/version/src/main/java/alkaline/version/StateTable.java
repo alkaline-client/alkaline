@@ -65,6 +65,7 @@ public final class StateTable {
     private final List<String> fluids = new ArrayList<>();
     private final List<SoundType> soundTypes = new ArrayList<>();
     private final List<String> soundSets = new ArrayList<>();
+    private Map<String, SoundType> defaultSoundSets = Map.of();
 
     private StateTable(int states, int blocks) {
         light = new byte[states];
@@ -146,10 +147,19 @@ public final class StateTable {
 
     /**
      * The state's {@code block_sound_set} registry entry (26.4 on; {@code none} for silent blocks), or null for
-     * releases that carry {@link #soundType(int)} instead. The entry's sounds arrive in the server's registry data.
+     * releases that carry {@link #soundType(int)} instead. The entry's sounds arrive in the server's registry data
+     * and fall back to {@link #defaultSoundSet(String)}.
      */
     public String soundSet(int state) {
         return soundSets.isEmpty() ? null : soundSets.get(soundSet[state]);
+    }
+
+    /**
+     * Vanilla default sounds for a 26.4+ {@code block_sound_set} registry entry, extracted from the release's
+     * built-in data pack, or null when absent.
+     */
+    public SoundType defaultSoundSet(String name) {
+        return name == null ? null : defaultSoundSets.get(name);
     }
 
     /** Fluid name ({@code empty}, {@code water}, {@code flowing_water}, {@code lava}, {@code flowing_lava}). */
@@ -288,6 +298,17 @@ public final class StateTable {
                 table.maxHorizontalOffset[id] = number(offset.get("maxHorizontal"));
                 table.maxVerticalOffset[id] = number(offset.get("maxVertical"));
             }
+        }
+        if (top.get("soundSets") instanceof Map<?, ?> rawSets && !rawSets.isEmpty()) {
+            Map<String, SoundType> defaults = new java.util.HashMap<>(rawSets.size() * 2);
+            for (Map.Entry<?, ?> entry : rawSets.entrySet()) {
+                Map<String, Object> sound = Bundle.object(entry.getValue(), "sound set");
+                defaults.put(((String) entry.getKey()).intern(), new SoundType(
+                        Bundle.string(sound, "break"), Bundle.string(sound, "step"),
+                        Bundle.string(sound, "place"), Bundle.string(sound, "hit"), Bundle.string(sound, "fall"),
+                        number(sound.get("volume")), number(sound.get("pitch"))));
+            }
+            table.defaultSoundSets = Map.copyOf(defaults);
         }
         return table;
     }

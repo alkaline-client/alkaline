@@ -19,12 +19,16 @@ final class PacketIds {
     // ---- login ------------------------------------------------------------------------------------------
     final int loginDisconnect;
     final int loginHello;
+    final int loginKeyIn;
     final int loginFinished;
     final int loginCompression;
+    final int loginSetupCompression;
+    final int loginApplyOptions;
     final int loginCustomQuery;
     final int loginCookieRequest;
     final int loginHelloOut;
     final int loginKey;
+    final int loginOptionsApplied;
     final int loginCustomQueryAnswer;
     final int loginAcknowledged;
     final int loginCookieResponse;
@@ -38,6 +42,7 @@ final class PacketIds {
     final int configPing;
     final int configRegistryData;
     final int configResourcePackPush;
+    final int configResourcePackPop;
     final int configStoreCookie;
     final int configTransfer;
     final int configEnabledFeatures;
@@ -64,6 +69,7 @@ final class PacketIds {
     final int playChunkBatchStart;
     final int playChunkBatchFinished;
     final int playLevelChunk;
+    final int playChunksBiomes;
     final int playForgetChunk;
     final int playLightUpdate;
     final int playBlockUpdate;
@@ -77,6 +83,7 @@ final class PacketIds {
     final int playSystemChat;
     final int playCustomPayload;
     final int playResourcePackPush;
+    final int playResourcePackPop;
     final int playCookieRequest;
     final int playStoreCookie;
     final int playTransfer;
@@ -87,6 +94,8 @@ final class PacketIds {
     final int playPlayerInventory;
     final int playCursorItem;
     final int playOpenScreen;
+    final int playMountScreenOpen;
+    final int playMerchantOffers;
     final int playContainerClose;
     final int playContainerData;
     final int playHeldSlot;
@@ -95,6 +104,7 @@ final class PacketIds {
     final int playDeleteChat;
     final int playUpdateAttributes;
     final int playSetEntityMotion;
+    final int playAddEntityMotion;
     final int playExplode;
     final int playPlayerAbilities;
     final int playUpdateMobEffect;
@@ -118,6 +128,8 @@ final class PacketIds {
     final int playSetBorderCenter;
     final int playSetBorderLerpSize;
     final int playSetBorderSize;
+    final int playSetBorderWarningDelay;
+    final int playSetBorderWarningDistance;
     final int playPlayerInfoUpdate;
     final int playPlayerInfoRemove;
     final int playSetObjective;
@@ -141,9 +153,34 @@ final class PacketIds {
     final int playLevelEvent;
     final int playBlockEvent;
     final int playBlockEntityData;
+    final int playBundleDelimiter;
+    final int playBlockChangedAck;
+    final int playBlockDestruction;
+    final int playSetPassengers;
+    final int playSetEntityLink;
+    final int playTakeItemEntity;
+    final int playOpenSignEditor;
+    final int playPlayerCombatKill;
+    final int playPlayerLookAt;
+    final int playSetCamera;
+    final int playCommandSuggestions;
+    final int playMapItemData;
 
     // ---- play, serverbound ------------------------------------------------------------------------------
     final int playAcceptTeleportation;
+    final int playAttack;
+    final int playInteract;
+    final int playPunch;
+    final int playUseItemOn;
+    final int playUseItem;
+    final int playSignUpdate;
+    final int playCommandSuggestion;
+    final int playContainerButtonClick;
+    final int playRenameItem;
+    final int playSelectTrade;
+    final int playSetBeacon;
+    final int playPickItemFromBlock;
+    final int playPickItemFromEntity;
     final int playPlayerInput;
     final int playPlayerCommand;
     final int playClientCommand;
@@ -152,6 +189,8 @@ final class PacketIds {
     final int playMovePosRot;
     final int playMoveRot;
     final int playMoveStatusOnly;
+    final int playMoveVehicle;
+    final int playPaddleBoat;
     final int playClientTickEnd;
     final int playPlayerLoaded;
     final int playChunkBatchReceived;
@@ -174,13 +213,17 @@ final class PacketIds {
         intention = table.require("handshake", OUT, "intention");
 
         loginDisconnect = table.require("login", IN, "login_disconnect");
-        loginHello = table.require("login", IN, "hello");
+        loginHello = table.id("login", IN, "hello");
+        loginKeyIn = table.id("login", IN, "key");
         loginFinished = table.require("login", IN, "login_finished");
-        loginCompression = table.require("login", IN, "login_compression");
+        loginCompression = table.id("login", IN, "login_compression");
+        loginSetupCompression = table.id("login", IN, "setup_compression");
+        loginApplyOptions = table.id("login", IN, "apply_options");
         loginCustomQuery = table.require("login", IN, "custom_query");
         loginCookieRequest = table.id("login", IN, "cookie_request");
         loginHelloOut = table.require("login", OUT, "hello");
         loginKey = table.require("login", OUT, "key");
+        loginOptionsApplied = table.id("login", OUT, "options_applied");
         loginCustomQueryAnswer = table.require("login", OUT, "custom_query_answer");
         loginAcknowledged = table.require("login", OUT, "login_acknowledged");
         loginCookieResponse = table.id("login", OUT, "cookie_response");
@@ -193,6 +236,7 @@ final class PacketIds {
         configPing = table.require("configuration", IN, "ping");
         configRegistryData = table.require("configuration", IN, "registry_data");
         configResourcePackPush = table.id("configuration", IN, "resource_pack_push");
+        configResourcePackPop = table.id("configuration", IN, "resource_pack_pop");
         configStoreCookie = table.id("configuration", IN, "store_cookie");
         configTransfer = table.id("configuration", IN, "transfer");
         configEnabledFeatures = table.require("configuration", IN, "update_enabled_features");
@@ -218,6 +262,7 @@ final class PacketIds {
         playChunkBatchStart = table.require("play", IN, "chunk_batch_start");
         playChunkBatchFinished = table.require("play", IN, "chunk_batch_finished");
         playLevelChunk = table.require("play", IN, "level_chunk_with_light");
+        playChunksBiomes = table.id("play", IN, "chunks_biomes");
         playForgetChunk = table.require("play", IN, "forget_level_chunk");
         playLightUpdate = table.require("play", IN, "light_update");
         playBlockUpdate = table.require("play", IN, "block_update");
@@ -231,6 +276,7 @@ final class PacketIds {
         playSystemChat = table.require("play", IN, "system_chat");
         playCustomPayload = table.require("play", IN, "custom_payload");
         playResourcePackPush = table.id("play", IN, "resource_pack_push");
+        playResourcePackPop = table.id("play", IN, "resource_pack_pop");
         playCookieRequest = table.id("play", IN, "cookie_request");
         playStoreCookie = table.id("play", IN, "store_cookie");
         playTransfer = table.id("play", IN, "transfer");
@@ -241,6 +287,8 @@ final class PacketIds {
         playPlayerInventory = table.require("play", IN, "set_player_inventory");
         playCursorItem = table.require("play", IN, "set_cursor_item");
         playOpenScreen = table.require("play", IN, "open_screen");
+        playMountScreenOpen = table.id("play", IN, "mount_screen_open");
+        playMerchantOffers = table.id("play", IN, "merchant_offers");
         playContainerClose = table.require("play", IN, "container_close");
         playContainerData = table.require("play", IN, "container_set_data");
         playHeldSlot = table.require("play", IN, "set_held_slot");
@@ -249,6 +297,7 @@ final class PacketIds {
         playDeleteChat = table.id("play", IN, "delete_chat");
         playUpdateAttributes = table.require("play", IN, "update_attributes");
         playSetEntityMotion = table.require("play", IN, "set_entity_motion");
+        playAddEntityMotion = table.id("play", IN, "add_entity_motion");
         playExplode = table.require("play", IN, "explode");
         playPlayerAbilities = table.require("play", IN, "player_abilities");
         playUpdateMobEffect = table.require("play", IN, "update_mob_effect");
@@ -272,6 +321,8 @@ final class PacketIds {
         playSetBorderCenter = table.require("play", IN, "set_border_center");
         playSetBorderLerpSize = table.require("play", IN, "set_border_lerp_size");
         playSetBorderSize = table.require("play", IN, "set_border_size");
+        playSetBorderWarningDelay = table.id("play", IN, "set_border_warning_delay");
+        playSetBorderWarningDistance = table.id("play", IN, "set_border_warning_distance");
         playPlayerInfoUpdate = table.require("play", IN, "player_info_update");
         playPlayerInfoRemove = table.require("play", IN, "player_info_remove");
         playSetObjective = table.require("play", IN, "set_objective");
@@ -295,8 +346,33 @@ final class PacketIds {
         playLevelEvent = table.require("play", IN, "level_event");
         playBlockEvent = table.require("play", IN, "block_event");
         playBlockEntityData = table.require("play", IN, "block_entity_data");
+        playBundleDelimiter = table.id("play", IN, "bundle_delimiter");
+        playBlockChangedAck = table.require("play", IN, "block_changed_ack");
+        playBlockDestruction = table.require("play", IN, "block_destruction");
+        playSetPassengers = table.require("play", IN, "set_passengers");
+        playSetEntityLink = table.id("play", IN, "set_entity_link");
+        playTakeItemEntity = table.id("play", IN, "take_item_entity");
+        playOpenSignEditor = table.id("play", IN, "open_sign_editor");
+        playPlayerCombatKill = table.id("play", IN, "player_combat_kill");
+        playPlayerLookAt = table.id("play", IN, "player_look_at");
+        playSetCamera = table.id("play", IN, "set_camera");
+        playCommandSuggestions = table.id("play", IN, "command_suggestions");
+        playMapItemData = table.id("play", IN, "map_item_data");
 
         playAcceptTeleportation = table.require("play", OUT, "accept_teleportation");
+        playAttack = table.require("play", OUT, "attack");
+        playInteract = table.require("play", OUT, "interact");
+        playPunch = table.require("play", OUT, "punch");
+        playUseItemOn = table.require("play", OUT, "use_item_on");
+        playUseItem = table.require("play", OUT, "use_item");
+        playSignUpdate = table.id("play", OUT, "sign_update");
+        playCommandSuggestion = table.id("play", OUT, "command_suggestion");
+        playContainerButtonClick = table.id("play", OUT, "container_button_click");
+        playRenameItem = table.id("play", OUT, "rename_item");
+        playSelectTrade = table.id("play", OUT, "select_trade");
+        playSetBeacon = table.id("play", OUT, "set_beacon");
+        playPickItemFromBlock = table.id("play", OUT, "pick_item_from_block");
+        playPickItemFromEntity = table.id("play", OUT, "pick_item_from_entity");
         playPlayerInput = table.require("play", OUT, "player_input");
         playPlayerCommand = table.require("play", OUT, "player_command");
         playClientCommand = table.require("play", OUT, "client_command");
@@ -305,6 +381,8 @@ final class PacketIds {
         playMovePosRot = table.require("play", OUT, "move_player_pos_rot");
         playMoveRot = table.require("play", OUT, "move_player_rot");
         playMoveStatusOnly = table.require("play", OUT, "move_player_status_only");
+        playMoveVehicle = table.id("play", OUT, "move_vehicle");
+        playPaddleBoat = table.id("play", OUT, "paddle_boat");
         playClientTickEnd = table.require("play", OUT, "client_tick_end");
         playPlayerLoaded = table.require("play", OUT, "player_loaded");
         playChunkBatchReceived = table.require("play", OUT, "chunk_batch_received");

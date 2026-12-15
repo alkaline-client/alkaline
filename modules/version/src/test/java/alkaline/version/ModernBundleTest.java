@@ -17,9 +17,50 @@ class ModernBundleTest {
         assertEquals("34", DATA.assetIndex());
         assertEquals(-4, DATA.minSectionY());
         assertEquals(19, DATA.maxSectionY());
+        assertEquals("26.3", DATA.displayName());
         assertEquals("26.3", VersionData.release(Family.MODERN, 777));
         assertEquals("1.8.9", VersionData.release(Family.LEGACY, 47));
         assertEquals(null, VersionData.release(Family.LEGACY, 777));
+        VersionData modern = VersionData.load("26.4");
+        assertEquals(778, modern.protocol());
+        assertEquals("modern", modern.displayName());
+        assertEquals("26.4", VersionData.release(Family.MODERN, 778));
+        int pick = modern.registries().get("item").id("diamond_pickaxe");
+        ItemTable.Facts pickFacts = modern.items().facts(pick);
+        assertEquals(1561, pickFacts.maxDamage());
+        assertTrue(pickFacts.tool() != null && !pickFacts.tool().rules().isEmpty());
+    }
+
+    @Test
+    void downloadsAndSoundSetDefaultsBakedPerVersion() {
+        for (String id : new String[]{"1.8.9", "26.3", "26.4"}) {
+            VersionData data = VersionData.load(id);
+            VersionData.Downloads downloads = data.downloads();
+            assertTrue(downloads != null, id + " missing downloads");
+            assertTrue(downloads.client() != null && downloads.client().sha1().length() == 40
+                    && downloads.client().size() > 0 && downloads.client().url().startsWith("https://"),
+                    id + " invalid client download");
+            assertTrue(downloads.assetIndex() != null && downloads.assetIndex().sha1().length() == 40
+                    && downloads.assetIndex().size() > 0 && downloads.assetIndex().url().startsWith("https://"),
+                    id + " invalid assetIndex download");
+        }
+        assertEquals("1.8", VersionData.load("1.8.9").assetIndex());
+        assertEquals("34", VersionData.load("26.3").assetIndex());
+        assertEquals("36", VersionData.load("26.4").assetIndex());
+
+        // 26.4 replaces inline SoundType with block_sound_set defaults baked from data/minecraft/block_sound_set/.
+        VersionData v264 = VersionData.load("26.4");
+        StateTable states264 = v264.blocks().states();
+        int brittleIce = v264.blocks().defaultState(v264.registries().get("block").id("brittle_ice"));
+        assertEquals("brittle_ice", states264.soundSet(brittleIce));
+        assertEquals("block.brittle_ice.step", states264.defaultSoundSet("brittle_ice").step());
+        assertEquals("block.wool.step", states264.defaultSoundSet("fire").step());
+        assertEquals("block.fire.extinguish", states264.defaultSoundSet("fire").breakSound());
+        assertEquals("block.grass.step", states264.defaultSoundSet("crop").step());
+        assertEquals("block.big_dripleaf.step", states264.defaultSoundSet("lily_pad").step());
+        assertEquals("", states264.defaultSoundSet("cactus_flower").step());
+        assertEquals(0.3F, states264.defaultSoundSet("anvil").volume());
+        assertEquals(1.5F, states264.defaultSoundSet("metal").pitch());
     }
 
     @Test

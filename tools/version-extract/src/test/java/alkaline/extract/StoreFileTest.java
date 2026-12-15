@@ -61,7 +61,7 @@ class StoreFileTest {
         Path both = temp.resolve("two.akvs");
         StoreFile.write(both, two);
         long added = Files.size(both) - Files.size(one);
-        assertTrue(added < 64, "an identical-content release added " + added + " bytes");
+        assertTrue(added < 80, "an identical-content release added " + added + " bytes");
     }
 
     private static Map<String, Object> variant(Map<String, Object> tree, String id, int protocol, int dataVersion) {

@@ -42,8 +42,8 @@ public final class VulkanStaticBuffer extends VulkanTrackedResource implements A
         owner.closeStaticBuffer(this);
     }
 
-    void release() {
-        requestRelease();
+    void release(long completed) {
+        requestRelease(completed);
     }
 
     @Override

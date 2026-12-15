@@ -141,6 +141,14 @@ public final class PacketBuffer {
         return bytes;
     }
 
+    /** Returns a zero-copy buffer view over the next {@code length} bytes and advances past them. */
+    public PacketBuffer slice(int length) throws IOException {
+        need(length);
+        PacketBuffer view = new PacketBuffer(data, position, length);
+        position += length;
+        return view;
+    }
+
     /** A byte array prefixed with its VarInt length. */
     public byte[] readByteArray(int maxLength) throws IOException {
         int length = readVarInt();

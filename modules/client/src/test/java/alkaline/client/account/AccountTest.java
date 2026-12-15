@@ -53,6 +53,19 @@ class AccountTest {
         assertTrue(accounts.session().accessToken().isEmpty());
         assertTrue(accounts.state() instanceof AccountManager.State.SignedIn);
         assertFalse(Files.exists(directory.resolve("account.json")));
+
+        // Offline launcher placeholder tokens ("0", legacy userType) stay offline without writing account.json.
+        assertTrue(accounts.useLauncherAccount("PrismOffline", "1111-2222", "0", "msa"));
+        assertEquals("PrismOffline", accounts.session().profile().name());
+        assertEquals("11112222", accounts.session().profile().uuid());
+        assertTrue(accounts.session().accessToken().isEmpty());
+        assertFalse(Files.exists(directory.resolve("account.json")));
+
+        assertTrue(accounts.useLauncherAccount("LegacyPlayer", "3333-4444", "deadbeef", "legacy"));
+        assertEquals("LegacyPlayer", accounts.session().profile().name());
+        assertEquals("33334444", accounts.session().profile().uuid());
+        assertTrue(accounts.session().accessToken().isEmpty());
+        assertFalse(Files.exists(directory.resolve("account.json")));
     }
 
     /** Review finding B4: a restore that finishes after sign-out must not save the token or sign the player in. */

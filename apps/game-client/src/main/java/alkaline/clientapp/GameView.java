@@ -1,5 +1,6 @@
 package alkaline.clientapp;
 
+import alkaline.client.hardware.HardwareTuning;
 import alkaline.client.settings.ClientSettings;
 import alkaline.config.ConfigSnapshot;
 import alkaline.game.entity.Entity;
@@ -121,6 +122,7 @@ final class GameView implements MenuBackground {
     private int[] damageStage = new int[8];
     private SectionStreamer streamer;
     private ClientWorld streamed;
+    private HardwareTuning activeTuning;
     private Weather weather;
     private RainSource rainSource;
     /**
@@ -629,6 +631,7 @@ final class GameView implements MenuBackground {
                 world.setOcclusionCulling(OCCLUSION_CULLING);
             }
             streamer = new SectionStreamer(new Source(current), palette, world);
+            applyTuningToWorld();
             weather = new Weather(current);
             rainSource = new RainSource(current);
             particles.clear();
@@ -653,6 +656,49 @@ final class GameView implements MenuBackground {
     @Override
     public void render(VulkanFrame frame, VulkanRenderTarget scene, float partialTick) {
         renderScene(frame, scene, partialTick);
+    }
+
+    /** Applies dynamic runtime budgets and effect quality from the hardware profile tuner. */
+    void applyTuning(HardwareTuning tuning) {
+        if (tuning == null || tuning.equals(this.activeTuning)) {
+            return;
+        }
+        this.activeTuning = tuning;
+        applyTuningToWorld();
+    }
+
+    private void applyTuningToWorld() {
+        HardwareTuning tuning = this.activeTuning;
+        if (tuning == null) {
+            return;
+        }
+        if (streamer != null) {
+            streamer.setWorkerCount(tuning.meshWorkers());
+        }
+        if (world != null) {
+            world.setUploadBudgetBytes(tuning.uploadBudgetBytes());
+            world.setSortBudgetQuads(tuning.sortBudgetQuads());
+            world.setWeatherRange(tuning.weatherRange());
+            world.setOcclusionCulling(OCCLUSION_CULLING && tuning.occlusionCulling());
+        }
+        particles.limit(tuning.particleLimit());
+        entities.uploadCap(tuning.entityUploadCap());
+    }
+
+    int meshPending() {
+        return streamer != null ? streamer.pendingCount() : 0;
+    }
+
+    int visibleSections() {
+        return world != null ? world.visibleSections() : 0;
+    }
+
+    int pendingUploads() {
+        return world != null ? world.pendingUploads() : 0;
+    }
+
+    String geometryStats() {
+        return world != null ? world.geometryStats() : null;
     }
 
     @Override

@@ -109,18 +109,40 @@ private val AlkalineShapes = Shapes(
     small = RoundedCornerShape(10.dp),
     medium = RoundedCornerShape(16.dp),
     large = RoundedCornerShape(24.dp),
+    largeIncreased = RoundedCornerShape(28.dp),
     extraLarge = RoundedCornerShape(32.dp),
+    extraLargeIncreased = RoundedCornerShape(36.dp),
+    extraExtraLarge = RoundedCornerShape(44.dp),
 )
 
-private fun alkalineTypography(): Typography {
+/** Standard Material 3 Expressive spacing and sizing tokens shared across menus and HUD. */
+object AlkalineSpacing {
+    val xs = 4.dp
+    val sm = 8.dp
+    val md = 12.dp
+    val lg = 16.dp
+    val xl = 24.dp
+    val xxl = 32.dp
+    val touchTarget = 40.dp
+    val panelRadius = 24.dp
+    val segmentedGap = 2.dp
+    val segmentedInner = 6.dp
+    val hudMargin = 12.dp
+    val hudStep = 40.dp
+}
+
+/** Tabular numerals for live readouts, timers, coordinates, and slider values so digits do not jitter. */
+fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")
+
+private val AlkalineTypography: Typography by lazy(LazyThreadSafetyMode.PUBLICATION) {
     val base = Typography()
     val text = AlkalineFonts.text
     val title = AlkalineFonts.title
     val display = AlkalineFonts.display
-    return Typography(
+    Typography(
         displayLarge = base.displayLarge.copy(fontFamily = display),
         displayMedium = base.displayMedium.copy(fontFamily = display),
-        displaySmall = base.displaySmall.copy(fontFamily = display, fontWeight = FontWeight.Black, letterSpacing = 6.sp),
+        displaySmall = base.displaySmall.copy(fontFamily = display, fontWeight = FontWeight.SemiBold),
         headlineLarge = base.headlineLarge.copy(fontFamily = title, fontWeight = FontWeight.SemiBold),
         headlineMedium = base.headlineMedium.copy(fontFamily = title, fontWeight = FontWeight.SemiBold),
         headlineSmall = base.headlineSmall.copy(fontFamily = title, fontWeight = FontWeight.SemiBold),
@@ -133,6 +155,21 @@ private fun alkalineTypography(): Typography {
         labelLarge = base.labelLarge.copy(fontFamily = text, fontWeight = FontWeight.SemiBold, letterSpacing = 0.2.sp),
         labelMedium = base.labelMedium.copy(fontFamily = text, fontWeight = FontWeight.Medium),
         labelSmall = base.labelSmall.copy(fontFamily = text, fontWeight = FontWeight.Medium),
+        displayLargeEmphasized = base.displayLargeEmphasized.copy(fontFamily = display),
+        displayMediumEmphasized = base.displayMediumEmphasized.copy(fontFamily = display),
+        displaySmallEmphasized = base.displaySmallEmphasized.copy(fontFamily = display, fontWeight = FontWeight.Bold),
+        headlineLargeEmphasized = base.headlineLargeEmphasized.copy(fontFamily = title, fontWeight = FontWeight.Bold),
+        headlineMediumEmphasized = base.headlineMediumEmphasized.copy(fontFamily = title, fontWeight = FontWeight.Bold),
+        headlineSmallEmphasized = base.headlineSmallEmphasized.copy(fontFamily = title, fontWeight = FontWeight.Bold),
+        titleLargeEmphasized = base.titleLargeEmphasized.copy(fontFamily = title, fontWeight = FontWeight.Bold),
+        titleMediumEmphasized = base.titleMediumEmphasized.copy(fontFamily = text, fontWeight = FontWeight.Bold),
+        titleSmallEmphasized = base.titleSmallEmphasized.copy(fontFamily = text, fontWeight = FontWeight.Bold),
+        bodyLargeEmphasized = base.bodyLargeEmphasized.copy(fontFamily = text, fontWeight = FontWeight.Medium),
+        bodyMediumEmphasized = base.bodyMediumEmphasized.copy(fontFamily = text, fontWeight = FontWeight.Medium),
+        bodySmallEmphasized = base.bodySmallEmphasized.copy(fontFamily = text, fontWeight = FontWeight.Medium),
+        labelLargeEmphasized = base.labelLargeEmphasized.copy(fontFamily = text, fontWeight = FontWeight.Bold, letterSpacing = 0.2.sp),
+        labelMediumEmphasized = base.labelMediumEmphasized.copy(fontFamily = text, fontWeight = FontWeight.SemiBold),
+        labelSmallEmphasized = base.labelSmallEmphasized.copy(fontFamily = text, fontWeight = FontWeight.SemiBold),
     )
 }
 
@@ -144,7 +181,7 @@ fun AlkalineTheme(theme: ClientSettings.Theme = ClientSettings.Theme.MONET_DARK,
         colorScheme = AlkalineThemes.colorScheme(theme),
         motionScheme = MotionScheme.expressive(),
         shapes = AlkalineShapes,
-        typography = alkalineTypography(),
+        typography = AlkalineTypography,
         content = content,
     )
 }

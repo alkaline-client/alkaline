@@ -14,6 +14,7 @@ import alkaline.renderer.vulkan.resource.VulkanPipeline;
 import alkaline.renderer.vulkan.resource.VulkanRenderer;
 import alkaline.renderer.vulkan.resource.VulkanSampledImage;
 import alkaline.renderer.vulkan.resource.VulkanStaticBuffer;
+import alkaline.renderer.vulkan.resource.VulkanTexture;
 import it.unimi.dsi.fastutil.Hash;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenCustomHashMap;
 import java.nio.ByteBuffer;
@@ -51,8 +52,12 @@ public final class ModelRenderer implements AutoCloseable {
 
     private final VulkanRenderer renderer;
     private static final int GLINT_PUSH_BYTES = 128;
+    private static final int DUAL_GLINT_PUSH_BYTES = 88;
+    private static final int DUAL_GLINT_PARAMS_BYTES = 96;
 
     private final VulkanPipeline pipeline;
+    private final VulkanPipeline arrayPipeline;
+    private final VulkanPipeline[] dualGlintPipelines;
     /** The same shaders with additive blending and no depth writes, for models uploaded with {@link #uploadAdditive}. */
     private VulkanPipeline additivePipeline;
     private final RenderTargetFormat target;
@@ -71,6 +76,7 @@ public final class ModelRenderer implements AutoCloseable {
     private VulkanSampledImage glintTexture;
     private long glintTime;
     private final ByteBuffer push;
+    private final long pushAddress;
     private final float[] matrices = new float[CuboidModel.MAX_PARTS * PoseMath.FLOATS_PER_PART];
     private final List<GpuModel> models = new ArrayList<>();
     private final List<VulkanSampledImage> frameTextures = new ArrayList<>();
@@ -93,6 +99,10 @@ public final class ModelRenderer implements AutoCloseable {
     private final SkeletonMatch skeleton = new SkeletonMatch();
     private int instanceCount;
     private int droppedInstances;
+    private boolean hasAdditive;
+    private int glintedCount;
+    private boolean sortNeeded;
+    private long lastSortKey;
     /** Whether the models submitted now ignore the two lights (flat color, like fixed-function with lighting off). */
     private boolean unlit;
 
@@ -111,9 +121,37 @@ public final class ModelRenderer implements AutoCloseable {
                 .blend(PipelineSpec.Blend.ALPHA)
                 .pushConstants(PUSH_BYTES)
                 .build());
+        arrayPipeline = renderer.createPipeline(modelSpec("model_array.vert", "model_array.frag", target)
+                .depth(true, true)
+                .blend(PipelineSpec.Blend.ALPHA)
+                .pushConstants(PUSH_BYTES)
+                .build());
+        VulkanPipeline dualGamma = renderer.createPipeline(modelSpec("model_glint_dual.vert", "model_glint_dual.frag", target)
+                .depth(true, false)
+                .blend(PipelineSpec.Blend.DODGE)
+                .sampledImages(2)
+                .pushConstants(DUAL_GLINT_PUSH_BYTES)
+                .gammaSpace()
+                .build());
+        VulkanPipeline dualLinear;
+        try {
+            dualLinear = renderer.createPipeline(modelSpec("model_glint_dual.vert", "model_glint_dual.frag", target)
+                    .depth(true, false)
+                    .blend(PipelineSpec.Blend.DODGE)
+                    .sampledImages(2)
+                    .pushConstants(DUAL_GLINT_PUSH_BYTES)
+                    .build());
+        } catch (RuntimeException | Error failure) {
+            dualGamma.close();
+            arrayPipeline.close();
+            pipeline.close();
+            throw failure;
+        }
+        dualGlintPipelines = new VulkanPipeline[]{dualGamma, dualLinear};
         this.target = target;
         prepare(GlintEffect.ITEM);
         push = MemoryUtil.memCalloc(Math.max(PUSH_BYTES, GLINT_PUSH_BYTES));
+        pushAddress = MemoryUtil.memAddress(push);
         normalize(light0);
         normalize(light1);
     }
@@ -190,6 +228,14 @@ public final class ModelRenderer implements AutoCloseable {
     }
 
     /**
+     * Uploads a cuboid model with pre-baked index variants for {@code commonMasks} (N01), so instances matching
+     * a hot visibility mask (such as armor slots) skip hidden-part triangles before vertex processing.
+     */
+    public GpuModel upload(CuboidModel model, long... commonMasks) {
+        return upload(ModelMesher.bake(Objects.requireNonNull(model, "model"), commonMasks), model);
+    }
+
+    /**
      * Draws the rigid instances submitted after this call at their flat color, without the two directional
      * lights; {@link #begin} turns it off again.
      */
@@ -226,9 +272,12 @@ public final class ModelRenderer implements AutoCloseable {
     }
 
     private GpuModel upload(BakedModel baked, CuboidModel cuboid) {
+        if (models.size() >= (1 << 13)) {
+            throw new IllegalStateException("Too many uploaded models for 13-bit model + 3-bit variant sort key.");
+        }
         VulkanStaticBuffer buffer = renderer.createStaticBuffer(baked.data());
         GpuModel gpu = new GpuModel(this, models.size(), cuboid, baked.partCount(), buffer, baked.vertexBytes(),
-                baked.indexCount());
+                baked.indexCount(), baked.variants());
         models.add(gpu);
         return gpu;
     }
@@ -257,6 +306,10 @@ public final class ModelRenderer implements AutoCloseable {
         skeleton.clear();
         frameTextures.clear();
         frameTextureSlots.clear();
+        hasAdditive = false;
+        glintedCount = 0;
+        sortNeeded = false;
+        lastSortKey = 0L;
         unlit = false;
     }
 
@@ -281,39 +334,98 @@ public final class ModelRenderer implements AutoCloseable {
      */
     public boolean submit(GpuModel model, VulkanSampledImage texture, ModelPose pose, float[] root,
                           int tintArgb, int overlayArgb, int lightRgb, GlintEffect glint, float glintTime) {
+        return submitInternal(model, texture, 0, pose, root, tintArgb, overlayArgb, lightRgb, glint, glintTime);
+    }
+
+    /**
+     * Submits a posed entity sampling {@code layer} from a shared 2D {@link VulkanTexture} array. Instances
+     * sharing the same model and array texture coalesce into one instanced draw even with distinct skins.
+     */
+    public boolean submitLayered(GpuModel model, VulkanTexture arrayTexture, int layer, ModelPose pose, float[] root,
+                                 int tintArgb, int overlayArgb, int lightRgb) {
+        if (arrayTexture.layers() <= 1) {
+            return submitInternal(model, arrayTexture, 0, pose, root, tintArgb, overlayArgb, lightRgb, null, 0f);
+        }
+        return submitInternal(model, arrayTexture, layer, pose, root, tintArgb, overlayArgb, lightRgb, null, 0f);
+    }
+
+    private boolean submitInternal(GpuModel model, VulkanSampledImage texture, int layer, ModelPose pose, float[] root,
+                                   int tintArgb, int overlayArgb, int lightRgb, GlintEffect glint, float glintTime) {
         if (frame == null) {
             throw new IllegalStateException("Call begin() before submitting entities.");
         }
         if (model.owner != this || model.model == null || pose.model() != model.model) {
             throw new IllegalArgumentException("Pose and model must match a cuboid model uploaded by this renderer.");
         }
-        int row;
+        int headerRow;
         if (instanceCount >= MAX_INSTANCES) {
-            row = -1;
+            headerRow = -1;
         } else if (skeletonRow >= 0 && skeleton.matches(pose, root)) {
-            row = skeletonRow;
+            headerRow = allocateHeader(PoseMath.visibleMask(pose), skeletonRow, layer);
         } else {
-            PoseMath.resolveAll(pose, root, matrices);
-            row = writeMatrices(model.partCount);
-            if (row >= 0) {
-                skeletonRow = row;
+            int parts = model.partCount;
+            long offset = frame.allocate((1L + (long) parts * 3L) * MATRIX_ROW_BYTES, MATRIX_ROW_BYTES);
+            if (offset < 0) {
+                headerRow = -1;
+            } else {
+                headerRow = (int) (offset / MATRIX_ROW_BYTES);
+                int matrixRow = headerRow + 1;
+                long pointer = frame.streamPointer(offset);
+                long visibleParts = PoseMath.visibleMask(pose);
+                MemoryUtil.memPutInt(pointer, (int) visibleParts);
+                MemoryUtil.memPutInt(pointer + 4, (int) (visibleParts >>> 32));
+                MemoryUtil.memPutInt(pointer + 8, matrixRow);
+                MemoryUtil.memPutInt(pointer + 12, layer);
+                PoseMath.resolveAll(pose, root, matrices);
+                long matrixPtr = pointer + MATRIX_ROW_BYTES;
+                int floats = parts * PoseMath.FLOATS_PER_PART;
+                for (int index = 0; index < floats; index++) {
+                    MemoryUtil.memPutFloat(matrixPtr + (long) index * Float.BYTES, matrices[index]);
+                }
+                skeletonRow = matrixRow;
                 skeleton.remember(pose, root);
+                return queueHeader(model, texture, headerRow, visibleParts, tintArgb, overlayArgb, lightRgb, glint,
+                        glintTime);
             }
         }
-        return queue(model, texture, row, PoseMath.visibleMask(pose), tintArgb, overlayArgb, lightRgb, glint,
-                glintTime);
+        return queueHeader(model, texture, headerRow, PoseMath.visibleMask(pose), tintArgb, overlayArgb, lightRgb,
+                glint, glintTime);
     }
 
-    /** Copies {@code parts} matrices from {@link #matrices} into the stream; their first row, or -1 when it is full. */
-    private int writeMatrices(int parts) {
-        long offset = frame.allocate((long) parts * PoseMath.FLOATS_PER_PART * Float.BYTES, MATRIX_ROW_BYTES);
+    /**
+     * Writes the column-major 4x4 transform of {@code partIndex} under {@code pose} and {@code root} into
+     * {@code outMat4}, reusing the already-resolved matrices from the current frame when {@code pose} and
+     * {@code root} match the active skeleton.
+     */
+    public void skeletonPart(ModelPose pose, float[] root, int partIndex, float[] outMat4) {
+        if (skeletonRow >= 0 && partIndex >= 0 && partIndex < pose.model().partCount()
+                && skeleton.matches(pose, root)) {
+            int base = partIndex * PoseMath.FLOATS_PER_PART;
+            for (int row = 0; row < 3; row++) {
+                for (int column = 0; column < 4; column++) {
+                    outMat4[column * 4 + row] = matrices[base + row * 4 + column];
+                }
+            }
+            outMat4[3] = 0f;
+            outMat4[7] = 0f;
+            outMat4[11] = 0f;
+            outMat4[15] = 1f;
+            return;
+        }
+        PoseMath.resolvePart(pose, root, partIndex, outMat4);
+    }
+
+    /** Allocates a standalone 16-byte header row pointing to {@code matrixRow}; returns header row or -1. */
+    private int allocateHeader(long visibleParts, int matrixRow, int layer) {
+        long offset = frame.allocate(MATRIX_ROW_BYTES, MATRIX_ROW_BYTES);
         if (offset < 0) {
             return -1;
         }
-        long pointer = frame.streamPointer(offset);
-        for (int index = 0; index < parts * PoseMath.FLOATS_PER_PART; index++) {
-            MemoryUtil.memPutFloat(pointer + (long) index * Float.BYTES, matrices[index]);
-        }
+        long header = frame.streamPointer(offset);
+        MemoryUtil.memPutInt(header, (int) visibleParts);
+        MemoryUtil.memPutInt(header + 4, (int) (visibleParts >>> 32));
+        MemoryUtil.memPutInt(header + 8, matrixRow);
+        MemoryUtil.memPutInt(header + 12, layer);
         return (int) (offset / MATRIX_ROW_BYTES);
     }
 
@@ -343,49 +455,64 @@ public final class ModelRenderer implements AutoCloseable {
         if (model.owner != this || model.partCount != 1 || root.length != 16) {
             throw new IllegalArgumentException("Rigid instances need a single-part model and a 4x4 matrix.");
         }
-        matrices[0] = root[0];
-        matrices[1] = root[4];
-        matrices[2] = root[8];
-        matrices[3] = root[12];
-        matrices[4] = root[1];
-        matrices[5] = root[5];
-        matrices[6] = root[9];
-        matrices[7] = root[13];
-        matrices[8] = root[2];
-        matrices[9] = root[6];
-        matrices[10] = root[10];
-        matrices[11] = root[14];
-        int row = instanceCount < MAX_INSTANCES ? writeMatrices(1) : -1;
-        return queue(model, texture, row, 1L, tintArgb, overlayArgb, lightRgb, glint, 0f);
+        int headerRow = -1;
+        if (instanceCount < MAX_INSTANCES) {
+            // Coalesce the 1-row header and 3-row affine matrix into one stream allocation for rigid models.
+            long offset = frame.allocate(4L * MATRIX_ROW_BYTES, MATRIX_ROW_BYTES);
+            if (offset >= 0) {
+                headerRow = (int) (offset / MATRIX_ROW_BYTES);
+                long pointer = frame.streamPointer(offset);
+                MemoryUtil.memPutInt(pointer, 1);
+                MemoryUtil.memPutInt(pointer + 4, 0);
+                MemoryUtil.memPutInt(pointer + 8, headerRow + 1);
+                MemoryUtil.memPutInt(pointer + 12, 0);
+                long m = pointer + MATRIX_ROW_BYTES;
+                MemoryUtil.memPutFloat(m, root[0]);
+                MemoryUtil.memPutFloat(m + 4, root[4]);
+                MemoryUtil.memPutFloat(m + 8, root[8]);
+                MemoryUtil.memPutFloat(m + 12, root[12]);
+                MemoryUtil.memPutFloat(m + 16, root[1]);
+                MemoryUtil.memPutFloat(m + 20, root[5]);
+                MemoryUtil.memPutFloat(m + 24, root[9]);
+                MemoryUtil.memPutFloat(m + 28, root[13]);
+                MemoryUtil.memPutFloat(m + 32, root[2]);
+                MemoryUtil.memPutFloat(m + 36, root[6]);
+                MemoryUtil.memPutFloat(m + 40, root[10]);
+                MemoryUtil.memPutFloat(m + 44, root[14]);
+            }
+        }
+        return queueHeader(model, texture, headerRow, 1L, tintArgb, overlayArgb, lightRgb, glint, 0f);
     }
 
-    /**
-     * Queues an instance whose matrices start at {@code matrixRow} (-1 when they could not be written): its header
-     * row holds the visible-part mask and that row, and the record points at the header.
-     */
-    private boolean queue(GpuModel model, VulkanSampledImage texture, int matrixRow, long visibleParts, int tintArgb,
-                          int overlayArgb, int lightRgb, GlintEffect glint, float glintTime) {
-        long offset = matrixRow >= 0 && instanceCount < MAX_INSTANCES ? frame.allocate(MATRIX_ROW_BYTES, MATRIX_ROW_BYTES) : -1L;
-        if (offset < 0) {
+    /** Queues an instance whose header row is already written at {@code headerRow} (-1 on budget failure). */
+    private boolean queueHeader(GpuModel model, VulkanSampledImage texture, int headerRow, long visibleParts,
+                                int tintArgb, int overlayArgb, int lightRgb, GlintEffect glint, float glintTime) {
+        if (headerRow < 0 || instanceCount >= MAX_INSTANCES) {
             droppedInstances++;
             return false;
         }
-        long header = frame.streamPointer(offset);
-        MemoryUtil.memPutInt(header, (int) visibleParts);
-        MemoryUtil.memPutInt(header + 4, (int) (visibleParts >>> 32));
-        MemoryUtil.memPutInt(header + 8, matrixRow);
-        MemoryUtil.memPutInt(header + 12, 0);
         int textureSlot = textureSlot(texture);
         int instance = instanceCount++;
         instanceModel[instance] = model.id;
-        instanceMatrixRow[instance] = (int) (offset / MATRIX_ROW_BYTES);
+        instanceMatrixRow[instance] = headerRow;
         instanceTint[instance] = abgr(tintArgb);
         instanceOverlay[instance] = abgr(overlayArgb);
         // The light word's alpha byte tells the shader to skip the directional lights (zero) or not (opaque).
         instanceLight[instance] = abgr((unlit ? 0 : 0xFF000000) | lightRgb);
         instanceGlint[instance] = glint;
         instanceGlintTime[instance] = glintTime;
-        sortKeys[instance] = ((long) model.id << 48) | ((long) textureSlot << 32) | instance;
+        hasAdditive |= model.additive;
+        if (glint != null) {
+            glintedCount++;
+        }
+        int variant = model.variantFor(visibleParts);
+        int modelVariant = (model.id << 3) | variant;
+        long sortKey = ((long) modelVariant << 48) | ((long) textureSlot << 32) | instance;
+        if (instance > 0 && (sortKey < lastSortKey)) {
+            sortNeeded = true;
+        }
+        lastSortKey = sortKey;
+        sortKeys[instance] = sortKey;
         return true;
     }
 
@@ -404,7 +531,9 @@ public final class ModelRenderer implements AutoCloseable {
             droppedInstances += instanceCount;
             return;
         }
-        Arrays.sort(sortKeys, 0, instanceCount);
+        if (sortNeeded) {
+            Arrays.sort(sortKeys, 0, instanceCount);
+        }
         long instances = target.streamPointer(instancesOffset);
         for (int sorted = 0; sorted < instanceCount; sorted++) {
             int instance = (int) (sortKeys[sorted] & 0xFFFF_FFFFL);
@@ -415,36 +544,39 @@ public final class ModelRenderer implements AutoCloseable {
             MemoryUtil.memPutInt(position + 12, instanceLight[instance]);
         }
 
-        push.clear();
-        for (int index = 0; index < 16; index++) {
-            push.putFloat(index * 4, viewProjection[index]);
-        }
-        push.putLong(72, target.streamAddress(0));
-        push.putFloat(80, light0[0]);
-        push.putFloat(84, light0[1]);
-        push.putFloat(88, light0[2]);
-        push.putFloat(92, linearOutput ? 1f : 0f);
-        push.putFloat(96, light1[0]);
-        push.putFloat(100, light1[1]);
-        push.putFloat(104, light1[2]);
-        push.putFloat(108, ambient);
         long fogOffset = target.allocate(FOG_BYTES, 16);
         if (fogOffset < 0) {
             droppedInstances += instanceCount;
             return;
         }
-        ByteBuffer fogBlock = target.stream();
+        long fogPtr = target.streamPointer(fogOffset);
         for (int index = 0; index < fog.length; index++) {
-            fogBlock.putFloat((int) fogOffset + index * Float.BYTES, fog[index]);
+            MemoryUtil.memPutFloat(fogPtr + (long) index * Float.BYTES, fog[index]);
         }
-        fogBlock.putFloat((int) fogOffset + 28, 0f);
-        push.putLong(112, target.streamAddress(fogOffset));
+        MemoryUtil.memPutFloat(fogPtr + 28, 0f);
+
+        push.clear();
+        for (int index = 0; index < 16; index++) {
+            MemoryUtil.memPutFloat(pushAddress + (long) index * Float.BYTES, viewProjection[index]);
+        }
+        MemoryUtil.memPutLong(pushAddress + 64, target.streamAddress(instancesOffset));
+        MemoryUtil.memPutLong(pushAddress + 72, target.streamAddress(0));
+        MemoryUtil.memPutFloat(pushAddress + 80, light0[0]);
+        MemoryUtil.memPutFloat(pushAddress + 84, light0[1]);
+        MemoryUtil.memPutFloat(pushAddress + 88, light0[2]);
+        MemoryUtil.memPutFloat(pushAddress + 92, linearOutput ? 1f : 0f);
+        MemoryUtil.memPutFloat(pushAddress + 96, light1[0]);
+        MemoryUtil.memPutFloat(pushAddress + 100, light1[1]);
+        MemoryUtil.memPutFloat(pushAddress + 104, light1[2]);
+        MemoryUtil.memPutFloat(pushAddress + 108, ambient);
+        MemoryUtil.memPutLong(pushAddress + 112, target.streamAddress(fogOffset));
         push.limit(PUSH_BYTES);
 
         // Opaque and alpha-tested models first; additive ones last, over the finished scene.
-        for (int pass = 0; pass < 2; pass++) {
+        int passes = hasAdditive ? 2 : 1;
+        for (int pass = 0; pass < passes; pass++) {
             boolean additive = pass == 1;
-            boolean bound = false;
+            VulkanPipeline boundPipeline = null;
             int runStart = 0;
             while (runStart < instanceCount) {
                 long groupKey = sortKeys[runStart] >>> 32;
@@ -452,19 +584,22 @@ public final class ModelRenderer implements AutoCloseable {
                 while (runEnd < instanceCount && (sortKeys[runEnd] >>> 32) == groupKey) {
                     runEnd++;
                 }
-                GpuModel model = models.get((int) (groupKey >>> 16));
+                int modelVariant = (int) (groupKey >>> 16);
+                GpuModel model = models.get(modelVariant >>> 3);
+                int variant = modelVariant & 7;
                 if (model.additive == additive) {
-                    if (!bound) {
-                        target.bindPipeline(additive ? additivePipeline : pipeline);
-                        bound = true;
-                    }
                     VulkanSampledImage texture = frameTextures.get((int) (groupKey & 0xFFFF));
-                    push.putLong(64, target.streamAddress(instancesOffset + (long) runStart * INSTANCE_BYTES));
+                    VulkanPipeline desired = additive ? additivePipeline
+                            : (texture instanceof VulkanTexture vt && vt.layers() > 1 ? arrayPipeline : pipeline);
+                    if (boundPipeline != desired) {
+                        target.bindPipeline(desired);
+                        target.pushConstants(push);
+                        boundPipeline = desired;
+                    }
                     target.bindImage(texture);
-                    target.pushConstants(push);
                     target.bindVertices(0, model.buffer, 0);
-                    target.bindIndices(model.buffer, model.vertexBytes);
-                    target.drawIndexed(model.indexCount, runEnd - runStart, 0, 0, 0);
+                    target.bindIndices(model.buffer, model.indexOffset(variant));
+                    target.drawIndexed(model.indexCount(variant), runEnd - runStart, 0, 0, runStart);
                 }
                 runStart = runEnd;
             }
@@ -477,7 +612,7 @@ public final class ModelRenderer implements AutoCloseable {
      * every effect is a few instanced draws.
      */
     private void flushGlint(VulkanFrame target) {
-        if (glintTexture == null) {
+        if (glintTexture == null || glintedCount == 0) {
             return;
         }
         frameGlints.clear();
@@ -508,18 +643,19 @@ public final class ModelRenderer implements AutoCloseable {
             return;
         }
         Arrays.sort(sortKeys, instanceCount, instanceCount + glinted);
-        ByteBuffer stream = target.stream();
+        long glintPtr = target.streamPointer(offset);
         for (int index = 0; index < glinted; index++) {
             int instance = (int) (sortKeys[instanceCount + index] & 0xFF_FFFFL);
-            int position = (int) offset + index * INSTANCE_BYTES;
-            stream.putInt(position, instanceMatrixRow[instance]);
-            stream.putFloat(position + 4, instanceGlintTime[instance]);
-            stream.putInt(position + 8, instanceTint[instance]);
-            stream.putInt(position + 12, instanceLight[instance]);
+            long position = glintPtr + (long) index * INSTANCE_BYTES;
+            MemoryUtil.memPutInt(position, instanceMatrixRow[instance]);
+            MemoryUtil.memPutFloat(position + 4, instanceGlintTime[instance]);
+            MemoryUtil.memPutInt(position + 8, instanceTint[instance]);
+            MemoryUtil.memPutInt(position + 12, instanceLight[instance]);
         }
         boolean gamma = target.beginGammaSpace();
         push.clear();
         push.limit(GLINT_PUSH_BYTES);
+        MemoryUtil.memPutLong(pushAddress + 64, target.streamAddress(offset));
         int effectStart = 0;
         while (effectStart < glinted) {
             long slot = sortKeys[instanceCount + effectStart] >>> 56;
@@ -528,7 +664,29 @@ public final class ModelRenderer implements AutoCloseable {
                 effectEnd++;
             }
             GlintEffect effect = frameGlints.get((int) slot);
-            // Vanilla draws the layers as separate passes over the item; so does this, layer by layer.
+            if (isDualSquared(effect)) {
+                long paramsOffset = target.allocate(DUAL_GLINT_PARAMS_BYTES, 16);
+                if (paramsOffset >= 0) {
+                    GlintEffect.Layer layer0 = effect.layers[0];
+                    GlintEffect.Layer layer1 = effect.layers[1];
+                    float scroll0 = layer0.scroll(glintTime);
+                    float scroll1 = layer1.scroll(glintTime);
+                    int flags = (gamma ? 0 : 1) | (effect.modelUv ? 2 : 0);
+                    long paramsPtr = target.streamPointer(paramsOffset);
+                    writeGlintLayerParams(paramsPtr, layer0, scroll0, flags);
+                    writeGlintLayerParams(paramsPtr + 48, layer1, scroll1, 0f);
+                    target.bindPipeline(dualGlintPipelines[gamma ? 0 : 1]);
+                    target.bindImage(layer0.texture() == null ? glintTexture : layer0.texture());
+                    push.limit(DUAL_GLINT_PUSH_BYTES);
+                    MemoryUtil.memPutLong(pushAddress + 80, target.streamAddress(paramsOffset));
+                    target.pushConstants(push);
+                    drawGlintGroups(target, effectStart, effectEnd);
+                    push.limit(GLINT_PUSH_BYTES);
+                    effectStart = effectEnd;
+                    continue;
+                }
+            }
+            // Vanilla or custom multi-pass fallback.
             for (GlintEffect.Layer layer : effect.layers) {
                 VulkanPipeline[] pipelines = glintPipelines.get(layer.blend());
                 if (pipelines == null) {
@@ -539,29 +697,21 @@ public final class ModelRenderer implements AutoCloseable {
                 float scroll = layer.scroll(glintTime);
                 int flags = (gamma ? 0 : 1) | (effect.modelUv ? 2 : 0)
                         | (layer.blend() == PipelineSpec.Blend.SOURCE_SQUARED ? 4 : 0);
-                push.putFloat(80, layer.m00()).putFloat(84, layer.m10()).putFloat(88, layer.m01())
-                        .putFloat(92, layer.m11())
-                        .putFloat(96, layer.scrollX() * scroll).putFloat(100, layer.scrollY() * scroll)
-                        .putFloat(104, layer.driftX()).putFloat(108, layer.driftY())
-                        .putFloat(112, layer.tint()[0]).putFloat(116, layer.tint()[1])
-                        .putFloat(120, layer.tint()[2]).putFloat(124, flags);
-                int runStart = effectStart;
-                while (runStart < effectEnd) {
-                    long group = sortKeys[instanceCount + runStart] >>> 24 & 0xFFFF_FFFFL;
-                    int runEnd = runStart + 1;
-                    while (runEnd < effectEnd && (sortKeys[instanceCount + runEnd] >>> 24 & 0xFFFF_FFFFL) == group) {
-                        runEnd++;
-                    }
-                    GpuModel gpu = models.get((int) (group >>> 16));
-                    target.bindImage(1, frameTextures.get((int) (group & 0xFFFF)));
-                    // The view-projection and matrix stream address stay as flush() pushed them.
-                    push.putLong(64, target.streamAddress(offset + (long) runStart * INSTANCE_BYTES));
-                    target.pushConstants(push);
-                    target.bindVertices(0, gpu.buffer, 0);
-                    target.bindIndices(gpu.buffer, gpu.vertexBytes);
-                    target.drawIndexed(gpu.indexCount, runEnd - runStart, 0, 0, 0);
-                    runStart = runEnd;
-                }
+                MemoryUtil.memPutFloat(pushAddress + 80, layer.m00());
+                MemoryUtil.memPutFloat(pushAddress + 84, layer.m10());
+                MemoryUtil.memPutFloat(pushAddress + 88, layer.m01());
+                MemoryUtil.memPutFloat(pushAddress + 92, layer.m11());
+                MemoryUtil.memPutFloat(pushAddress + 96, layer.scrollX() * scroll);
+                MemoryUtil.memPutFloat(pushAddress + 100, layer.scrollY() * scroll);
+                MemoryUtil.memPutFloat(pushAddress + 104, layer.driftX());
+                MemoryUtil.memPutFloat(pushAddress + 108, layer.driftY());
+                MemoryUtil.memPutFloat(pushAddress + 112, layer.tint()[0]);
+                MemoryUtil.memPutFloat(pushAddress + 116, layer.tint()[1]);
+                MemoryUtil.memPutFloat(pushAddress + 120, layer.tint()[2]);
+                MemoryUtil.memPutFloat(pushAddress + 124, flags);
+                // Push constants and base instance address once per layer; per-group draws select via firstInstance.
+                target.pushConstants(push);
+                drawGlintGroups(target, effectStart, effectEnd);
             }
             effectStart = effectEnd;
         }
@@ -569,6 +719,48 @@ public final class ModelRenderer implements AutoCloseable {
             target.endGammaSpace();
         }
         push.limit(PUSH_BYTES);
+    }
+
+    private void drawGlintGroups(VulkanFrame target, int effectStart, int effectEnd) {
+        int runStart = effectStart;
+        while (runStart < effectEnd) {
+            long group = sortKeys[instanceCount + runStart] >>> 24 & 0xFFFF_FFFFL;
+            int runEnd = runStart + 1;
+            while (runEnd < effectEnd && (sortKeys[instanceCount + runEnd] >>> 24 & 0xFFFF_FFFFL) == group) {
+                runEnd++;
+            }
+            int modelVariant = (int) (group >>> 16);
+            GpuModel gpu = models.get(modelVariant >>> 3);
+            int variant = modelVariant & 7;
+            target.bindImage(1, frameTextures.get((int) (group & 0xFFFF)));
+            target.bindVertices(0, gpu.buffer, 0);
+            target.bindIndices(gpu.buffer, gpu.indexOffset(variant));
+            target.drawIndexed(gpu.indexCount(variant), runEnd - runStart, 0, 0, runStart);
+            runStart = runEnd;
+        }
+    }
+
+    static boolean isDualSquared(GlintEffect effect) {
+        return effect != null
+                && effect.layers.length == 2
+                && effect.layers[0].blend() == PipelineSpec.Blend.SOURCE_SQUARED
+                && effect.layers[1].blend() == PipelineSpec.Blend.SOURCE_SQUARED
+                && effect.layers[0].texture() == effect.layers[1].texture();
+    }
+
+    private static void writeGlintLayerParams(long ptr, GlintEffect.Layer layer, float scroll, float wTint) {
+        MemoryUtil.memPutFloat(ptr, layer.m00());
+        MemoryUtil.memPutFloat(ptr + 4, layer.m10());
+        MemoryUtil.memPutFloat(ptr + 8, layer.m01());
+        MemoryUtil.memPutFloat(ptr + 12, layer.m11());
+        MemoryUtil.memPutFloat(ptr + 16, layer.scrollX() * scroll);
+        MemoryUtil.memPutFloat(ptr + 20, layer.scrollY() * scroll);
+        MemoryUtil.memPutFloat(ptr + 24, layer.driftX());
+        MemoryUtil.memPutFloat(ptr + 28, layer.driftY());
+        MemoryUtil.memPutFloat(ptr + 32, layer.tint()[0]);
+        MemoryUtil.memPutFloat(ptr + 36, layer.tint()[1]);
+        MemoryUtil.memPutFloat(ptr + 40, layer.tint()[2]);
+        MemoryUtil.memPutFloat(ptr + 44, wTint);
     }
 
     /** Entities skipped because a frame's instance or stream budget ran out (diagnostic counter). */
@@ -600,6 +792,9 @@ public final class ModelRenderer implements AutoCloseable {
             pipelines[0].close();
             pipelines[1].close();
         }
+        dualGlintPipelines[0].close();
+        dualGlintPipelines[1].close();
+        arrayPipeline.close();
         pipeline.close();
         if (additivePipeline != null) {
             additivePipeline.close();
@@ -663,10 +858,13 @@ public final class ModelRenderer implements AutoCloseable {
         private final VulkanStaticBuffer buffer;
         private final int vertexBytes;
         private final int indexCount;
+        private final long[] variantMasks;
+        private final int[] variantOffsets;
+        private final int[] variantCounts;
         private boolean additive;
 
         private GpuModel(ModelRenderer owner, int id, CuboidModel model, int partCount, VulkanStaticBuffer buffer,
-                         int vertexBytes, int indexCount) {
+                         int vertexBytes, int indexCount, List<BakedModel.IndexVariant> variants) {
             this.owner = owner;
             this.id = id;
             this.model = model;
@@ -674,6 +872,35 @@ public final class ModelRenderer implements AutoCloseable {
             this.buffer = buffer;
             this.vertexBytes = vertexBytes;
             this.indexCount = indexCount;
+            int n = variants.size();
+            this.variantMasks = new long[n];
+            this.variantOffsets = new int[n + 1];
+            this.variantCounts = new int[n + 1];
+            this.variantOffsets[0] = vertexBytes;
+            this.variantCounts[0] = indexCount;
+            for (int i = 0; i < n; i++) {
+                BakedModel.IndexVariant v = variants.get(i);
+                this.variantMasks[i] = v.visibleMask();
+                this.variantOffsets[i + 1] = v.indexByteOffset();
+                this.variantCounts[i + 1] = v.indexCount();
+            }
+        }
+
+        int variantFor(long visibleMask) {
+            for (int i = 0; i < variantMasks.length; i++) {
+                if (variantMasks[i] == visibleMask) {
+                    return i + 1;
+                }
+            }
+            return 0;
+        }
+
+        int indexOffset(int variant) {
+            return variantOffsets[variant];
+        }
+
+        int indexCount(int variant) {
+            return variantCounts[variant];
         }
 
         /** The cuboid model instances are posed with, or null for rigid geometry. */

@@ -32,24 +32,35 @@ void main() {
     uvec4 record = scene.instances.records[gl_InstanceIndex];
     // header: xy = visible-part mask (low, high 32 bits), z = first matrix row; layers over a body share its rows.
     uvec4 header = floatBitsToUint(scene.matrices.rows[record.x]);
+    // Skip hidden-part matrix loads, lighting, and fog cleanly outside clip space.
+    if (((inPart < 32u ? header.x >> inPart : header.y >> (inPart - 32u)) & 1u) == 0u) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        uv = inUv;
+        tint = vec4(0.0);
+        overlay = vec4(0.0);
+        shade = vec3(0.0);
+        fog = 0.0;
+        return;
+    }
     uint base = header.z + inPart * 3u;
     vec4 r0 = scene.matrices.rows[base];
     vec4 r1 = scene.matrices.rows[base + 1u];
     vec4 r2 = scene.matrices.rows[base + 2u];
-    // A hidden part collapses to the origin, as a zero matrix does.
-    if (((inPart < 32u ? header.x >> inPart : header.y >> (inPart - 32u)) & 1u) == 0u) {
-        r0 = vec4(0.0);
-        r1 = vec4(0.0);
-        r2 = vec4(0.0);
-    }
     vec4 local = vec4(inPosition, 1.0);
     vec3 world = vec3(dot(r0, local), dot(r1, local), dot(r2, local));
     gl_Position = scene.viewProjection * vec4(world, 1.0);
     // Instances are camera-relative, so the distance is the length of the position (radial fog, as terrain).
     vec4 fogParams = scene.fog.params;
-    float distance = length(world);
-    fog = fogParams.y < 0.5 ? 0.0 : fogParams.z > 0.0 ? 1.0 - exp(-fogParams.z * distance)
-            : clamp((distance - scene.fog.color.w) / max(fogParams.x - scene.fog.color.w, 1.0), 0.0, 1.0);
+    if (fogParams.y < 0.5) {
+        fog = 0.0;
+    } else {
+        float distance = length(world);
+        if (fogParams.z > 0.0) {
+            fog = 1.0 - exp(-fogParams.z * distance);
+        } else {
+            fog = clamp((distance - scene.fog.color.w) / max(fogParams.x - scene.fog.color.w, 1.0), 0.0, 1.0);
+        }
+    }
 
     vec3 normal = vec3(dot(r0.xyz, inNormal.xyz), dot(r1.xyz, inNormal.xyz), dot(r2.xyz, inNormal.xyz));
     float length2 = dot(normal, normal);

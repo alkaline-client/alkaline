@@ -36,6 +36,11 @@ final class Fetch {
     Path fetch(String id, Path cache) throws IOException, InterruptedException {
         Path dir = cache.resolve(id);
         Files.createDirectories(dir);
+        Path cachedJson = dir.resolve(id + ".json");
+        if (Files.isRegularFile(cachedJson) && cachedJarsValid(dir, cachedJson)) {
+            System.out.println("cached " + dir);
+            return dir;
+        }
         Map<String, Object> manifest = object(Json.parse(get(MANIFEST), MAX_JSON));
         String versionUrl = null;
         String versionSha1 = null;
@@ -49,7 +54,7 @@ final class Fetch {
         if (versionUrl == null) {
             throw new IOException("Mojang's manifest has no version " + id + ".");
         }
-        Path versionJson = download(URI.create(versionUrl), versionSha1, dir.resolve(id + ".json"));
+        Path versionJson = download(URI.create(versionUrl), versionSha1, cachedJson);
         Map<String, Object> version = object(Json.parse(Files.readString(versionJson), MAX_JSON));
         Map<String, Object> downloads = object(version.get("downloads"));
         for (String side : List.of("client", "server")) {
@@ -58,6 +63,24 @@ final class Fetch {
                     dir.resolve(side + ".jar"));
         }
         return dir;
+    }
+
+    private static boolean cachedJarsValid(Path dir, Path versionJson) {
+        try {
+            Map<String, Object> version = object(Json.parse(Files.readString(versionJson), MAX_JSON));
+            Map<String, Object> downloads = object(version.get("downloads"));
+            for (String side : List.of("client", "server")) {
+                Map<String, Object> download = object(downloads.get(side));
+                Path jar = dir.resolve(side + ".jar");
+                String expected = (String) download.get("sha1");
+                if (!Files.isRegularFile(jar) || expected == null || !expected.equals(sha1(jar))) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException | RuntimeException invalid) {
+            return false;
+        }
     }
 
     private String get(URI uri) throws IOException, InterruptedException {

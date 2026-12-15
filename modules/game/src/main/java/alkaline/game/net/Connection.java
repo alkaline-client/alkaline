@@ -33,7 +33,8 @@ public final class Connection implements AutoCloseable {
     private final Socket socket;
     private InputStream in;
     private OutputStream out;
-    private int compressionThreshold = -1;
+    private int inboundCompressionThreshold = -1;
+    private int outboundCompressionThreshold = -1;
     private final Inflater inflater = new Inflater();
     private final Deflater deflater = new Deflater();
     private final Object sendLock = new Object();
@@ -41,6 +42,8 @@ public final class Connection implements AutoCloseable {
     private final PacketBuffer sendBuffer = new PacketBuffer();
     /** Guarded by {@link #sendLock}. */
     private byte[] compressBuffer = new byte[256];
+    /** Reused by the single reader thread for compressed frames up to 64 KiB. */
+    private byte[] readScratch = new byte[4096];
     private volatile boolean closed;
 
     private Connection(Socket socket) throws IOException {
@@ -74,7 +77,33 @@ public final class Connection implements AutoCloseable {
 
     /** Packets of at least {@code threshold} bytes are compressed from now on; negative disables it. */
     public void compression(int threshold) {
-        compressionThreshold = threshold;
+        inboundCompressionThreshold = threshold;
+        outboundCompressionThreshold = threshold;
+    }
+
+    /** Enables inbound compression independently (protocol 778 apply_options). */
+    public void inboundCompression(int threshold) {
+        inboundCompressionThreshold = threshold;
+    }
+
+    /** Enables outbound compression independently (protocol 778 apply_options). */
+    public void outboundCompression(int threshold) {
+        synchronized (sendLock) {
+            outboundCompressionThreshold = threshold;
+        }
+    }
+
+    /** Encrypts inbound reads with the given initialized cipher, preserving already-buffered bytes. */
+    public void encryptInbound(Cipher decrypt) {
+        in = new BufferedInputStream(new CipherInputStream(in, decrypt), 1 << 16);
+    }
+
+    /** Encrypts outbound writes with the given initialized cipher after flushing pending unencrypted bytes. */
+    public void encryptOutbound(Cipher encrypt) throws IOException {
+        synchronized (sendLock) {
+            out.flush();
+            out = new BufferedOutputStream(new CipherOutputStream(socket.getOutputStream(), encrypt), 1 << 16);
+        }
     }
 
     /** Encrypts both directions with AES/CFB8, the shared secret serving as key and IV, from now on. */
@@ -87,7 +116,7 @@ public final class Connection implements AutoCloseable {
             encrypt.init(Cipher.ENCRYPT_MODE, key, new IvParameterSpec(sharedSecret));
             synchronized (sendLock) {
                 out.flush();
-                in = new BufferedInputStream(new CipherInputStream(socket.getInputStream(), decrypt), 1 << 16);
+                in = new BufferedInputStream(new CipherInputStream(in, decrypt), 1 << 16);
                 out = new BufferedOutputStream(new CipherOutputStream(socket.getOutputStream(), encrypt), 1 << 16);
             }
         } catch (GeneralSecurityException failure) {
@@ -110,8 +139,8 @@ public final class Connection implements AutoCloseable {
             }
             byte[] data = packet.array();
             int length = packet.size();
-            if (compressionThreshold >= 0) {
-                if (length >= compressionThreshold) {
+            if (outboundCompressionThreshold >= 0) {
+                if (length >= outboundCompressionThreshold) {
                     deflater.reset();
                     deflater.setInput(data, 0, length);
                     deflater.finish();
@@ -147,16 +176,18 @@ public final class Connection implements AutoCloseable {
         if (length <= 0 || length > MAX_FRAME) {
             throw new IOException("Bad packet length " + length);
         }
-        byte[] frame = new byte[length];
-        readFully(in, frame);
-        if (compressionThreshold < 0) {
+        if (inboundCompressionThreshold < 0) {
+            byte[] frame = new byte[length];
+            readFully(in, frame);
             return PacketBuffer.wrap(frame);
         }
-        PacketBuffer header = PacketBuffer.wrap(frame);
+        byte[] frame = length <= 65_536 ? ensureReadScratch(length) : new byte[length];
+        readFully(in, frame, 0, length);
+        PacketBuffer header = new PacketBuffer(frame, 0, length);
         int dataLength = header.readVarInt();
         int offset = length - header.remaining();
         if (dataLength == 0) {
-            return new PacketBuffer(frame, offset, length - offset);
+            return PacketBuffer.wrap(Arrays.copyOfRange(frame, offset, length));
         }
         if (dataLength < 0 || dataLength > MAX_UNCOMPRESSED) {
             throw new IOException("Bad uncompressed length " + dataLength);
@@ -190,6 +221,27 @@ public final class Connection implements AutoCloseable {
             }
         }
         return PacketBuffer.wrap(data);
+    }
+
+    private byte[] ensureReadScratch(int length) {
+        if (readScratch.length < length) {
+            int next = Math.min(65_536, Math.max(length, readScratch.length * 2));
+            readScratch = new byte[next];
+        }
+        return readScratch;
+    }
+
+    private static void readFully(InputStream in, byte[] target, int off, int length) throws IOException {
+        int remaining = length;
+        int offset = off;
+        while (remaining > 0) {
+            int read = in.read(target, offset, remaining);
+            if (read < 0) {
+                throw new EOFException("Connection closed");
+            }
+            offset += read;
+            remaining -= read;
+        }
     }
 
     public boolean isClosed() {

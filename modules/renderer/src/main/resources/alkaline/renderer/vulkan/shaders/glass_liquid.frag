@@ -22,7 +22,7 @@ layout(push_constant) uniform Glass {
 } pc;
 layout(location = 0) in vec2 pixel;
 layout(location = 1) flat in vec4 rect;
-layout(location = 2) flat in float radius;
+layout(location = 2) flat in vec4 radii;
 layout(location = 3) flat in vec4 tint;
 layout(location = 4) flat in float opacity;
 layout(location = 5) flat in vec2 flow;
@@ -38,13 +38,17 @@ const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 vec2 center;
 vec2 halfSize;
-float cornerRadius;
+vec4 cornerRadii;
 vec2 sampleMin;  // the scene behind is blurred only under the region's resting rectangle (plus a little)
 vec2 sampleMax;
 
 float shape(vec2 p) {
-    vec2 q = abs(p - center) - halfSize + cornerRadius;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cornerRadius;
+    vec2 rel = p - center;
+    vec2 s = step(0.0, rel);
+    vec2 pair = mix(vec2(cornerRadii.x, cornerRadii.w), vec2(cornerRadii.y, cornerRadii.z), s.x);
+    float cr = min(mix(pair.x, pair.y, s.y), min(halfSize.x, halfSize.y));
+    vec2 q = abs(rel) - halfSize + cr;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cr;
 }
 
 vec3 behind(sampler2D image, vec2 at) {
@@ -75,7 +79,7 @@ void main() {
     vec2 lean = clamp(flow, -1.0, 1.0) * vec2(4.0, 2.0) * scale;
     center += lean * 0.5;
     halfSize = halfSize * (1.0 + 0.05 * press) + abs(lean) * 0.5;
-    cornerRadius = min(radius, min(halfSize.x, halfSize.y));
+    cornerRadii = radii;
     float d = shape(pixel);
     // The scene behind is only blurred under the regions, so read it at the nearest point well inside.
     vec2 inner = center + clamp(pixel - center, -halfSize + 2.0, halfSize - 2.0);

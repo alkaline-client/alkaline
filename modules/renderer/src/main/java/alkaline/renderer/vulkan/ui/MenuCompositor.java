@@ -28,7 +28,7 @@ import org.lwjgl.system.MemoryUtil;
  * when the regions move), and frames in between frost with the last result.
  */
 public final class MenuCompositor implements AutoCloseable {
-    private static final int GLASS_INSTANCE_BYTES = 44;
+    private static final int GLASS_INSTANCE_BYTES = 56;
     private static final int RECT_BYTES = 16;
     private static final int GLASS_PUSH_BYTES = 20;
     /** How far Liquid Glass's shadow reaches outside a region, in UI pixels. */
@@ -158,11 +158,11 @@ public final class MenuCompositor implements AutoCloseable {
         return PipelineSpec.builder("glass.vert", fragment)
                 .binding(0, GLASS_INSTANCE_BYTES, true)
                 .attribute(0, 0, VertexFormat.FLOAT4, 0)
-                .attribute(1, 0, VertexFormat.FLOAT1, 16)
-                .attribute(2, 0, VertexFormat.UNORM8X4, 20)
-                .attribute(3, 0, VertexFormat.FLOAT1, 24)
-                .attribute(4, 0, VertexFormat.FLOAT2, 28)
-                .attribute(5, 0, VertexFormat.FLOAT2, 36)
+                .attribute(1, 0, VertexFormat.FLOAT4, 16)
+                .attribute(2, 0, VertexFormat.UNORM8X4, 32)
+                .attribute(3, 0, VertexFormat.FLOAT1, 36)
+                .attribute(4, 0, VertexFormat.FLOAT2, 40)
+                .attribute(5, 0, VertexFormat.FLOAT2, 48)
                 .topology(PipelineSpec.Topology.TRIANGLE_STRIP)
                 .blend(PipelineSpec.Blend.ALPHA).pushConstants(GLASS_PUSH_BYTES);
     }
@@ -201,9 +201,79 @@ public final class MenuCompositor implements AutoCloseable {
 
     /** As {@link #update(int, int)}, with a depth attachment on the scene when the background asks for one. */
     public void update(int width, int height, boolean depth) {
-        if (width > 0 && height > 0 && (scene == null || scene.width() != width || scene.height() != height
-                || scene.hasDepth() != depth)) {
-            recreateTargets(width, height, depth);
+        update(width, height, depth, this.menuGlass, null);
+    }
+
+    /**
+     * Updates target sizing and polls Compose; allocates the offscreen scene and blur chain only when needed by
+     * glass surfaces, non-swapchain backgrounds, or active hand-offs.
+     */
+    public void update(int width, int height, boolean depth, boolean menuGlass, MenuBackground background) {
+        ComposeLayerHost.Frame next = host.poll();
+        if (next != null) {
+            int[] bands = next.getRowBands();
+            int[] rects = next.getDirtyRects();
+            if (pendingUi != null) {
+                // The host counts a polled frame as delivered: its changed rows and dirty rects must ride along with the newer one.
+                if (bands != null && pendingUi.getWidth() == next.getWidth() && pendingUi.getHeight() == next.getHeight()) {
+                    pendingUi.overlayFrom(next, bands, rects);
+                    pendingBands = mergeBands(pendingBands, bands, next.getHeight());
+                    pendingRects = mergeRects(pendingRects, rects, next.getHeight());
+                    host.release(next);
+                } else {
+                    bands = mergeBands(pendingBands, bands, next.getHeight());
+                    rects = mergeRects(pendingRects, rects, next.getHeight());
+                    host.release(pendingUi);
+                    pendingUi = next;
+                    pendingBands = bands;
+                    pendingRects = rects;
+                }
+            } else {
+                pendingUi = next;
+                pendingBands = bands;
+                pendingRects = rects;
+            }
+            if (uiTexture == null || uiTexture.width() != pendingUi.getWidth() || uiTexture.height() != pendingUi.getHeight()) {
+                if (uiTexture != null) {
+                    uiTexture.close();
+                }
+                uiTexture = renderer.createDynamicTexture(pendingUi.getWidth(), pendingUi.getHeight(), false, false);
+                uiReady = false;
+                pendingBands = null;
+                pendingRects = null;
+            }
+        }
+        if (width <= 0 || height <= 0) {
+            if (outgoing == null && held != null) {
+                closeHandOffTargets();
+            }
+            return;
+        }
+        if (width != targetWidth || height != targetHeight || depth != targetDepth) {
+            closeTargets();
+            targetWidth = width;
+            targetHeight = height;
+            targetDepth = depth;
+        }
+        List<GlassRegion> regions = pendingUi != null ? pendingUi.getGlass() : allRegions;
+        boolean needsBlur = hasBlurRegions(regions, menuGlass);
+        boolean canSwapchain = background != null && background.rendersToSwapchain()
+                && renderer.swapchainScene(MenuBackground.SCENE_FORMAT);
+        boolean needsScene = outgoing != null || needsBlur || SCENE_COPY || (background != null && !canSwapchain);
+        if (needsScene && scene == null) {
+            scene = renderer.createRenderTarget(width, height, MenuBackground.SCENE_FORMAT, true, false, depth);
+            blurValid = false;
+        } else if (!needsScene && scene != null) {
+            closeBlurTargets();
+            scene.close();
+            scene = null;
+            backdrop = null;
+            blurValid = false;
+        }
+        if (needsBlur && scene != null && downTargets[0] == null) {
+            createBlurTargets(width, height);
+        } else if (!needsBlur && downTargets[0] != null) {
+            closeBlurTargets();
         }
         if (outgoing != null && scene != null && (held == null || held.width() != scene.width()
                 || held.height() != scene.height() || held.hasDepth() != outgoing.needsDepth())) {
@@ -214,26 +284,21 @@ public final class MenuCompositor implements AutoCloseable {
         } else if (outgoing == null && held != null) {
             closeHandOffTargets();
         }
-        ComposeLayerHost.Frame next = host.poll();
-        if (next == null) {
-            return;
+    }
+
+    private static boolean hasBlurRegions(List<GlassRegion> regions, boolean menuGlass) {
+        if (regions.isEmpty()) {
+            return false;
         }
-        int[] bands = next.getRowBands();
-        if (pendingUi != null) {
-            // The host counts a polled frame as delivered: its changed rows must ride along with the newer one.
-            bands = mergeBands(pendingBands, bands, next.getHeight());
-            host.release(pendingUi);
+        if (menuGlass) {
+            return true;
         }
-        pendingUi = next;
-        pendingBands = bands;
-        if (uiTexture == null || uiTexture.width() != next.getWidth() || uiTexture.height() != next.getHeight()) {
-            if (uiTexture != null) {
-                uiTexture.close();
+        for (GlassRegion region : regions) {
+            if (region.getHud()) {
+                return true;
             }
-            uiTexture = renderer.createDynamicTexture(next.getWidth(), next.getHeight(), false, false);
-            uiReady = false;
-            pendingBands = null;
         }
+        return false;
     }
 
     /** Linear color shown while no background is drawn (before the loading screen is up). */
@@ -250,13 +315,15 @@ public final class MenuCompositor implements AutoCloseable {
     public void prepare(VulkanFrame frame, MenuBackground background, float partialTick, boolean menuGlass) {
         if (pendingUi != null) {
             uiUploads++;
-            frame.upload(uiTexture, pendingUi.getPixels(), pendingBands);
+            frame.upload(uiTexture, pendingUi.getPixels(), pendingBands, pendingRects);
             uploadedRows += pendingBands == null ? pendingUi.getHeight() : rows(pendingBands);
             setRegions(pendingUi.getGlass(), menuGlass);
             anchors = pendingUi.getAnchors();
             uiContent = pendingUi.getContentBands();
             host.release(pendingUi);
             pendingUi = null;
+            pendingBands = null;
+            pendingRects = null;
             uiReady = true;
         } else if (menuGlass != this.menuGlass) {
             setRegions(allRegions, menuGlass);
@@ -264,13 +331,10 @@ public final class MenuCompositor implements AutoCloseable {
         swapchainScene = false;
         sceneSkipped = false;
         backdrop = scene;
-        if (scene == null) {
-            return;
-        }
-        glassReady = !glassRegions.isEmpty() && uiTexture != null;
+        glassReady = !glassRegions.isEmpty() && uiTexture != null && scene != null && downTargets[0] != null;
         long now = System.nanoTime();
         boolean blurDue = glassReady && (!blurValid || now - lastBlurNanos >= blurIntervalNanos);
-        if (outgoing != null && background != null && held != null) {
+        if (outgoing != null && background != null && held != null && scene != null) {
             handOff(frame, background, partialTick, now);
             // The mix changes every frame: the blur under glass must follow it.
             blurDue = glassReady;
@@ -279,9 +343,9 @@ public final class MenuCompositor implements AutoCloseable {
             background.renderToSwapchain(frame, partialTick);
             swapchainScene = true;
             swapchainScenes++;
-        } else if (background != null) {
+        } else if (background != null && scene != null) {
             background.render(frame, scene, partialTick);
-        } else if (!glassReady) {
+        } else if (!glassReady || scene == null) {
             sceneSkipped = true;
         } else {
             // The theme surface: matches the loading screen and the main-pass clear.
@@ -315,7 +379,7 @@ public final class MenuCompositor implements AutoCloseable {
         outgoing.render(frame, held, partialTick);
         // Smoothstep: the new scene neither pops in nor lingers at the end.
         float shown = 1f - t * t * (3f - 2f * t);
-        frame.beginRendering(mix, false, 0f, 0f, 0f, 1f);
+        frame.beginRendering(mix, VulkanFrame.LoadOp.DONT_CARE, 0f, 0f, 0f, 1f);
         frame.bindPipeline(fade);
         push.clear();
         push.putFloat(0, 1f);
@@ -390,7 +454,7 @@ public final class MenuCompositor implements AutoCloseable {
                 blurredPixels += (long) ((rects[index * 4 + 2] - rects[index * 4]) / scene.width() * target.width()
                         * (rects[index * 4 + 3] - rects[index * 4 + 1]) / scene.height() * target.height());
             }
-            frame.beginRendering(target, false, 0f, 0f, 0f, 1f);
+            frame.beginRendering(target, VulkanFrame.LoadOp.DONT_CARE, 0f, 0f, 0f, 1f);
             frame.bindPipeline(pass < DOWN_LEVELS ? down : up);
             frame.bindImage(source);
             push.clear();
@@ -456,15 +520,12 @@ public final class MenuCompositor implements AutoCloseable {
 
     /** Draws the scene and frosted glass; call first in the main pass, which must clear to {@link #clearColor}. */
     public void drawBackdrop(VulkanFrame frame) {
-        if (scene == null) {
-            return;
-        }
-        if (!swapchainScene && !sceneSkipped) {
+        if (!swapchainScene && !sceneSkipped && backdrop != null) {
             frame.bindPipeline(blit);
             frame.bindImage(backdrop);
             frame.draw(3, 1, 0, 0);
         }
-        if (!glassReady || !blurValid) {
+        if (!glassReady || !blurValid || upTargets[UP_LEVELS - 1] == null) {
             return;
         }
         List<GlassRegion> regions = glassRegions;
@@ -481,14 +542,17 @@ public final class MenuCompositor implements AutoCloseable {
             stream.putFloat(position + 8, region.getRight());
             stream.putFloat(position + 12, region.getBottom());
             stream.putFloat(position + 16, region.getCornerRadius());
+            stream.putFloat(position + 20, region.getCornerTopEnd());
+            stream.putFloat(position + 24, region.getCornerBottomEnd());
+            stream.putFloat(position + 28, region.getCornerBottomStart());
             int argb = region.getTint();
-            stream.putInt(position + 20, (argb & 0xFF00FF00) | ((argb >>> 16) & 0xFF) | ((argb & 0xFF) << 16));
-            stream.putFloat(position + 24, region.getOpacity());
+            stream.putInt(position + 32, (argb & 0xFF00FF00) | ((argb >>> 16) & 0xFF) | ((argb & 0xFF) << 16));
+            stream.putFloat(position + 36, region.getOpacity());
             // Only Liquid Glass flows; frosted glass stays the resting shape.
-            stream.putFloat(position + 28, liquid ? region.getFlowX() : 0f);
-            stream.putFloat(position + 32, liquid ? region.getFlowY() : 0f);
-            stream.putFloat(position + 36, liquid ? region.getPress() : 0f);
-            stream.putFloat(position + 40, liquid ? region.getHover() : 0f);
+            stream.putFloat(position + 40, liquid ? region.getFlowX() : 0f);
+            stream.putFloat(position + 44, liquid ? region.getFlowY() : 0f);
+            stream.putFloat(position + 48, liquid ? region.getPress() : 0f);
+            stream.putFloat(position + 52, liquid ? region.getHover() : 0f);
         }
         float scaleX = frame.width() / (float) uiTexture.width();
         float scaleY = frame.height() / (float) uiTexture.height();
@@ -537,10 +601,19 @@ public final class MenuCompositor implements AutoCloseable {
         return uiReady ? uiTexture : null;
     }
 
+    private int targetWidth;
+    private int targetHeight;
+    private boolean targetDepth;
     private long uiUploads;
     private long uploadedRows;
     /** Rows of the pending frame to upload, or null for all of them. */
     private int[] pendingBands;
+
+    /** Dirty rectangles (x0, y0, x1, y1) of the pending frame to upload, or null to fall back to row bands. */
+    private int[] pendingRects;
+
+    private boolean[] bandRowsScratch = new boolean[0];
+    private int[] mergedBandsScratch = new int[0];
 
     /** Rows uploaded from Compose frames so far (diagnostics: compare with frames times the height). */
     public long uploadedRows() {
@@ -556,32 +629,58 @@ public final class MenuCompositor implements AutoCloseable {
     }
 
     /** The union of two band lists over {@code height} rows; null (everything) when either is. */
-    private static int[] mergeBands(int[] first, int[] second, int height) {
+    private int[] mergeBands(int[] first, int[] second, int height) {
         if (first == null || second == null) {
             return null;
         }
-        boolean[] rows = new boolean[height];
+        if (bandRowsScratch.length < height) {
+            bandRowsScratch = new boolean[height];
+        } else {
+            java.util.Arrays.fill(bandRowsScratch, 0, height, false);
+        }
         for (int[] bands : new int[][]{first, second}) {
             for (int index = 0; index + 1 < bands.length; index += 2) {
                 for (int row = Math.max(0, bands[index]); row < Math.min(height, bands[index + 1]); row++) {
-                    rows[row] = true;
+                    bandRowsScratch[row] = true;
                 }
             }
         }
-        int[] merged = new int[height + 1];
+        if (mergedBandsScratch.length < height + 1) {
+            mergedBandsScratch = new int[height + 1];
+        }
         int count = 0;
         for (int row = 0; row < height; ) {
-            if (!rows[row]) {
+            if (!bandRowsScratch[row]) {
                 row++;
                 continue;
             }
-            merged[count++] = row;
-            while (row < height && rows[row]) {
+            mergedBandsScratch[count++] = row;
+            while (row < height && bandRowsScratch[row]) {
                 row++;
             }
-            merged[count++] = row;
+            mergedBandsScratch[count++] = row;
         }
-        return java.util.Arrays.copyOf(merged, count);
+        return java.util.Arrays.copyOf(mergedBandsScratch, count);
+    }
+
+    /** Combines two dirty-rect lists over {@code height} rows, falling back to null when either is null or merged grows too large. */
+    private static int[] mergeRects(int[] first, int[] second, int height) {
+        if (first == null || second == null) {
+            return null;
+        }
+        if (first.length == 0) {
+            return second;
+        }
+        if (second.length == 0) {
+            return first;
+        }
+        int total = first.length + second.length;
+        if (total > height * 4) {
+            return null;
+        }
+        int[] merged = java.util.Arrays.copyOf(first, total);
+        System.arraycopy(second, 0, merged, first.length, second.length);
+        return merged;
     }
 
     /** Times the blur chain ran (diagnostics: compare with frames to see the HUD cache at work). */
@@ -653,9 +752,8 @@ public final class MenuCompositor implements AutoCloseable {
         frame.setScissor(0, 0, width, height);
     }
 
-    private void recreateTargets(int width, int height, boolean depth) {
-        closeTargets();
-        scene = renderer.createRenderTarget(width, height, MenuBackground.SCENE_FORMAT, true, false, depth);
+    private void createBlurTargets(int width, int height) {
+        closeBlurTargets();
         int levelWidth = width;
         int levelHeight = height;
         for (int level = 0; level < DOWN_LEVELS; level++) {
@@ -684,6 +782,22 @@ public final class MenuCompositor implements AutoCloseable {
         blurValid = false;
     }
 
+    private void closeBlurTargets() {
+        for (int level = 0; level < UP_LEVELS; level++) {
+            if (upTargets[level] != null) {
+                upTargets[level].close();
+                upTargets[level] = null;
+            }
+        }
+        for (int level = 0; level < DOWN_LEVELS; level++) {
+            if (downTargets[level] != null) {
+                downTargets[level].close();
+                downTargets[level] = null;
+            }
+        }
+        blurValid = false;
+    }
+
     private void closeHandOffTargets() {
         if (held != null) {
             held.close();
@@ -697,22 +811,12 @@ public final class MenuCompositor implements AutoCloseable {
 
     private void closeTargets() {
         closeHandOffTargets();
-        for (int level = 0; level < UP_LEVELS; level++) {
-            if (upTargets[level] != null) {
-                upTargets[level].close();
-                upTargets[level] = null;
-            }
-        }
-        for (int level = 0; level < DOWN_LEVELS; level++) {
-            if (downTargets[level] != null) {
-                downTargets[level].close();
-                downTargets[level] = null;
-            }
-        }
+        closeBlurTargets();
         if (scene != null) {
             scene.close();
             scene = null;
         }
+        backdrop = null;
     }
 
     @Override

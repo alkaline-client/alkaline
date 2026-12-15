@@ -47,10 +47,10 @@ public final class VulkanMesh extends VulkanTrackedResource implements AutoClose
         owner.closeMesh(this);
     }
 
-    void release() {
+    void release(long completed) {
         if (!closed) {
             closed = true;
-            requestRelease();
+            requestRelease(completed);
         }
     }
 

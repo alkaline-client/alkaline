@@ -18,6 +18,8 @@ public final class ModernWorldBorder {
     private long lerpDuration;
     private long lerpProgress;
     private double size = DEFAULT_SIZE;
+    private int warningBlocks = 5;
+    private int warningTime = 15;
 
     /** Initialize Border. */
     public void initialize(double centerX, double centerZ, double oldSize, double newSize, long lerpTicks,
@@ -79,6 +81,45 @@ public final class ModernWorldBorder {
         return size;
     }
 
+    /** Wall 0xRRGGBB tint: green while growing, red while shrinking, blue while stationary. */
+    public int color() {
+        if (lerpProgress > 0) {
+            return to > from ? 0x40FF80 : 0xFF3030;
+        }
+        return 0x20A0FF;
+    }
+
+    public double closestDistance(double x, double z) {
+        double dMinX = x - minX();
+        double dMaxX = maxX() - x;
+        double dMinZ = z - minZ();
+        double dMaxZ = maxZ() - z;
+        return Math.min(Math.min(dMinX, dMaxX), Math.min(dMinZ, dMaxZ));
+    }
+
+    public void setWarningBlocks(int blocks) {
+        warningBlocks = Math.max(0, blocks);
+    }
+
+    public void setWarningTime(int seconds) {
+        warningTime = Math.max(0, seconds);
+    }
+
+    public int warningBlocks() {
+        return warningBlocks;
+    }
+
+    public int warningTime() {
+        return warningTime;
+    }
+
+    /** Red warning intensity 0..1 when within the configured warning distance of the border edge. */
+    public float warning(double x, double z) {
+        double d = closestDistance(x, z);
+        double warn = Math.max(warningBlocks, 5);
+        return d < warn ? (float) Math.clamp(1.0 - d / warn, 0.0, 1.0) : 0.0f;
+    }
+
     public double minX() {
         return Math.clamp(centerX - size / 2.0, -absoluteMaxSize, absoluteMaxSize);
     }
@@ -98,6 +139,12 @@ public final class ModernWorldBorder {
     /** WorldBorder.isWithinBounds(x, z, margin). */
     boolean isWithinBounds(double x, double z, double margin) {
         return x >= minX() - margin && x < maxX() + margin && z >= minZ() - margin && z < maxZ() + margin;
+    }
+
+    /** WorldBorder.isWithinBounds(BlockPos): true when the block column lies inside the border. */
+    public boolean isWithinBlockBounds(int x, int z) {
+        return x >= Math.floor(minX()) && x < Math.ceil(maxX())
+                && z >= Math.floor(minZ()) && z < Math.ceil(maxZ());
     }
 
     /** WorldBorder.isInsideCloseToBorder: only an entity near the border collides with it. */

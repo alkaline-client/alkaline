@@ -47,6 +47,8 @@ final class ItemCodec {
     private final Reader[] components;
     private final Reader[] consumeEffects;
     private final Reader template;
+    private final Reader profileReader;
+    private final Reader paintingVariantReader;
 
     ItemCodec(VersionData version) {
         // ItemStackTemplate.STREAM_CODEC: item, count, patch. Set before the table, whose entries capture it.
@@ -57,7 +59,9 @@ final class ItemCodec {
         };
         List<String> names = version.registries().get("data_component_type").names();
         componentNames = names.toArray(String[]::new);
-        Map<String, Reader> table = table();
+        Map<String, Reader> table = table(version.protocol() >= 778);
+        profileReader = table.get("profile");
+        paintingVariantReader = table.get("painting/variant");
         components = new Reader[componentNames.length];
         for (int id = 0; id < componentNames.length; id++) {
             components[id] = table.get(componentNames[id]);
@@ -106,6 +110,30 @@ final class ItemCodec {
         return out;
     }
 
+    /** {@code ItemCost.STREAM_CODEC}: item id, count, exact predicate (list of typed components). */
+    ModernItemStack readItemCost(PacketBuffer in) throws IOException {
+        int item = in.readVarInt();
+        int count = in.readVarInt();
+        int predCount = count(in);
+        Map<String, Object> added = predCount == 0 ? Map.of() : new LinkedHashMap<>(predCount * 2);
+        for (int i = 0; i < predCount; i++) {
+            int type = in.readVarInt();
+            added.put(name(type), component(type).read(in));
+        }
+        return new ModernItemStack(item, count, added.isEmpty() ? ModernItemStack.Patch.EMPTY
+                : new ModernItemStack.Patch(added, Set.of()));
+    }
+
+    /** Skips {@code ResolvableProfile.STREAM_CODEC} (EntityDataSerializers.RESOLVABLE_PROFILE). */
+    void skipResolvableProfile(PacketBuffer in) throws IOException {
+        profileReader.read(in);
+    }
+
+    /** Skips {@code PaintingVariant.STREAM_CODEC} (EntityDataSerializers.PAINTING_VARIANT). */
+    void skipPaintingVariant(PacketBuffer in) throws IOException {
+        paintingVariantReader.read(in);
+    }
+
     private ModernItemStack.Patch readPatch(PacketBuffer in) throws IOException {
         int added = in.readVarInt();
         int removed = in.readVarInt();
@@ -144,7 +172,7 @@ final class ItemCodec {
 
     // ---- the component table ----------------------------------------------------------------------------
 
-    private Map<String, Reader> table() {
+    private Map<String, Reader> table(boolean v778) {
         Map<String, Reader> t = new HashMap<>();
         Reader text = NBT;  // ComponentSerialization.STREAM_CODEC: fromCodecWithRegistries, an NBT tag
         Reader sound = holder(composite(STRING, optional(FLOAT)));  // SoundEvent.STREAM_CODEC
@@ -190,13 +218,14 @@ final class ItemCodec {
                     return display == 2 ? List.of(display, text.read(in)) : display; // override (a text)
                 })));
         t.put("custom_model_data", composite(list(FLOAT), list(BOOL), list(STRING), list(INT)));
-        t.put("tooltip_display", composite(BOOL, list(VAR_INT)));                     // TooltipDisplay
+        t.put("tooltip_display", v778 ? composite(BOOL, BOOL, list(VAR_INT))          // 26.4: splitLines, hideTooltip
+                : composite(BOOL, list(VAR_INT)));                                   // 26.3: hideTooltip, hidden
         t.put("repair_cost", VAR_INT);
         t.put("creative_slot_lock", UNIT_READER);
         t.put("enchantment_glint_override", BOOL);
         t.put("intangible_projectile", NBT);                                         // Unit.CODEC (NBT)
         t.put("food", composite(VAR_INT, FLOAT, BOOL));                              // FoodProperties
-        t.put("consumable", composite(FLOAT, VAR_INT, sound, BOOL, effects)); // Consumable
+        t.put("consumable", composite(FLOAT, VAR_INT, v778 ? optional(sound) : sound, BOOL, effects)); // Consumable
         t.put("use_remainder", template);                                            // UseRemainder
         t.put("use_cooldown", composite(FLOAT, optional(STRING)));                   // UseCooldown
         t.put("damage_resistant", HOLDER_SET);                                       // DamageResistant
@@ -224,6 +253,7 @@ final class ItemCodec {
         t.put("additional_trade_cost", VAR_INT);
         t.put("block_transformer", VAR_INT);                                         // holderRegistry
         t.put("villager_food", VAR_INT);                                             // VillagerFood
+        t.put("dispense_behavior", NBT);                                             // persistent-only in 26.4
         t.put("stored_enchantments", enchantments);
         t.put("dye", VAR_INT);                                                       // DyeColor
         t.put("dyed_color", INT);                                                    // DyedItemColor

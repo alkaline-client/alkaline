@@ -3,6 +3,10 @@
   "protocol": 47,
   "family": "legacy",
   "assetIndex": "1.8",
+  "downloads": {
+    "client": {"url": "https://launcher.mojang.com/v1/objects/3870888a6c3d349d3771a3e9d16c9bf5e076b908/client.jar", "sha1": "3870888a6c3d349d3771a3e9d16c9bf5e076b908", "size": 8461484},
+    "assetIndex": {"url": "https://launchermeta.mojang.com/v1/packages/f6ad102bcaa53b1a58358f16e376d548d44933ec/1.8.json", "sha1": "f6ad102bcaa53b1a58358f16e376d548d44933ec", "size": 78494}
+  },
   "sections": {"min": 0, "max": 15},
   "blocks": {
     "count": 256,

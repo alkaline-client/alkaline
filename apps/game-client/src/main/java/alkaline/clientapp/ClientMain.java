@@ -36,7 +36,7 @@ public final class ClientMain {
         config.load().issues().forEach(issue -> System.err.println("Settings: " + issue));
         boolean restart = false;
         try (config;
-             SdlWindow window = SdlWindow.openVisible("Alkaline 1.8.9", INITIAL_WIDTH, INITIAL_HEIGHT,
+             SdlWindow window = SdlWindow.openVisible("Alkaline 1.8.9", options.width(), options.height(),
                      SdlWindow.WindowSystem.valueOf(config.snapshot().get(ClientSettings.WINDOW_SYSTEM).name()));
              VulkanRenderer renderer = new VulkanRenderer(window,
                      ClientApp.presentMode(config.snapshot().get(ClientSettings.VIDEO_VSYNC), window.xwayland()),
@@ -44,6 +44,7 @@ public final class ClientMain {
                      options.settingsFile().toAbsolutePath().resolveSibling("pipeline-cache.bin"));
              ClientApp app = new ClientApp(window, renderer, options, config)) {
             System.out.println("Alkaline 1.8.9 client on " + window.videoDriver() + " / SDL " + window.runtimeVersion()
+                    + (renderer.gpuInfo() != null ? " / " + renderer.gpuInfo().deviceName() + " [" + renderer.gpuInfo().deviceType() + "]" : "")
                     + (renderer.hostImageCopy() ? "; textures upload by Vulkan 1.4 host image copy" : ""));
             app.run();
             restart = app.restartRequested();
@@ -96,11 +97,29 @@ public final class ClientMain {
         }
     }
 
-    /** Command-line switches; {@code --screenshot} exists for scripted visual checks. */
-    record LaunchOptions(Path settingsFile, Path screenshot, int screenshotDelayMillis, String page, String inputScript,
-                         boolean stats, String join, Path world) {
+    /** Command-line switches; accepts Alkaline flags and standard Minecraft launcher options. */
+    record LaunchOptions(
+            Path settingsFile,
+            Path screenshot,
+            int screenshotDelayMillis,
+            String page,
+            String inputScript,
+            boolean stats,
+            String join,
+            Path world,
+            Path gameDirectory,
+            Path assetsDirectory,
+            String assetIndex,
+            String username,
+            String uuid,
+            String accessToken,
+            String userType,
+            int width,
+            int height) {
         static final String USAGE = "Usage: game-client [--settings <file>] [--screenshot <png> [--after-ms <n>]] [--page title|singleplayer|multiplayer|settings]"
-                + " [--input-script <ms>:click|move|resize:<x>,<y>;<ms>:key:<name>;...] [--stats] [--join <host[:port]>] [--world <save folder>]";
+                + " [--input-script <ms>:click|move|resize:<x>,<y>;<ms>:key:<name>;...] [--stats] [--join <host[:port]>] [--world <save folder>]"
+                + " [--gameDir <dir>] [--assetsDir <dir>] [--assetIndex <id>] [--username <name>] [--uuid <uuid>] [--accessToken <token>] [--userType <type>]"
+                + " [--width <px>] [--height <px>]";
 
         static LaunchOptions parse(String[] args) {
             Path settings = Path.of(System.getProperty("user.home"), ".alkaline", "legacy", "settings.json");
@@ -111,6 +130,19 @@ public final class ClientMain {
             boolean stats = false;
             String join = null;
             Path world = null;
+            Path gameDirectory = null;
+            Path assetsDirectory = null;
+            String assetIndex = null;
+            String username = null;
+            String uuid = null;
+            String accessToken = null;
+            String userType = null;
+            int width = INITIAL_WIDTH;
+            int height = INITIAL_HEIGHT;
+            String quickPlayMultiplayer = null;
+            String quickPlaySingleplayer = null;
+            String serverHost = null;
+            String serverPort = null;
             for (int index = 0; index < args.length; index++) {
                 String argument = args[index];
                 switch (argument) {
@@ -131,10 +163,66 @@ public final class ClientMain {
                     case "--stats" -> stats = true;
                     case "--join" -> join = value(args, ++index, argument);
                     case "--world" -> world = Path.of(value(args, ++index, argument)).toAbsolutePath();
+                    case "--gameDir" -> gameDirectory = Path.of(value(args, ++index, argument)).toAbsolutePath();
+                    case "--assetsDir" -> assetsDirectory = Path.of(value(args, ++index, argument)).toAbsolutePath();
+                    case "--assetIndex" -> assetIndex = value(args, ++index, argument);
+                    case "--username" -> username = value(args, ++index, argument);
+                    case "--uuid" -> uuid = value(args, ++index, argument);
+                    case "--accessToken" -> accessToken = value(args, ++index, argument);
+                    case "--userType" -> userType = value(args, ++index, argument);
+                    case "--width" -> width = positiveInt(value(args, ++index, argument), argument);
+                    case "--height" -> height = positiveInt(value(args, ++index, argument), argument);
+                    case "--quickPlayMultiplayer" -> quickPlayMultiplayer = value(args, ++index, argument);
+                    case "--quickPlaySingleplayer" -> quickPlaySingleplayer = value(args, ++index, argument);
+                    case "--server" -> serverHost = value(args, ++index, argument);
+                    case "--port" -> serverPort = value(args, ++index, argument);
+                    // Standard Minecraft launcher flags accepted so Prism, PCL2, HMCL, and Official launch cleanly.
+                    case "--version", "--versionType", "--userProperties", "--clientId", "--xuid",
+                         "--quickPlayPath", "--quickPlayRealms", "--tweakClass",
+                         "--proxyHost", "--proxyPort", "--proxyUser", "--proxyPass",
+                         "--resourcePackDir", "--gameAssets" -> value(args, ++index, argument);
+                    case "--demo", "--fullscreen", "--disableMultiplayer", "--disableChat" -> {
+                    }
                     default -> throw new IllegalArgumentException("Unknown argument " + argument);
                 }
             }
-            return new LaunchOptions(settings, screenshot, delay, page, inputScript, stats, join, world);
+            if (join == null || join.isBlank()) {
+                if (quickPlayMultiplayer != null && !quickPlayMultiplayer.isBlank()) {
+                    join = quickPlayMultiplayer.strip();
+                } else if (serverHost != null && !serverHost.isBlank()) {
+                    String host = serverHost.strip();
+                    String port = serverPort == null ? "" : serverPort.strip();
+                    join = port.isEmpty() ? host : host + ":" + port;
+                }
+            }
+            if (world == null && quickPlaySingleplayer != null && !quickPlaySingleplayer.isBlank()) {
+                Path raw = Path.of(quickPlaySingleplayer.strip());
+                if (raw.isAbsolute()) {
+                    world = raw;
+                } else {
+                    Path baseGameDir = gameDirectory != null
+                            ? gameDirectory
+                            : alkaline.renderer.asset.MinecraftInstallation.gameDirectory();
+                    world = baseGameDir.resolve("saves").resolve(raw).toAbsolutePath();
+                }
+            }
+            return new LaunchOptions(
+                    settings, screenshot, delay, page, inputScript, stats, join, world,
+                    gameDirectory, assetsDirectory, assetIndex, username, uuid, accessToken, userType,
+                    width, height);
+        }
+
+        private static int positiveInt(String raw, String flag) {
+            int parsed;
+            try {
+                parsed = Integer.parseInt(raw);
+            } catch (NumberFormatException invalid) {
+                throw new IllegalArgumentException(flag + " needs an integer.");
+            }
+            if (parsed <= 0) {
+                throw new IllegalArgumentException(flag + " must be positive.");
+            }
+            return parsed;
         }
 
         private static String value(String[] args, int index, String flag) {

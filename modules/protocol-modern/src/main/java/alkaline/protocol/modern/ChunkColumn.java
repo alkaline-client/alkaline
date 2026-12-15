@@ -25,6 +25,30 @@ public final class ChunkColumn {
     static final int SECTION_STATES = 4096;
     static final int SECTION_BIOMES = 64;
     static final int LIGHT_BYTES = 2048;
+    private static final byte[] ZERO_LIGHT = new byte[LIGHT_BYTES];
+    private static final byte[] FULL_LIGHT = filled((byte) 0xFF);
+
+    private static byte[] filled(byte value) {
+        byte[] out = new byte[LIGHT_BYTES];
+        Arrays.fill(out, value);
+        return out;
+    }
+
+    private static byte[] internLight(byte[] layer) {
+        if (layer == null || layer.length != LIGHT_BYTES) {
+            return layer;
+        }
+        byte first = layer[0];
+        if (first != 0 && first != (byte) 0xFF) {
+            return layer;
+        }
+        for (int i = 1; i < layer.length; i++) {
+            if (layer[i] != first) {
+                return layer;
+            }
+        }
+        return first == 0 ? ZERO_LIGHT : FULL_LIGHT;
+    }
 
     private final int x;
     private final int z;
@@ -112,15 +136,26 @@ public final class ChunkColumn {
         return uniformState[section];
     }
 
-    /** Biome id (server's biome registry) of the 4×4×4 cell holding the block; -1 outside the range. */
+    /** Biome id (server's biome registry) of the cell holding the block (4x4x4 in 26.3, 16x16x16 in 26.4); -1 outside the range. */
     public int biome(int localX, int y, int localZ) {
         int section = (y >> 4) - minSection;
         if (section < 0 || section >= biomes.length) {
             return -1;
         }
         char[] cells = biomes[section];
-        return cells == null ? uniformBiome[section]
-                : cells[((y & 15) >> 2) << 4 | (localZ >> 2) << 2 | localX >> 2];
+        if (cells == null) {
+            return uniformBiome[section];
+        }
+        if (cells.length == SECTION_STATES) {
+            return cells[index(localX, y & 15, localZ)];
+        }
+        return cells[((y & 15) >> 2) << 4 | (localZ >> 2) << 2 | localX >> 2];
+    }
+
+    /** Updates one section's biomes (ClientboundChunksBiomesPacket). */
+    void setBiomes(int section, char[] sectionBiomes, int biome) {
+        biomes[section] = sectionBiomes;
+        uniformBiome[section] = biome;
     }
 
     /** Sky light 0..15 at local x and z and world y; 0 where the server sent none. */
@@ -163,13 +198,21 @@ public final class ChunkColumn {
         uniformBiome[section] = biome;
     }
 
-    /** Light sections count {@code sections() + 2}; {@code layer} null or zero-filled clears to 0. */
+    /** Light sections count {@code sections() + 2}; uniform zero/full layers share canonical arrays. */
     void light(boolean sky, int lightSection, byte[] layer) {
-        (sky ? skyLight : blockLight)[lightSection] = layer;
+        (sky ? skyLight : blockLight)[lightSection] = internLight(layer);
     }
 
     int lightSections() {
         return skyLight.length;
+    }
+
+    byte[] skyLightSection(int lightSection) {
+        return lightSection >= 0 && lightSection < skyLight.length ? skyLight[lightSection] : null;
+    }
+
+    byte[] blockLightSection(int lightSection) {
+        return lightSection >= 0 && lightSection < blockLight.length ? blockLight[lightSection] : null;
     }
 
     private int nibble(byte[][] layers, int localX, int y, int localZ) {

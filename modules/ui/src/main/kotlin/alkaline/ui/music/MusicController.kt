@@ -14,8 +14,10 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /** The Music section's tabs. */
 enum class MusicTab(val label: String) { QUEUE("Queue"), PLAYLISTS("Playlists"), LIBRARY("Library"), SEARCH("Search") }
@@ -54,9 +56,11 @@ class MusicController(
     var ytDlpVersion by mutableStateOf<String?>(null)
         private set
 
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor { task ->
+    private val worker: ExecutorService = ThreadPoolExecutor(
+        1, 1, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()
+    ) { task ->
         Thread(task, "alkaline-music-ui").apply { isDaemon = true }
-    }
+    }.apply { allowCoreThreadTimeOut(true) }
     @Volatile private var searchGeneration = 0
     private var scan: Future<*>? = null
     @Volatile private var closed = false

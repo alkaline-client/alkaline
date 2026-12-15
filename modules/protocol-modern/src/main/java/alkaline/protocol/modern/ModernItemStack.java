@@ -49,9 +49,64 @@ public record ModernItemStack(int item, int count, Patch components) {
         return component("custom_name") instanceof Nbt name ? name : null;
     }
 
+    /** The item name override text component, or null. */
+    public Nbt itemName() {
+        return component("item_name") instanceof Nbt name ? name : null;
+    }
+
+    /** Lore text components, empty when absent. */
+    public List<Nbt> lore() {
+        if (component("lore") instanceof List<?> list && !list.isEmpty()) {
+            List<Nbt> out = new java.util.ArrayList<>(list.size());
+            for (Object entry : list) {
+                if (entry instanceof Nbt nbt) {
+                    out.add(nbt);
+                }
+            }
+            return out;
+        }
+        return List.of();
+    }
+
+    /** Anvil repair cost component, or 0. */
+    public int repairCost() {
+        return component("repair_cost") instanceof Integer cost ? cost : 0;
+    }
+
+    /** Whether {@code tooltip_display} hides the entire tooltip (handles both 26.3 and 26.4 shapes). */
+    public boolean hideTooltip() {
+        if (component("tooltip_display") instanceof List<?> td && td.size() >= 2) {
+            // 26.3: [hideTooltip, hiddenComponents]; 26.4: [splitLines, hideTooltip, hiddenComponents]
+            int index = td.size() >= 3 ? 1 : 0;
+            return td.get(index) instanceof Boolean hidden && hidden;
+        }
+        return false;
+    }
+
     /** Enchantment network id to level, from {@code enchantments}; empty when the patch sets none. */
     public Map<Integer, Integer> enchantments() {
         return levels(component("enchantments"));
+    }
+
+    /** Stored enchantment network id to level, from {@code stored_enchantments}; empty when absent. */
+    public Map<Integer, Integer> storedEnchantments() {
+        return levels(component("stored_enchantments"));
+    }
+
+    /** Consumable duration in ticks when the patch sets {@code consumable}; -1 otherwise. */
+    public int consumableTicks() {
+        if (component("consumable") instanceof List<?> c && !c.isEmpty() && c.get(0) instanceof Float seconds) {
+            return Math.max(1, Math.round(seconds * 20.0F));
+        }
+        return -1;
+    }
+
+    /** Consumable {@code ItemUseAnimation} ordinal (0 none, 1 eat, 2 drink, 3 block, 4 bow...) when patched; -1 otherwise. */
+    public int consumableAnimation() {
+        if (component("consumable") instanceof List<?> c && c.size() >= 2 && c.get(1) instanceof Integer anim) {
+            return anim;
+        }
+        return -1;
     }
 
     /** Whether the stack renders with the enchantment glint: the override when set, else any enchantment. */

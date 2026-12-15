@@ -36,6 +36,8 @@ final class ChunkDecoder {
     private final int stateBits;
     private final int biomeCount;
     private final int biomeBits;
+    private final int biomeEntries;
+    private final int biomeMaxIndirect;
     private final int[] palette = new int[256];
 
     /**
@@ -43,6 +45,14 @@ final class ChunkDecoder {
      * @param biomeCount entries of the server's biome registry, sent during configuration
      */
     ChunkDecoder(int minSection, int sections, int stateCount, int biomeCount) {
+        this(minSection, sections, stateCount, biomeCount, false);
+    }
+
+    /**
+     * @param perBlockBiomes true from 26.4 (protocol 778): 16x16x16 (4096) biome containers with max indirect 8;
+     *                       false for 26.3: 4x4x4 (64) biome containers with max indirect 3
+     */
+    ChunkDecoder(int minSection, int sections, int stateCount, int biomeCount, boolean perBlockBiomes) {
         if (stateCount < 1 || stateCount > 1 << 16) {
             throw new IllegalArgumentException("State count " + stateCount + " does not fit 16-bit cells.");
         }
@@ -52,6 +62,8 @@ final class ChunkDecoder {
         this.stateBits = ceilLog2(stateCount);
         this.biomeCount = Math.max(biomeCount, 1);
         this.biomeBits = ceilLog2(this.biomeCount);
+        this.biomeEntries = perBlockBiomes ? ChunkColumn.SECTION_STATES : ChunkColumn.SECTION_BIOMES;
+        this.biomeMaxIndirect = perBlockBiomes ? 8 : 3;
     }
 
     int minSection() {
@@ -72,7 +84,7 @@ final class ChunkDecoder {
         if (length < 0 || length > MAX_CHUNK_BUFFER || length > packet.remaining()) {
             throw new IOException("Chunk buffer length " + length + " out of range.");
         }
-        PacketBuffer data = PacketBuffer.wrap(packet.readBytes(length));
+        PacketBuffer data = packet.slice(length);
         for (int section = 0; section < sections; section++) {
             readSection(data, column, section);
         }
@@ -96,21 +108,29 @@ final class ChunkDecoder {
         return column;
     }
 
-    /** Light data as Level Chunk With Light and Light Update carry it. */
-    void readLight(PacketBuffer packet, ChunkColumn column) throws IOException {
+    /**
+     * Light data as Level Chunk With Light and Light Update carry it. Returns a bitmask of touched light section
+     * indices (bit {@code s} set for light section {@code s}), or {@code -1L} when more than 64 sections exist.
+     */
+    long readLight(PacketBuffer packet, ChunkColumn column) throws IOException {
         byte[] skyMask = bitSet(packet);
         byte[] blockMask = bitSet(packet);
         byte[] emptySkyMask = bitSet(packet);
         byte[] emptyBlockMask = bitSet(packet);
-        layers(packet, column, true, skyMask, emptySkyMask);
-        layers(packet, column, false, blockMask, emptyBlockMask);
+        long skyTouched = layers(packet, column, true, skyMask, emptySkyMask);
+        long blockTouched = layers(packet, column, false, blockMask, emptyBlockMask);
+        if (skyTouched == -1L || blockTouched == -1L) {
+            return -1L;
+        }
+        return skyTouched | blockTouched;
     }
 
-    private static void layers(PacketBuffer packet, ChunkColumn column, boolean sky, byte[] mask, byte[] empty)
+    private static long layers(PacketBuffer packet, ChunkColumn column, boolean sky, byte[] mask, byte[] empty)
             throws IOException {
         int count = packet.readVarInt();
         int sections = column.lightSections();
         int next = 0;
+        long touched = sections > Long.SIZE ? -1L : 0L;
         for (int section = 0; section < sections; section++) {
             if (bit(mask, section)) {
                 if (next++ >= count) {
@@ -121,24 +141,66 @@ final class ChunkDecoder {
                     throw new IOException("Light section of " + layer.length + " bytes.");
                 }
                 column.light(sky, section, layer);
+                if (touched != -1L) {
+                    touched |= 1L << section;
+                }
             } else if (bit(empty, section)) {
                 column.light(sky, section, null);
+                if (touched != -1L) {
+                    touched |= 1L << section;
+                }
             }
         }
         if (next != count) {
             throw new IOException("Light data carries " + count + " sections but its mask names " + next + ".");
+        }
+        return touched;
+    }
+
+    /** Replaces every section's biome container on an existing column (ClientboundChunksBiomesPacket). */
+    void readColumnBiomes(PacketBuffer data, ChunkColumn column) throws IOException {
+        for (int section = 0; section < sections && section < column.sections(); section++) {
+            char[] biomes = readSectionContainer(data, biomeEntries, false);
+            column.setBiomes(section, biomes, lastUniform);
         }
     }
 
     private void readSection(PacketBuffer data, ChunkColumn column, int section) throws IOException {
         data.readShort();  // non-empty block count: recomputed by whoever needs it
         data.readShort();  // fluid count
-        char[] states = new char[ChunkColumn.SECTION_STATES];
-        int uniform = readContainer(data, states, true);
-        char[] biomes = new char[ChunkColumn.SECTION_BIOMES];
-        int biome = readContainer(data, biomes, false);
-        column.section(section, uniform >= 0 ? null : states, Math.max(uniform, 0),
-                biome >= 0 ? null : biomes, Math.max(biome, 0));
+        char[] states = readSectionContainer(data, ChunkColumn.SECTION_STATES, true);
+        int uniform = lastUniform;
+        char[] biomes = readSectionContainer(data, biomeEntries, false);
+        int biome = lastUniform;
+        column.section(section, states, uniform, biomes, biome);
+    }
+
+    private int lastUniform;
+
+    /**
+     * Reads a section paletted container, allocating the output array only when the section is non-uniform.
+     * Returns null and stores the single value in {@link #lastUniform} for uniform sections.
+     */
+    private char[] readSectionContainer(PacketBuffer data, int entries, boolean blocks) throws IOException {
+        int limit = blocks ? stateCount : biomeCount;
+        int bits = data.readUnsignedByte();
+        if (bits == 0) {
+            int value = data.readVarInt();
+            if (value < 0 || value >= limit) {
+                throw new IOException("Palette value " + value + " out of range " + limit + ".");
+            }
+            lastUniform = value;
+            return null;
+        }
+        int memoryBits = memoryBits(bits, blocks);
+        if (memoryBits == 0) {
+            lastUniform = 0;
+            return null;  // a global palette of one value: vanilla stores no bits for it
+        }
+        char[] out = new char[entries];
+        readPacked(data, out, bits, memoryBits, blocks, limit);
+        lastUniform = 0;
+        return out;
     }
 
     /**
@@ -155,18 +217,24 @@ final class ChunkDecoder {
             }
             return value;
         }
-        int memoryBits;
-        boolean global;
-        if (blocks) {
-            global = bits > 8;
-            memoryBits = global ? stateBits : Math.max(bits, 4);
-        } else {
-            global = bits > 3;
-            memoryBits = global ? biomeBits : bits;
-        }
+        int memoryBits = memoryBits(bits, blocks);
         if (memoryBits == 0) {
             return 0;  // a global palette of one value: vanilla stores no bits for it
         }
+        readPacked(data, out, bits, memoryBits, blocks, limit);
+        return -1;
+    }
+
+    private int memoryBits(int bits, boolean blocks) {
+        if (blocks) {
+            return bits > 8 ? stateBits : Math.max(bits, 4);
+        }
+        return bits > biomeMaxIndirect ? biomeBits : bits;
+    }
+
+    private void readPacked(PacketBuffer data, char[] out, int bits, int memoryBits, boolean blocks, int limit)
+            throws IOException {
+        boolean global = blocks ? bits > 8 : bits > biomeMaxIndirect;
         int paletteSize = 0;
         if (!global) {
             paletteSize = data.readVarInt();
@@ -206,7 +274,6 @@ final class ChunkDecoder {
                 out[entry] = (char) value;
             }
         }
-        return -1;
     }
 
     private static void skipHeightmaps(PacketBuffer packet) throws IOException {

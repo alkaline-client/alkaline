@@ -2,6 +2,7 @@ package alkaline.renderer.vulkan.world;
 
 import alkaline.renderer.vulkan.resource.VulkanRenderer;
 import alkaline.renderer.vulkan.resource.VulkanStaticBuffer;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,6 +29,8 @@ final class GeometryPool implements AutoCloseable {
     private final int pageUnits;
     private final List<VulkanStaticBuffer> pages = new ArrayList<>();
     private final List<TreeMap<Integer, Integer>> free = new ArrayList<>();
+    /** Exact largest contiguous free block per page, for O(1) page skipping during allocation and fits checks. */
+    private final IntArrayList maxFree = new IntArrayList();
     private final ArrayDeque<PendingFree> pending = new ArrayDeque<>();
     private long usedQuads;
 
@@ -57,12 +60,33 @@ final class GeometryPool implements AutoCloseable {
         return (long) pages.size() * pageUnits * unitBytes;
     }
 
-    /** Recycles ranges no submitted frame can still read; call once per frame, outside it. */
+    /** Recycles ranges no submitted frame can still read and drops trailing empty pages; call outside frames. */
     void beginFrame() {
         long completed = renderer.completedFrames();
         while (!pending.isEmpty() && pending.peek().submission() <= completed) {
             release(pending.poll().allocation());
         }
+        while (!pages.isEmpty()) {
+            int last = pages.size() - 1;
+            if (maxFree.getInt(last) != pageUnits || hasPendingOnPage(last)) {
+                break;
+            }
+            pages.remove(last).close();
+            free.remove(last);
+            maxFree.removeInt(last);
+        }
+    }
+
+    private boolean hasPendingOnPage(int page) {
+        if (pending.isEmpty()) {
+            return false;
+        }
+        for (PendingFree entry : pending) {
+            if (entry.allocation().page() == page) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Reserves quads; may create a page, so call outside a frame. Returns null for oversized requests. */
@@ -100,15 +124,14 @@ final class GeometryPool implements AutoCloseable {
         TreeMap<Integer, Integer> ranges = new TreeMap<>();
         ranges.put(0, pageUnits);
         free.add(ranges);
+        maxFree.add(pageUnits);
     }
 
     /** Whether a request this size fits without creating a page. */
     boolean fitsWithoutGrowth(int quads) {
-        for (TreeMap<Integer, Integer> ranges : free) {
-            for (int length : ranges.values()) {
-                if (length >= quads) {
-                    return true;
-                }
+        for (int i = 0; i < maxFree.size(); i++) {
+            if (maxFree.getInt(i) >= quads) {
+                return true;
             }
         }
         return false;
@@ -120,14 +143,28 @@ final class GeometryPool implements AutoCloseable {
     }
 
     private Allocation takeFrom(int page, int quads) {
+        int currentMax = maxFree.getInt(page);
+        if (currentMax < quads) {
+            return null;
+        }
         TreeMap<Integer, Integer> ranges = free.get(page);
         for (Map.Entry<Integer, Integer> range : ranges.entrySet()) {
-            if (range.getValue() >= quads) {
+            int length = range.getValue();
+            if (length >= quads) {
                 int start = range.getKey();
-                int remaining = range.getValue() - quads;
+                int remaining = length - quads;
                 ranges.remove(start);
                 if (remaining > 0) {
                     ranges.put(start + quads, remaining);
+                }
+                if (length == currentMax) {
+                    int recomputed = 0;
+                    for (int len : ranges.values()) {
+                        if (len > recomputed) {
+                            recomputed = len;
+                        }
+                    }
+                    maxFree.set(page, recomputed);
                 }
                 usedQuads += quads;
                 return new Allocation(page, start, quads);
@@ -137,7 +174,8 @@ final class GeometryPool implements AutoCloseable {
     }
 
     private void release(Allocation allocation) {
-        TreeMap<Integer, Integer> ranges = free.get(allocation.page());
+        int page = allocation.page();
+        TreeMap<Integer, Integer> ranges = free.get(page);
         int start = allocation.firstQuad();
         int length = allocation.quads();
         Map.Entry<Integer, Integer> before = ranges.floorEntry(start);
@@ -152,6 +190,9 @@ final class GeometryPool implements AutoCloseable {
             length += after;
         }
         ranges.put(start, length);
+        if (length > maxFree.getInt(page)) {
+            maxFree.set(page, length);
+        }
         usedQuads -= allocation.quads();
     }
 
@@ -160,6 +201,7 @@ final class GeometryPool implements AutoCloseable {
         pages.forEach(VulkanStaticBuffer::close);
         pages.clear();
         free.clear();
+        maxFree.clear();
         pending.clear();
     }
 }

@@ -10,7 +10,6 @@ import java.util.function.Supplier;
  */
 final class ChatBridge implements ChatHost {
     private final Supplier<PlaySession> play;
-    /** A 26.3+ preview session, which takes chat and commands (completion needs its command tree, not parsed yet). */
     private final Supplier<ModernPlay> modern;
     private final Consumer<Runnable> mainThread;
     /** Plugins' commands: true when one handled the line, which then never reaches the server. */
@@ -41,21 +40,22 @@ final class ChatBridge implements ChatHost {
 
     @Override
     public void complete(String text) {
-        onPlay(session -> session.requestCompletion(text));
+        mainThread.accept(() -> {
+            ModernPlay preview = modern.get();
+            if (preview != null) {
+                preview.requestCompletion(text);
+                return;
+            }
+            PlaySession session = play.get();
+            if (session != null) {
+                session.requestCompletion(text);
+            }
+        });
     }
 
     @Override
     public void copy(String text) {
         // SDL expects its calls on the main thread.
         mainThread.accept(() -> org.lwjgl.sdl.SDLClipboard.SDL_SetClipboardText(text));
-    }
-
-    private void onPlay(Consumer<PlaySession> action) {
-        mainThread.accept(() -> {
-            PlaySession session = play.get();
-            if (session != null) {
-                action.accept(session);
-            }
-        });
     }
 }

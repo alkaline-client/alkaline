@@ -76,4 +76,14 @@ class CuboidModelTest {
         assertThrows(IllegalArgumentException.class,
                 () -> CuboidModel.builder("bad", 16, 16).part("child", "missing", 0, 0, 0));
     }
+
+    @Test
+    void withTextureSizeRescalesDimensionsAndPreservesParts() {
+        CuboidModel model = EntityModels.model(EntityModels.Kind.PIG);
+        CuboidModel resized = model.withTextureSize(64, 64);
+        assertEquals(64, resized.textureWidth());
+        assertEquals(64, resized.textureHeight());
+        assertEquals(model.partCount(), resized.partCount());
+        assertEquals(model.parts(), resized.parts());
+    }
 }

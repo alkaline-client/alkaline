@@ -19,6 +19,7 @@ class ItemCodecTest {
     @Test
     void everyComponentTypeHasAReader() {
         assertEquals(List.of(), codec.missing());
+        assertEquals(List.of(), new ItemCodec(VersionData.load("26.4")).missing());
     }
 
     @Test

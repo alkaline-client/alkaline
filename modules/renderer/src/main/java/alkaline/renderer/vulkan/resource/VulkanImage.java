@@ -11,7 +11,6 @@ import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkMemoryAllocateInfo;
 import org.lwjgl.vulkan.VkMemoryRequirements;
 import org.lwjgl.vulkan.VkPhysicalDevice;
-import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 import org.lwjgl.vulkan.VkSamplerCreateInfo;
 
 import static org.lwjgl.vulkan.VK10.VK_BORDER_COLOR_INT_OPAQUE_BLACK;
@@ -50,14 +49,13 @@ import static org.lwjgl.vulkan.VK10.vkDestroyImage;
 import static org.lwjgl.vulkan.VK10.vkDestroyImageView;
 import static org.lwjgl.vulkan.VK10.vkFreeMemory;
 import static org.lwjgl.vulkan.VK10.vkGetImageMemoryRequirements;
-import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties;
 
 /**
  * Device-local 2D image, memory, and view with explicit destruction. {@code aliasView} is a second view in the
  * format's UNORM alias (see {@link GammaSpace}), or 0.
  */
 record VulkanImage(long image, long memory, long view, int format, int aspect, int layers, int mipLevels,
-                   long aliasView) {
+                   long aliasView, long allocationSize) {
 
     static VulkanImage create(VkPhysicalDevice physicalDevice, VkDevice device, int width, int height, int layers,
                               int format, int usage, int aspect, boolean arrayView) {
@@ -81,6 +79,7 @@ record VulkanImage(long image, long memory, long view, int format, int aspect, i
         }
         long image = 0;
         long memory = 0;
+        long allocatedSize = 0;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
@@ -101,16 +100,17 @@ record VulkanImage(long image, long memory, long view, int format, int aspect, i
             requireSuccess(vkCreateImage(device, imageInfo, null, address), "vkCreateImage");
             image = address.get(0);
 
-            VkPhysicalDeviceMemoryProperties memoryProperties = VkPhysicalDeviceMemoryProperties.malloc(stack);
-            vkGetPhysicalDeviceMemoryProperties(physicalDevice, memoryProperties);
+            VulkanDeviceContext.CachedDeviceMemory memoryInfo = VulkanDeviceContext.cachedMemory(physicalDevice, device);
             VkMemoryRequirements requirements = VkMemoryRequirements.malloc(stack);
             vkGetImageMemoryRequirements(device, image, requirements);
             VkMemoryAllocateInfo allocation = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(requirements.size())
-                    .memoryTypeIndex(deviceLocalType(memoryProperties, requirements.memoryTypeBits()));
+                    .memoryTypeIndex(deviceLocalType(memoryInfo, requirements.memoryTypeBits()));
             requireSuccess(vkAllocateMemory(device, allocation, null, address), "vkAllocateMemory image");
             memory = address.get(0);
+            allocatedSize = requirements.size();
+            VulkanRenderer.recordVkMemoryAllocated(allocatedSize);
             requireSuccess(vkBindImageMemory(device, image, memory, 0), "vkBindImageMemory");
 
             long createdImage = image;
@@ -133,13 +133,16 @@ record VulkanImage(long image, long memory, long view, int format, int aspect, i
                 }
                 aliasView = address.get(0);
             }
-            return new VulkanImage(image, memory, view, format, aspect, layers, mipLevels, aliasView);
+            return new VulkanImage(image, memory, view, format, aspect, layers, mipLevels, aliasView, allocatedSize);
         } catch (RuntimeException | Error failure) {
             if (image != 0) {
                 vkDestroyImage(device, image, null);
             }
             if (memory != 0) {
                 vkFreeMemory(device, memory, null);
+                if (allocatedSize > 0) {
+                    VulkanRenderer.recordVkMemoryFreed(allocatedSize);
+                }
             }
             throw failure;
         }
@@ -183,6 +186,13 @@ record VulkanImage(long image, long memory, long view, int format, int aspect, i
 
     static void barrier(VkCommandBuffer command, long image, int aspect, int layers, int oldLayout, int newLayout,
                         int sourceStage, int destinationStage, int sourceAccess, int destinationAccess) {
+        barrier(command, image, aspect, 0, 1, layers, oldLayout, newLayout, sourceStage, destinationStage,
+                sourceAccess, destinationAccess);
+    }
+
+    static void barrier(VkCommandBuffer command, long image, int aspect, int baseMip, int levelCount, int layers,
+                        int oldLayout, int newLayout, int sourceStage, int destinationStage, int sourceAccess,
+                        int destinationAccess) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack)
                     .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
@@ -190,9 +200,24 @@ record VulkanImage(long image, long memory, long view, int format, int aspect, i
                     .oldLayout(oldLayout).newLayout(newLayout)
                     .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
                     .image(image);
-            StructWrites.subresourceRange(barrier.address() + VkImageMemoryBarrier.SUBRESOURCERANGE, aspect, 0, 1, 0,
-                    layers);
+            StructWrites.subresourceRange(barrier.address() + VkImageMemoryBarrier.SUBRESOURCERANGE, aspect, baseMip,
+                    levelCount, 0, layers);
             vkCmdPipelineBarrier(command, sourceStage, destinationStage, 0, null, null, barrier);
+        }
+    }
+
+    static long createLevelZeroView(VkDevice device, long image, int format, int aspect, int layers) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO).image(image)
+                    .viewType(layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D).format(format)
+                    .components(c -> c.r(VK_COMPONENT_SWIZZLE_IDENTITY).g(VK_COMPONENT_SWIZZLE_IDENTITY)
+                            .b(VK_COMPONENT_SWIZZLE_IDENTITY).a(VK_COMPONENT_SWIZZLE_IDENTITY))
+                    .subresourceRange(range -> range.aspectMask(aspect)
+                            .baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(layers));
+            LongBuffer address = stack.mallocLong(1);
+            requireSuccess(vkCreateImageView(device, viewInfo, null, address), "vkCreateImageView level 0");
+            return address.get(0);
         }
     }
 
@@ -203,12 +228,13 @@ record VulkanImage(long image, long memory, long view, int format, int aspect, i
         vkDestroyImageView(device, view, null);
         vkDestroyImage(device, image, null);
         vkFreeMemory(device, memory, null);
+        VulkanRenderer.recordVkMemoryFreed(allocationSize);
     }
 
-    private static int deviceLocalType(VkPhysicalDeviceMemoryProperties properties, int typeBits) {
-        for (int index = 0; index < properties.memoryTypeCount(); index++) {
+    private static int deviceLocalType(VulkanDeviceContext.CachedDeviceMemory properties, int typeBits) {
+        for (int index = 0; index < properties.memoryTypeCount; index++) {
             if ((typeBits & (1 << index)) != 0
-                    && (properties.memoryTypes(index).propertyFlags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                    && (properties.memoryTypeFlags[index] & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
                 return index;
             }
         }

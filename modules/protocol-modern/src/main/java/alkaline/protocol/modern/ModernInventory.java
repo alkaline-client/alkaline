@@ -10,15 +10,24 @@ import java.util.List;
  * authoritative: Alkaline claims no predicted slots when it clicks, so every click is answered with the slots
  * it changed (one round trip, and no component hashes to match).
  *
- * <p>Container 0 is the player's own menu (26.3 {@code InventoryMenu}): 0 crafting result, 1–4 crafting grid,
- * 5–8 armour from head to feet, 9–35 main inventory, 36–44 hotbar, 45 offhand. Written on the reader thread,
- * read anywhere: synchronized.
+ * <p>Container 0 is the player's own menu (26.3 {@code InventoryMenu}): 0 crafting result, 1-4 crafting grid,
+ * 5-8 armour from head to feet, 9-35 main inventory, 36-44 hotbar, 45 offhand. Applied on the game thread as
+ * session events drain (in arrival order with pings), read anywhere: synchronized.
  */
 public final class ModernInventory {
     public static final int PLAYER_MENU = 0;
     public static final int PLAYER_SLOTS = 46;
     public static final int HOTBAR_START = 36;
     public static final int OFFHAND = 45;
+
+    /** One villager trade offer (ClientboundMerchantOffersPacket / MerchantOffer). */
+    public record MerchantOffer(ModernItemStack costA, ModernItemStack result, ModernItemStack costB,
+                                boolean outOfStock, int uses, int maxUses, int xp, int specialPriceDiff,
+                                float priceMultiplier, int demand) {
+        public boolean disabled() {
+            return outOfStock || uses >= maxUses;
+        }
+    }
 
     private final ModernItemStack[] player = new ModernItemStack[PLAYER_SLOTS];
     private int playerState;
@@ -28,8 +37,21 @@ public final class ModernInventory {
     private ModernItemStack[] open = new ModernItemStack[0];
     private int openState;
     private final int[] openData = new int[16];
+    private List<MerchantOffer> merchantOffers = List.of();
+    private int villagerLevel;
+    private int villagerXp;
+    private boolean showVillagerProgress;
+    private boolean canVillagerRestock;
+    private int mountEntityId = -1;
+    private int mountColumns;
     private ModernItemStack carried;
     private int heldSlot;
+    private int version;
+
+    /** Monotonically increasing change counter for HUD/container snapshot caching. */
+    public synchronized int version() {
+        return version;
+    }
 
     /** A slot of the player's menu, or null when empty. */
     public synchronized ModernItemStack playerSlot(int slot) {
@@ -78,6 +100,45 @@ public final class ModernInventory {
         return index >= 0 && index < openData.length ? openData[index] : 0;
     }
 
+    /** Villager trade offers for the open merchant container, empty otherwise. */
+    public synchronized List<MerchantOffer> merchantOffers() {
+        return merchantOffers;
+    }
+
+    public synchronized int villagerLevel() {
+        return villagerLevel;
+    }
+
+    public synchronized int villagerXp() {
+        return villagerXp;
+    }
+
+    public synchronized boolean showVillagerProgress() {
+        return showVillagerProgress;
+    }
+
+    public synchronized boolean canVillagerRestock() {
+        return canVillagerRestock;
+    }
+
+    /** Entity id of the open mount container (horse/llama/donkey), or -1. */
+    public synchronized int mountEntityId() {
+        return mountEntityId;
+    }
+
+    /** Chest column count of the open mount container (0 when no chest). */
+    public synchronized int mountColumns() {
+        return mountColumns;
+    }
+
+    /** Number of slots in {@code containerId}, or 0 when that container is not open. */
+    public synchronized int slotCount(int containerId) {
+        if (containerId == PLAYER_MENU) {
+            return PLAYER_SLOTS;
+        }
+        return containerId == openId ? open.length : 0;
+    }
+
     /** The state id the next click on {@code containerId} must carry. */
     synchronized int stateId(int containerId) {
         return containerId == PLAYER_MENU ? playerState : openState;
@@ -95,6 +156,7 @@ public final class ModernInventory {
             open = items.toArray(ModernItemStack[]::new);
         }
         carried = cursor;
+        version++;
     }
 
     /** Container Set Slot; returns whether the slot belonged to a known container. */
@@ -102,11 +164,13 @@ public final class ModernInventory {
         if (containerId == PLAYER_MENU && slot >= 0 && slot < PLAYER_SLOTS) {
             playerState = state;
             player[slot] = item;
+            version++;
             return true;
         }
         if (containerId == openId && slot >= 0 && slot < open.length) {
             openState = state;
             open[slot] = item;
+            version++;
             return true;
         }
         return false;
@@ -130,15 +194,18 @@ public final class ModernInventory {
             return;
         }
         player[slot] = item;
+        version++;
     }
 
     synchronized void setCarried(ModernItemStack item) {
         carried = item;
+        version++;
     }
 
     synchronized void setHeldSlot(int slot) {
         if (slot >= 0 && slot < 9) {
             heldSlot = slot;
+            version++;
         }
     }
 
@@ -149,6 +216,32 @@ public final class ModernInventory {
         open = new ModernItemStack[0];
         openState = 0;
         Arrays.fill(openData, 0);
+        merchantOffers = List.of();
+        villagerLevel = 0;
+        villagerXp = 0;
+        showVillagerProgress = false;
+        canVillagerRestock = false;
+        mountEntityId = -1;
+        mountColumns = 0;
+        version++;
+    }
+
+    synchronized void openMount(int containerId, int columns, int entityId) {
+        open(containerId, -2, "Mount");
+        mountEntityId = entityId;
+        mountColumns = columns;
+    }
+
+    synchronized void setMerchantOffers(int containerId, List<MerchantOffer> offers, int level, int xp,
+                                        boolean showProgress, boolean canRestock) {
+        if (containerId == openId) {
+            merchantOffers = List.copyOf(offers);
+            villagerLevel = level;
+            villagerXp = xp;
+            showVillagerProgress = showProgress;
+            canVillagerRestock = canRestock;
+            version++;
+        }
     }
 
     synchronized void close(int containerId) {
@@ -157,13 +250,18 @@ public final class ModernInventory {
             openMenuType = -1;
             openTitle = "";
             open = new ModernItemStack[0];
+            merchantOffers = List.of();
+            mountEntityId = -1;
+            mountColumns = 0;
         }
         carried = null;
+        version++;
     }
 
     synchronized void setData(int containerId, int index, int value) {
         if (containerId == openId && index >= 0 && index < openData.length) {
             openData[index] = value;
+            version++;
         }
     }
 }

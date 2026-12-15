@@ -253,6 +253,34 @@ public final class ReleaseProbe {
             if (equippable != null) {
                 entry.addProperty("equipSlot", equippable.slot().getSerializedName());
             }
+            var tool = components.get(net.minecraft.core.component.DataComponents.TOOL);
+            if (tool != null) {
+                JsonObject t = new JsonObject();
+                t.addProperty("defaultMiningSpeed", tool.defaultMiningSpeed());
+                JsonArray rules = new JsonArray();
+                for (var rule : tool.rules()) {
+                    JsonObject r = new JsonObject();
+                    var tagKey = rule.blocks().unwrapKey();
+                    if (tagKey.isPresent()) {
+                        r.addProperty("tag", tagKey.get().location().getPath());
+                    } else {
+                        JsonArray ruleBlocks = new JsonArray();
+                        for (var holder : rule.blocks()) {
+                            ruleBlocks.add(BuiltInRegistries.BLOCK.getKey(holder.value()).getPath());
+                        }
+                        r.add("blocks", ruleBlocks);
+                    }
+                    rule.speed().ifPresent(s -> r.addProperty("speed", s));
+                    rule.correctForDrops().ifPresent(c -> r.addProperty("correctForDrops", c));
+                    rules.add(r);
+                }
+                t.add("rules", rules);
+                entry.add("tool", t);
+            }
+            Integer maxDamage = components.get(net.minecraft.core.component.DataComponents.MAX_DAMAGE);
+            if (maxDamage != null && maxDamage > 0) {
+                entry.addProperty("maxDamage", maxDamage);
+            }
             if (!entry.isEmpty()) {
                 items.add(BuiltInRegistries.ITEM.getKey(item).getPath(), entry);
             }
@@ -349,7 +377,7 @@ public final class ReleaseProbe {
                 continue;
             }
             return switch (c.getSimpleName()) {
-                case "LivingEntity" -> "stepped";
+                case "LivingEntity", "Player" -> "stepped";
                 case "AbstractBoat", "AbstractMinecart", "ExperienceOrb", "FishingHook" -> "linear";
                 // Display starts linear over 0 steps (a snap) until its data sets an interpolation duration.
                 case "Entity", "Shulker", "Display" -> "none";

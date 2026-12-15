@@ -357,6 +357,21 @@ public final class ModernScoreboard {
         return format.format(score.value());
     }
 
+    /**
+     * The score shown under a player's name tag for {@link #SLOT_BELOW_NAME}, or null when no objective is displayed
+     * there or the player has no score in it.
+     */
+    public Nbt belowNameScore(String player) {
+        Objective objective = displayed(SLOT_BELOW_NAME);
+        Map<String, ScoreValue> owned = player == null ? null : scores.get(player);
+        ScoreValue score = objective == null || owned == null ? null : owned.get(objective.name());
+        if (score == null) {
+            return null;
+        }
+        NumberFormat format = score.format() != null ? score.format() : objective.format();
+        return format != null ? format.format(score.value()) : literal(Integer.toString(score.value()));
+    }
+
     private static NumberFormat styled(String color) {
         NbtCompound style = new NbtCompound();
         style.putString("color", color);

@@ -242,10 +242,10 @@ public final class CloudRenderer implements AutoCloseable {
         int radius = (int) Math.ceil(reach / (cell * CHUNK));
         int centerX = (int) Math.floor(mapX / CHUNK);
         int centerZ = (int) Math.floor(mapZ / CHUNK);
-        frame.bindVertices(0, vertices, 0);
-        frame.bindIndices(indices, 0);
         if (fancy) {
             frame.bindPipeline(depth);
+            frame.bindVertices(0, vertices, 0);
+            frame.bindIndices(indices, 0);
             drawChunks(frame, centerX, centerZ, radius, mapX, mapZ, height, cell, true);
         }
         boolean gamma = frame.beginGammaSpace();

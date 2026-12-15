@@ -1,5 +1,6 @@
 package alkaline.client.settings;
 
+import alkaline.client.hardware.HardwareProfile;
 import alkaline.config.ConfigSchema;
 import alkaline.config.Setting;
 
@@ -87,6 +88,10 @@ public final class ClientSettings {
     // belong with, and tuning knobs live under Advanced.
 
     // Video
+    public static final Setting.EnumSetting<HardwareProfile> HARDWARE_PROFILE = BUILDER.add(Setting.choice(
+            "video.hardware_profile", "Video", "Performance profile",
+            "Tunes worker threads, upload budgets, particles, and effects for your CPU and GPU. Auto adapts live.",
+            HardwareProfile.class, HardwareProfile.AUTO));
     public static final Setting.BooleanSetting VIDEO_VSYNC = BUILDER.add(Setting.bool(
             "video.vsync", "Video", "V-Sync",
             "Locks the frame rate to the display. Off draws as fast as the computer can, without tearing where the "
@@ -206,6 +211,8 @@ public final class ClientSettings {
             "controls.inventory.inventory", "Controls", "Open inventory", "", "key:E"));
     public static final Setting.KeySetting KEY_DROP = BUILDER.add(Setting.key(
             "controls.inventory.drop", "Controls", "Drop item", "", "key:Q"));
+    public static final Setting.KeySetting KEY_SWAP_HANDS = BUILDER.add(Setting.key(
+            "controls.inventory.swap_hands", "Controls", "Swap item with offhand", "", "key:F"));
     public static final Setting.KeySetting KEY_HOTBAR_1 = BUILDER.add(Setting.key(
             "controls.inventory.hotbar_1", "Controls", "Hotbar slot 1", "", "key:1"));
     public static final Setting.KeySetting KEY_HOTBAR_2 = BUILDER.add(Setting.key(

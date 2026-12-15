@@ -29,16 +29,23 @@ final class ConfigurationPhase {
     private final ServerRegistries registries;
     private final ServerPolicy policy;
     private final Map<String, byte[]> cookies;
+    private final boolean v778;
     private String brand;
     private Set<String> features = Set.of();
 
     ConfigurationPhase(Connection connection, PacketIds ids, ServerRegistries registries, ServerPolicy policy,
                        Map<String, byte[]> cookies) {
+        this(connection, ids, registries, policy, cookies, false);
+    }
+
+    ConfigurationPhase(Connection connection, PacketIds ids, ServerRegistries registries, ServerPolicy policy,
+                       Map<String, byte[]> cookies, boolean v778) {
         this.connection = connection;
         this.ids = ids;
         this.registries = registries;
         this.policy = policy;
         this.cookies = cookies;
+        this.v778 = v778;
     }
 
     /** The server's brand ({@code minecraft:brand}), or null if it sent none. */
@@ -108,12 +115,19 @@ final class ConfigurationPhase {
             connection.send(ids.configAcceptCodeOfConduct, null);
         } else if (id == ids.configResourcePackPush && id >= 0) {
             answerResourcePack(connection, ids.configResourcePackOut, packet, policy);
+        } else if (id == ids.configResourcePackPop && id >= 0) {
+            policy.resourcePackPop(packet.readBoolean() ? packet.readUuid() : null);
         } else if (id == ids.configCookieRequest && id >= 0) {
             ModernLogin.answerCookie(connection, ids.configCookieResponse, packet.readString(), cookies);
         } else if (id == ids.configStoreCookie && id >= 0) {
             storeCookie(packet, cookies);
         } else if (id == ids.configTransfer && id >= 0) {
-            throw new ModernLogin.TransferException(packet.readString(), packet.readVarInt());
+            String host = packet.readString();
+            int port = packet.readVarInt();
+            if (v778) {
+                skipTransferProperties(packet);
+            }
+            throw new ModernLogin.TransferException(host, port, cookies);
         }
         // Everything else (reset chat, server links, dialogs, report details, post effects, pack removal) has no
         // effect on the connection; a UI may pick them up once it exists.
@@ -166,6 +180,15 @@ final class ConfigurationPhase {
         byte[] payload = packet.readByteArray(5120);
         synchronized (cookies) {
             cookies.put(key, payload);
+        }
+    }
+
+    /** 26.4 ClientboundTransferPacket appends a String->String properties map. */
+    static void skipTransferProperties(PacketBuffer packet) throws IOException {
+        int entries = count(packet);
+        for (int i = 0; i < entries; i++) {
+            packet.readString();
+            packet.readString();
         }
     }
 

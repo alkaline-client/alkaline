@@ -39,7 +39,12 @@ public final class ItemCatalog {
     private final Set<String> failed = new HashSet<>();
     private final ArrayDeque<String> pending = new ArrayDeque<>();
     private final Set<String> queued = new HashSet<>();
-    private final Map<String, RgbaImage> icons = new HashMap<>();
+    private final Map<String, RgbaImage> icons = new java.util.LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, RgbaImage> eldest) {
+            return size() > 512;
+        }
+    };
     private int grass = 0x7FB238;
     private int foliage = 0x48B518;
     /** The active packs' potion and spawn egg colors (OptiFine color.properties). */

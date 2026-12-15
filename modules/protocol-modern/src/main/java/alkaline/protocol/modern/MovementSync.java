@@ -29,6 +29,53 @@ final class MovementSync {
         this.session = session;
     }
 
+    /**
+     * Resets position/rotation tracking on JoinGame, Respawn or Reconfigured (26.4 {@code LocalPlayer.restoreFrom} /
+     * {@code ClientPacketListener.handleRespawn}): when {@code keepEntityData} is false, also clears input and
+     * sprinting sync state.
+     */
+    void reset(boolean keepEntityData) {
+        lastX = 0.0;
+        lastY = 0.0;
+        lastZ = 0.0;
+        lastYaw = 0.0F;
+        lastPitch = 0.0F;
+        lastOnGround = false;
+        lastHorizontalCollision = false;
+        positionReminder = 0;
+        if (!keepEntityData) {
+            lastInput = ModernMovement.Input.NONE;
+            wasSprinting = false;
+        }
+    }
+
+    /**
+     * Reports one tick while riding a vehicle (26.3/26.4 {@code LocalPlayer.sendChanges} {@code isPassenger()} branch):
+     * sends input on change, always sends look-only {@code MovePlayer.Rot}, optionally sends {@code MoveVehicle} when
+     * locally controlling the vehicle, then sprinting change. Never sends {@code MovePlayer.Pos}.
+     */
+    void sendRiding(ModernMovement movement, boolean authoritativeVehicle, double vehicleX, double vehicleY,
+                    double vehicleZ, float vehicleYaw, float vehiclePitch, boolean vehicleOnGround) throws IOException {
+        if (!lastInput.equals(movement.input())) {
+            session.sendInput(movement.input());
+            lastInput = movement.input();
+        }
+        boolean onGround = movement.onGround();
+        boolean wall = movement.horizontalCollision();
+        session.sendRotation(movement.yaw(), movement.pitch(), onGround, wall);
+        lastYaw = movement.yaw();
+        lastPitch = movement.pitch();
+        lastOnGround = onGround;
+        lastHorizontalCollision = wall;
+        if (authoritativeVehicle) {
+            session.sendMoveVehicle(vehicleX, vehicleY, vehicleZ, vehicleYaw, vehiclePitch, vehicleOnGround);
+        }
+        if (movement.sprinting() != wasSprinting) {
+            wasSprinting = movement.sprinting();
+            session.sendSprinting(wasSprinting);
+        }
+    }
+
     void send(ModernMovement movement) throws IOException {
         if (movement.takeFlyingChanged()) {
             session.sendFlying(movement.flying());

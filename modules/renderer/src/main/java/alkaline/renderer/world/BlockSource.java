@@ -42,6 +42,13 @@ public interface BlockSource {
         java.util.Arrays.fill(biomes, (byte) 1);
     }
 
+    /**
+     * 3D-biome variant for modern worlds (26.3+ 4x4x4 / 26.4 16x16x16 biomes): defaults to the 2D column lookup.
+     */
+    default void fillBiomes(int sectionX, int sectionY, int sectionZ, byte[] biomes) {
+        fillBiomes(sectionX, sectionZ, biomes);
+    }
+
     static int index(int x, int y, int z) {
         return (x + HALO) + (y + HALO) * PADDED + (z + HALO) * PADDED * PADDED;
     }

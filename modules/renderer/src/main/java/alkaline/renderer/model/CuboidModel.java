@@ -61,6 +61,17 @@ public final class CuboidModel {
         return parents.length;
     }
 
+    /** Returns a copy of this model's part tree scaled against {@code width} x {@code height} textures. */
+    public CuboidModel withTextureSize(int width, int height) {
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("Texture size must be positive.");
+        }
+        if (width == textureWidth && height == textureHeight) {
+            return this;
+        }
+        return new CuboidModel(id + "_" + width + "x" + height, width, height, parts);
+    }
+
     /** The parent part's index, or -1 for a root part. */
     public int parent(int part) {
         return parents[part];

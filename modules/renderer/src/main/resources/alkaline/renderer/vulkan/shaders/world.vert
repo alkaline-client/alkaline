@@ -30,7 +30,14 @@ void main() {
     light = vec2(float(packed.z >> 24), float(packed.w >> 24)) / 16.0;
     // Vanilla's fog by radial distance (NV_fog_distance): linear from start to end, or exponential (params.z
     // density) in water and lava.
-    float distance = length(relative);
-    fog = pc.params.y < 0.5 ? 0.0 : pc.params.z > 0.0 ? 1.0 - exp(-pc.params.z * distance)
-            : clamp((distance - pc.fogColor.w) / max(pc.params.x - pc.fogColor.w, 1.0), 0.0, 1.0);
+    if (pc.params.y < 0.5) {
+        fog = 0.0;
+    } else {
+        float distance = length(relative);
+        if (pc.params.z > 0.0) {
+            fog = 1.0 - exp(-pc.params.z * distance);
+        } else {
+            fog = clamp((distance - pc.fogColor.w) / max(pc.params.x - pc.fogColor.w, 1.0), 0.0, 1.0);
+        }
+    }
 }

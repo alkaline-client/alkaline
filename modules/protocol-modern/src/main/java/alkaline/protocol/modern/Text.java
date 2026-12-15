@@ -8,17 +8,30 @@ import alkaline.game.data.nbt.NbtNumber;
 import alkaline.game.data.nbt.NbtString;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Plain text of a 26.x text component. Play and configuration packets send components as NBT (a bare string, a
- * list, or a compound with {@code text}, {@code translate}, {@code extra}...); login sends them as JSON. Styling
- * and translation keys without a language table are dropped: this is for logs, disconnect reasons and the
- * diagnostics, not for rendering chat.
+ * list, or a compound with {@code text}, {@code translate}, {@code extra}...); login sends them as JSON.
  */
 public final class Text {
     private static final int MAX_DEPTH = 64;
+    private static final Pattern PLACEHOLDER = Pattern.compile("%(?:(\\d+)\\$)?([sd])");
+    private static volatile Map<String, String> translations = Map.of();
 
     private Text() {
+    }
+
+    /** Installs a translation map (such as {@code assets/minecraft/lang/en_us.json}) for translate components. */
+    public static void setTranslations(Map<String, String> map) {
+        translations = map == null || map.isEmpty() ? Map.of() : Map.copyOf(map);
+    }
+
+    /** Looks up a translation key, returning {@code fallback} (or {@code key}) if absent. */
+    public static String translation(String key, String fallback) {
+        String value = key == null ? null : translations.get(key);
+        return value != null ? value : (fallback != null && !fallback.isEmpty() ? fallback : key);
     }
 
     /** The component's text, or "" for null. */
@@ -55,17 +68,24 @@ public final class Text {
                 if (compound.contains("text")) {
                     out.append(compound.getString("text"));
                 } else if (compound.contains("translate")) {
-                    String fallback = compound.getString("fallback");
-                    out.append(fallback.isEmpty() ? compound.getString("translate") : fallback);
-                    if (compound.get("with") instanceof NbtList with && !with.isEmpty()) {
-                        out.append(" [");
-                        for (int index = 0; index < with.size(); index++) {
-                            if (index > 0) {
-                                out.append(", ");
+                    String key = compound.getString("translate");
+                    String template = translations.get(key);
+                    NbtList with = compound.get("with") instanceof NbtList list && !list.isEmpty() ? list : null;
+                    if (template != null) {
+                        formatTranslation(template, with, out, depth + 1);
+                    } else {
+                        String fallback = compound.getString("fallback");
+                        out.append(fallback.isEmpty() ? key : fallback);
+                        if (with != null) {
+                            out.append(" [");
+                            for (int index = 0; index < with.size(); index++) {
+                                if (index > 0) {
+                                    out.append(", ");
+                                }
+                                append(with.get(index), out, depth + 1);
                             }
-                            append(with.get(index), out, depth + 1);
+                            out.append(']');
                         }
-                        out.append(']');
                     }
                 } else if (compound.contains("")) {
                     // A list of mixed types is sent as compounds that wrap each element under the empty key.
@@ -166,18 +186,24 @@ public final class Text {
                 if (compound.contains("text")) {
                     run(compound.getString("text"), color, decorations, out, written);
                 } else if (compound.contains("translate")) {
-                    String fallback = compound.getString("fallback");
-                    run(fallback.isEmpty() ? compound.getString("translate") : fallback, color, decorations, out,
-                            written);
-                    if (compound.get("with") instanceof NbtList with && !with.isEmpty()) {
-                        run(" [", color, decorations, out, written);
-                        for (int index = 0; index < with.size(); index++) {
-                            if (index > 0) {
-                                run(", ", color, decorations, out, written);
+                    String key = compound.getString("translate");
+                    String template = translations.get(key);
+                    NbtList with = compound.get("with") instanceof NbtList list && !list.isEmpty() ? list : null;
+                    if (template != null) {
+                        formatTranslationLegacy(template, with, color, decorations, out, written, depth + 1);
+                    } else {
+                        String fallback = compound.getString("fallback");
+                        run(fallback.isEmpty() ? key : fallback, color, decorations, out, written);
+                        if (with != null) {
+                            run(" [", color, decorations, out, written);
+                            for (int index = 0; index < with.size(); index++) {
+                                if (index > 0) {
+                                    run(", ", color, decorations, out, written);
+                                }
+                                appendLegacy(with.get(index), color, decorations, out, written, depth + 1);
                             }
-                            appendLegacy(with.get(index), color, decorations, out, written, depth + 1);
+                            run("]", color, decorations, out, written);
                         }
-                        run("]", color, decorations, out, written);
                     }
                 } else if (compound.contains("")) {
                     appendLegacy(compound.get(""), color, decorations, out, written, depth + 1);
@@ -235,16 +261,22 @@ public final class Text {
             if (map.get("text") instanceof String text) {
                 out.append(text);
             } else if (map.get("translate") instanceof String key) {
-                out.append(map.get("fallback") instanceof String fallback ? fallback : key);
-                if (map.get("with") instanceof List<?> with && !with.isEmpty()) {
-                    out.append(" [");
-                    for (int index = 0; index < with.size(); index++) {
-                        if (index > 0) {
-                            out.append(", ");
+                String template = translations.get(key);
+                List<?> with = map.get("with") instanceof List<?> list && !list.isEmpty() ? list : null;
+                if (template != null) {
+                    formatJsonTranslation(template, with, out, depth + 1);
+                } else {
+                    out.append(map.get("fallback") instanceof String fallback ? fallback : key);
+                    if (with != null) {
+                        out.append(" [");
+                        for (int index = 0; index < with.size(); index++) {
+                            if (index > 0) {
+                                out.append(", ");
+                            }
+                            appendJson(with.get(index), out, depth + 1);
                         }
-                        appendJson(with.get(index), out, depth + 1);
+                        out.append(']');
                     }
-                    out.append(']');
                 }
             }
             if (map.get("extra") instanceof List<?> extra) {
@@ -252,6 +284,49 @@ public final class Text {
             }
         } else {
             out.append(component);
+        }
+    }
+
+    private static void formatTranslation(String template, NbtList with, StringBuilder out, int depth) {
+        formatTemplate(template, with == null ? 0 : with.size(),
+                index -> append(with.get(index), out, depth),
+                text -> out.append(text));
+    }
+
+    private static void formatTranslationLegacy(String template, NbtList with, int color, int decorations,
+                                                StringBuilder out, int[] written, int depth) {
+        formatTemplate(template, with == null ? 0 : with.size(),
+                index -> appendLegacy(with.get(index), color, decorations, out, written, depth),
+                text -> run(text, color, decorations, out, written));
+    }
+
+    private static void formatJsonTranslation(String template, List<?> with, StringBuilder out, int depth) {
+        formatTemplate(template, with == null ? 0 : with.size(),
+                index -> appendJson(with.get(index), out, depth),
+                text -> out.append(text));
+    }
+
+    private static void formatTemplate(String template, int argCount, java.util.function.IntConsumer emitArg,
+                                       java.util.function.Consumer<String> emitLiteral) {
+        String clean = template.replace("%%", "\u0000");
+        Matcher matcher = PLACEHOLDER.matcher(clean);
+        int cursor = 0;
+        int sequential = 0;
+        while (matcher.find()) {
+            if (matcher.start() > cursor) {
+                emitLiteral.accept(clean.substring(cursor, matcher.start()).replace("\u0000", "%"));
+            }
+            String explicit = matcher.group(1);
+            int argIndex = explicit != null ? Integer.parseInt(explicit) - 1 : sequential++;
+            if (argIndex >= 0 && argIndex < argCount) {
+                emitArg.accept(argIndex);
+            } else {
+                emitLiteral.accept(matcher.group());
+            }
+            cursor = matcher.end();
+        }
+        if (cursor < clean.length()) {
+            emitLiteral.accept(clean.substring(cursor).replace("\u0000", "%"));
         }
     }
 }

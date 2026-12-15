@@ -53,6 +53,7 @@ tree has these keys:
 | `id`, `protocol`, `family` | release id, protocol number, and family (`legacy` or `modern`) |
 | `assetIndex` | asset index id the client jar names |
 | `dataVersion`, `resourcePack` | world data version and resource pack format (modern) |
+| `downloads` | official Mojang `client` jar and `assetIndex` JSON descriptors (`{"url", "sha1", "size"}`) |
 | `sections` | `{"min", "max"}`: the overworld section range, read from the server's own `dimension_type/overworld.json` |
 | `blocks` | the block table (below) |
 | `packets` | `{state: {clientbound / serverbound: [names in id order]}}` (modern) |
@@ -90,7 +91,7 @@ entry identical across releases, so the store shares it.
 | `renderShape` | `model` or `invisible` |
 | `destroyTime` | hardness; -1 means unbreakable |
 | `soundType` | through 26.3: `{"break", "step", "place", "hit", "fall", "volume", "pitch"}` |
-| `soundSet` | from 26.4: a `block_sound_set` registry entry, or `none` |
+| `soundSet` | from 26.4: a `block_sound_set` registry entry, or `none` (vanilla defaults are stored in `blocks.soundSets`) |
 | `fluid`, `fluidAmount` | the fluid name and its amount, 0..8 |
 
 **Per-block columns** of modern entries:

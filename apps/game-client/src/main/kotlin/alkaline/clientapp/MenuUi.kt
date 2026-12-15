@@ -7,6 +7,9 @@ import alkaline.ui.menu.MenuController
 /** Builds the in-game Compose host running Alkaline's title screen; a Java-friendly entry point. */
 object MenuUi {
     @JvmStatic
-    fun createHost(width: Int, height: Int, density: Float, controller: MenuController): ComposeLayerHost =
-        ComposeLayerHost(width, height, density) { AlkalineMenu(controller) }
+    fun createHost(width: Int, height: Int, density: Float, controller: MenuController): ComposeLayerHost {
+        val host = ComposeLayerHost(width, height, density) { AlkalineMenu(controller) }
+        controller.uiPost = { action -> host.post { action() } }
+        return host
+    }
 }

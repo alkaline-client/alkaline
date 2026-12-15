@@ -75,10 +75,14 @@ class ModernEntitiesTest {
         assertEquals(0, in.remaining());
         ModernEntities.Entity boat = entities.get(5);
         assertEquals(0.0, boat.x());  // waits for the ticks
+        assertEquals(0.0, boat.prevX());
         assertTrue(boat.onGround());
         entities.tick();
+        assertEquals(0.0, boat.prevX(), 1e-12);
         assertEquals(1.0 / 3.0, boat.x(), 1e-12);
         entities.tick();
+        assertEquals(1.0 / 3.0, boat.prevX(), 1e-12);
+        assertEquals(2.0 / 3.0, boat.x(), 1e-12);
         entities.tick();
         assertEquals(1.0, boat.x(), 1e-12);
         // the codec base moved to the end: a second delta of 4096 lands at 2
@@ -182,10 +186,27 @@ class ModernEntitiesTest {
                 .writeByte(17).writeVarInt(0).writeByte(0x7F)  // a player model part: ignored
                 .writeByte(0xFF);
         ModernEntities.Data data = ModernEntities.readData(read(packet));
-        assertEquals(new ModernEntities.Data(6, 0x02, ModernEntities.POSE_CROUCHING), data);
+        assertEquals(6, data.id());
+        assertEquals(0x02, data.flags());
+        assertEquals(ModernEntities.POSE_CROUCHING, data.pose());
+        assertEquals(-1, data.ticksFrozen());
+        assertEquals(300, data.airSupply());
+        assertEquals(new NbtString("Steve"), data.customName());
+        assertEquals(1, data.customNameVisible());
         data.applyTo(entities);
         assertEquals(1.5, entities.get(6).height(), 1e-6);
         assertEquals(0x02, entities.get(6).sharedFlags());
+        assertEquals(new NbtString("Steve"), entities.get(6).customName());
+        assertTrue(entities.get(6).customNameVisible());
+    }
+
+    @Test
+    void maxHealthAttributeDefaultsToTwentyAndUpdatesFromSnapshot() {
+        ModernAttributes attributes = new ModernAttributes();
+        assertEquals(20.0, attributes.value(ModernAttributes.MAX_HEALTH), 1e-12);
+        attributes.apply(java.util.List.of(new ModernAttributes.Snapshot(ModernAttributes.MAX_HEALTH, 24.0,
+                java.util.List.of(new ModernAttributes.Modifier("bonus", 4.0, 0)))));
+        assertEquals(28.0, attributes.value(ModernAttributes.MAX_HEALTH), 1e-12);
     }
 
     @Test

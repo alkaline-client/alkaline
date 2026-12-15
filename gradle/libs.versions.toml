@@ -2,6 +2,8 @@
 kotlin = "2.4.21"
 compose = "1.12.1"
 material3 = "1.13.0-alpha02"
+# Single-platform Skia runtime matching Compose 1.13.0-alpha02 (replaces 44 MB skiko-awt-runtime-all).
+skiko = "0.153.0"
 # Keep LWJGL pinned; it is intentionally excluded from dependency updates.
 lwjgl = "3.4.3"
 junit = "6.1.3"

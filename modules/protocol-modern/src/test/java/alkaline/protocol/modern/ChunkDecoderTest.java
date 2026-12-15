@@ -93,6 +93,28 @@ class ChunkDecoderTest {
         assertEquals(1, column.blockEntities().size());
         assertEquals(-48 + 2, column.blockEntities().getFirst().x());
         assertEquals(80 + 1, column.blockEntities().getFirst().z());
+
+        // Verify section-level ModernWorld.copy matches per-voxel column reads across chunk and section boundaries.
+        ModernWorld world = new ModernWorld(-4, 24, alkaline.version.VersionData.load("26.3").blocks());
+        world.put(column);
+        char[] ids = new char[20 * 20 * 20];
+        byte[] light = new byte[20 * 20 * 20];
+        world.copy(-48 - 2, -2, 80 - 2, 20, 20, 20, ids, light);
+        for (int dz = 0; dz < 20; dz++) {
+            for (int dy = 0; dy < 20; dy++) {
+                for (int dx = 0; dx < 20; dx++) {
+                    int wx = -48 - 2 + dx;
+                    int wy = -2 + dy;
+                    int wz = 80 - 2 + dz;
+                    int idx = dz * 400 + dy * 20 + dx;
+                    assertEquals(world.state(wx, wy, wz), ids[idx], "state at " + wx + "," + wy + "," + wz);
+                    int expectedLight = world.isLoaded(wx >> 4, wz >> 4)
+                            ? ((world.skyLight(wx, wy, wz) << 4) | world.blockLight(wx, wy, wz))
+                            : 0xF0;
+                    assertEquals((byte) expectedLight, light[idx], "light at " + wx + "," + wy + "," + wz);
+                }
+            }
+        }
     }
 
     /** A column whose section 4 (y 0..15) has stone at (0,0,0) and state 9 at (15,0,15); sky light 15 at y 0..15. */

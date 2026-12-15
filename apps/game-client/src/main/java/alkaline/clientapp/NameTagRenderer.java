@@ -92,6 +92,26 @@ final class NameTagRenderer implements AutoCloseable {
     /** Glyph pages the text uses, by page number plus one (the ASCII atlas is entry 0). */
     private final boolean[] seen = new boolean[257];
 
+    private static final class QueuedLabel {
+        String text;
+        Tag tag;
+        float x;
+        float y;
+        float z;
+        float left;
+        float right;
+        float textY;
+        boolean sneaking;
+        Layout faint;
+        Layout solid;
+    }
+
+    private final java.util.ArrayList<QueuedLabel> queued = new java.util.ArrayList<>();
+    private int queuedCount;
+    private final boolean[] queuedUnicodePages = new boolean[256];
+    private final int[] unicodePageList = new int[256];
+    private int unicodePageCount;
+
     NameTagRenderer(VulkanRenderer renderer, AssetSource assets, QuadRenderer quads) {
         this.renderer = renderer;
         this.assets = assets;
@@ -180,10 +200,12 @@ final class NameTagRenderer implements AutoCloseable {
         downY = -cosPitch * SCALE;
         downZ = -cosYaw * sinPitch * SCALE;
         quads.begin(frame, viewProjection);
+        queuedCount = 0;
+        unicodePageCount = 0;
     }
 
     /**
-     * Draws one tag.
+     * Queues one tag for batched drawing in {@link #end}.
      *
      * @param x        the label origin relative to the camera (above the entity's head)
      * @param sneaking the sneaking branch of RendererLivingEntity.renderName: the tag sits a quarter block lower and
@@ -193,23 +215,62 @@ final class NameTagRenderer implements AutoCloseable {
         if (font == null || text.isEmpty()) {
             return;
         }
-        originX = x;
-        originY = y;
-        originZ = z;
         int top = sneaking ? 0 : text.equals("deadmau5") ? -10 : 0;
         float lift = sneaking ? 9.374999F : 0f;
         Tag tag = tag(text);
         int half = tag.width / 2;
         int left = -half;
-        // The plate: 1 pixel around the text, over everything for a standing tag.
-        quads.start(sneaking ? QuadRenderer.Mode.ALPHA : QuadRenderer.Mode.OVERLAY, white);
-        plate(-half - 1, -1 + top + lift, half + 1, 8 + top + lift);
-        if (sneaking) {
-            text(tag, text, left, top + lift, FAINT, QuadRenderer.Mode.ALPHA);
+        float textY = top + lift;
+        QueuedLabel entry;
+        if (queuedCount < queued.size()) {
+            entry = queued.get(queuedCount);
         } else {
-            text(tag, text, left, top, FAINT, QuadRenderer.Mode.OVERLAY);
-            text(tag, text, left, top, 0xFFFFFFFF, QuadRenderer.Mode.ALPHA);
+            entry = new QueuedLabel();
+            queued.add(entry);
         }
+        queuedCount++;
+        entry.text = text;
+        entry.tag = tag;
+        entry.x = x;
+        entry.y = y;
+        entry.z = z;
+        entry.left = left;
+        entry.right = half + 1;
+        entry.textY = textY;
+        entry.sneaking = sneaking;
+        if (!tag.dynamic) {
+            entry.faint = resolveLayout(tag, text, left, textY, FAINT);
+            entry.solid = sneaking ? null : resolveLayout(tag, text, left, textY, 0xFFFFFFFF);
+            recordUnicodePages(entry.faint);
+            if (entry.solid != null) {
+                recordUnicodePages(entry.solid);
+            }
+        } else {
+            entry.faint = null;
+            entry.solid = null;
+        }
+    }
+
+    private void recordUnicodePages(Layout layout) {
+        for (int number : layout.pages) {
+            if (number != VanillaFont.ASCII_PAGE && !queuedUnicodePages[number]) {
+                queuedUnicodePages[number] = true;
+                unicodePageList[unicodePageCount++] = number;
+            }
+        }
+    }
+
+    private Layout resolveLayout(Tag tag, String text, float x, float y, int argb) {
+        for (Layout candidate : tag.layouts) {
+            if (candidate.x == x && candidate.y == y && candidate.argb == argb) {
+                return candidate;
+            }
+        }
+        Layout layout = record(text, x, y, argb);
+        Layout[] grown = java.util.Arrays.copyOf(tag.layouts, tag.layouts.length + 1);
+        grown[tag.layouts.length] = layout;
+        tag.layouts = grown;
+        return layout;
     }
 
     private void plate(float left, float top, float right, float bottom) {
@@ -235,7 +296,7 @@ final class NameTagRenderer implements AutoCloseable {
     }
 
     /**
-     * Glyphs grouped as {@link #text} draws them: the ASCII page first, then each unicode page in ascending
+     * Glyphs grouped for batched drawing: the ASCII page first, then each unicode page in ascending
      * order, each glyph as 12 floats (four corners, then u0 v0 u1 v1) and a color; bars follow the ASCII page.
      */
     private record Layout(float x, float y, int argb, int[] pages, int[] pageEnds, float[] glyphs, int[] colors,
@@ -268,59 +329,6 @@ final class NameTagRenderer implements AutoCloseable {
             }
         }
         return false;
-    }
-
-    /** Draws the text's glyphs page by page and its bars, in {@code mode}. */
-    private void text(Tag tag, String text, float x, float y, int argb, QuadRenderer.Mode mode) {
-        if (tag.dynamic) {
-            live(text, x, y, argb, mode);
-            return;
-        }
-        Layout layout = null;
-        for (Layout candidate : tag.layouts) {
-            if (candidate.x == x && candidate.y == y && candidate.argb == argb) {
-                layout = candidate;
-                break;
-            }
-        }
-        if (layout == null) {
-            layout = record(text, x, y, argb);
-            Layout[] grown = java.util.Arrays.copyOf(tag.layouts, tag.layouts.length + 1);
-            grown[tag.layouts.length] = layout;
-            tag.layouts = grown;
-        }
-        int glyph = 0;
-        for (int index = 0; index < layout.pages.length; index++) {
-            int number = layout.pages[index];
-            VulkanTexture texture = number == VanillaFont.ASCII_PAGE ? ascii : pageTextures[number];
-            int endGlyph = layout.pageEnds[index];
-            if (texture != null) {
-                quads.start(mode, texture);
-                float[] g = layout.glyphs;
-                for (; glyph < endGlyph; glyph++) {
-                    int o = glyph * 12;
-                    quads.quad(wx(g[o], g[o + 1]), wy(g[o], g[o + 1]), wz(g[o], g[o + 1]), g[o + 8], g[o + 9],
-                            wx(g[o + 2], g[o + 3]), wy(g[o + 2], g[o + 3]), wz(g[o + 2], g[o + 3]), g[o + 10], g[o + 9],
-                            wx(g[o + 4], g[o + 5]), wy(g[o + 4], g[o + 5]), wz(g[o + 4], g[o + 5]), g[o + 10], g[o + 11],
-                            wx(g[o + 6], g[o + 7]), wy(g[o + 6], g[o + 7]), wz(g[o + 6], g[o + 7]), g[o + 8], g[o + 11],
-                            layout.colors[glyph]);
-                }
-                quads.flush();
-                if (number == VanillaFont.ASCII_PAGE && layout.barColors.length > 0) {
-                    quads.start(mode, white);
-                    float[] b = layout.bars;
-                    for (int bar = 0; bar < layout.barColors.length; bar++) {
-                        plateBar(b[bar * 4], b[bar * 4 + 1], b[bar * 4 + 2], b[bar * 4 + 3], layout.barColors[bar]);
-                    }
-                    quads.flush();
-                }
-            } else {
-                glyph = endGlyph;
-                if (number != VanillaFont.ASCII_PAGE) {
-                    request(number);
-                }
-            }
-        }
     }
 
     /** Lays the text out once, grouping its glyphs by page in drawing order. */
@@ -420,7 +428,149 @@ final class NameTagRenderer implements AutoCloseable {
     }
 
     void end() {
+        if (queuedCount == 0) {
+            quads.flush();
+            return;
+        }
+        boolean hasStanding = false;
+        boolean hasSneaking = false;
+        for (int index = 0; index < queuedCount; index++) {
+            if (queued.get(index).sneaking) {
+                hasSneaking = true;
+            } else {
+                hasStanding = true;
+            }
+        }
+        if (hasStanding) {
+            quads.start(QuadRenderer.Mode.OVERLAY, white);
+            for (int index = 0; index < queuedCount; index++) {
+                QueuedLabel entry = queued.get(index);
+                if (!entry.sneaking) {
+                    originX = entry.x;
+                    originY = entry.y;
+                    originZ = entry.z;
+                    plate(entry.left - 1f, entry.textY - 1f, entry.right, entry.textY + 8f);
+                }
+            }
+            emitStaticGroup(false, true, QuadRenderer.Mode.OVERLAY);
+            emitDynamicGroup(false, true, QuadRenderer.Mode.OVERLAY);
+            emitStaticGroup(false, false, QuadRenderer.Mode.ALPHA);
+            emitDynamicGroup(false, false, QuadRenderer.Mode.ALPHA);
+        }
+        if (hasSneaking) {
+            quads.start(QuadRenderer.Mode.ALPHA, white);
+            for (int index = 0; index < queuedCount; index++) {
+                QueuedLabel entry = queued.get(index);
+                if (entry.sneaking) {
+                    originX = entry.x;
+                    originY = entry.y;
+                    originZ = entry.z;
+                    plate(entry.left - 1f, entry.textY - 1f, entry.right, entry.textY + 8f);
+                }
+            }
+            emitStaticGroup(true, true, QuadRenderer.Mode.ALPHA);
+            emitDynamicGroup(true, true, QuadRenderer.Mode.ALPHA);
+        }
+        for (int index = 0; index < unicodePageCount; index++) {
+            queuedUnicodePages[unicodePageList[index]] = false;
+        }
+        unicodePageCount = 0;
+        queuedCount = 0;
         quads.flush();
+    }
+
+    private void emitStaticGroup(boolean sneaking, boolean faint, QuadRenderer.Mode mode) {
+        if (ascii != null) {
+            quads.start(mode, ascii);
+            for (int index = 0; index < queuedCount; index++) {
+                QueuedLabel entry = queued.get(index);
+                if (entry.sneaking != sneaking || entry.tag.dynamic) {
+                    continue;
+                }
+                Layout layout = faint ? entry.faint : entry.solid;
+                emitLayoutPage(entry, layout, VanillaFont.ASCII_PAGE);
+            }
+        }
+        boolean startedBars = false;
+        for (int index = 0; index < queuedCount; index++) {
+            QueuedLabel entry = queued.get(index);
+            if (entry.sneaking != sneaking || entry.tag.dynamic) {
+                continue;
+            }
+            Layout layout = faint ? entry.faint : entry.solid;
+            if (layout.barColors.length == 0) {
+                continue;
+            }
+            if (!startedBars) {
+                quads.start(mode, white);
+                startedBars = true;
+            }
+            originX = entry.x;
+            originY = entry.y;
+            originZ = entry.z;
+            float[] b = layout.bars;
+            for (int bar = 0; bar < layout.barColors.length; bar++) {
+                plateBar(b[bar * 4], b[bar * 4 + 1], b[bar * 4 + 2], b[bar * 4 + 3], layout.barColors[bar]);
+            }
+        }
+        for (int pageIndex = 0; pageIndex < unicodePageCount; pageIndex++) {
+            int number = unicodePageList[pageIndex];
+            VulkanTexture texture = pageTextures[number];
+            if (texture == null) {
+                request(number);
+                continue;
+            }
+            quads.start(mode, texture);
+            for (int index = 0; index < queuedCount; index++) {
+                QueuedLabel entry = queued.get(index);
+                if (entry.sneaking != sneaking || entry.tag.dynamic) {
+                    continue;
+                }
+                Layout layout = faint ? entry.faint : entry.solid;
+                emitLayoutPage(entry, layout, number);
+            }
+        }
+    }
+
+    private void emitLayoutPage(QueuedLabel entry, Layout layout, int number) {
+        int start = 0;
+        int end = -1;
+        for (int index = 0; index < layout.pages.length; index++) {
+            int endGlyph = layout.pageEnds[index];
+            if (layout.pages[index] == number) {
+                end = endGlyph;
+                break;
+            }
+            start = endGlyph;
+        }
+        if (end <= start) {
+            return;
+        }
+        originX = entry.x;
+        originY = entry.y;
+        originZ = entry.z;
+        float[] g = layout.glyphs;
+        for (int glyph = start; glyph < end; glyph++) {
+            int o = glyph * 12;
+            quads.quad(wx(g[o], g[o + 1]), wy(g[o], g[o + 1]), wz(g[o], g[o + 1]), g[o + 8], g[o + 9],
+                    wx(g[o + 2], g[o + 3]), wy(g[o + 2], g[o + 3]), wz(g[o + 2], g[o + 3]), g[o + 10], g[o + 9],
+                    wx(g[o + 4], g[o + 5]), wy(g[o + 4], g[o + 5]), wz(g[o + 4], g[o + 5]), g[o + 10], g[o + 11],
+                    wx(g[o + 6], g[o + 7]), wy(g[o + 6], g[o + 7]), wz(g[o + 6], g[o + 7]), g[o + 8], g[o + 11],
+                    layout.colors[glyph]);
+        }
+    }
+
+    private void emitDynamicGroup(boolean sneaking, boolean faint, QuadRenderer.Mode mode) {
+        for (int index = 0; index < queuedCount; index++) {
+            QueuedLabel entry = queued.get(index);
+            if (entry.sneaking != sneaking || !entry.tag.dynamic) {
+                continue;
+            }
+            originX = entry.x;
+            originY = entry.y;
+            originZ = entry.z;
+            live(entry.text, entry.left, entry.textY, faint ? FAINT : 0xFFFFFFFF, mode);
+        }
     }
 
     private float wx(float px, float py) {

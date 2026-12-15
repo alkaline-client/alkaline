@@ -1,6 +1,7 @@
 package alkaline.renderer.vulkan.resource;
 
 import alkaline.platform.sdl.SdlWindow;
+import alkaline.renderer.vulkan.GpuInfo;
 import alkaline.renderer.vulkan.QueueFamilies;
 import alkaline.renderer.vulkan.VulkanApiSupport;
 import java.nio.ByteBuffer;
@@ -8,6 +9,7 @@ import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK;
@@ -23,6 +25,7 @@ import org.lwjgl.vulkan.VkInstance;
 import org.lwjgl.vulkan.VkInstanceCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan13Features;
@@ -97,6 +100,41 @@ final class VulkanDeviceContext implements AutoCloseable {
     private boolean hostImageCopy;
     private boolean depthClamp;
     private boolean fragmentStores;
+    private GpuInfo gpuInfo;
+
+    static final class CachedDeviceMemory {
+        final int memoryTypeCount;
+        final int[] memoryTypeFlags;
+        final long nonCoherentAtomSize;
+
+        private CachedDeviceMemory(int memoryTypeCount, int[] memoryTypeFlags, long nonCoherentAtomSize) {
+            this.memoryTypeCount = memoryTypeCount;
+            this.memoryTypeFlags = memoryTypeFlags;
+            this.nonCoherentAtomSize = nonCoherentAtomSize;
+        }
+
+        static CachedDeviceMemory query(VkPhysicalDevice physicalDevice) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.malloc(stack);
+                org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties(physicalDevice, memProps);
+                int count = memProps.memoryTypeCount();
+                int[] flags = new int[count];
+                for (int i = 0; i < count; i++) {
+                    flags[i] = memProps.memoryTypes(i).propertyFlags();
+                }
+                VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.malloc(stack);
+                vkGetPhysicalDeviceProperties(physicalDevice, props);
+                return new CachedDeviceMemory(count, flags, props.limits().nonCoherentAtomSize());
+            }
+        }
+    }
+
+    private static final ConcurrentHashMap<Long, CachedDeviceMemory> DEVICE_MEMORY_CACHE = new ConcurrentHashMap<>();
+
+    static CachedDeviceMemory cachedMemory(VkPhysicalDevice physicalDevice, VkDevice device) {
+        CachedDeviceMemory cached = DEVICE_MEMORY_CACHE.get(device.address());
+        return cached != null ? cached : CachedDeviceMemory.query(physicalDevice);
+    }
 
     private final boolean validation;
 
@@ -121,6 +159,7 @@ final class VulkanDeviceContext implements AutoCloseable {
 
     VkInstance instance() { return instance; }
     VkPhysicalDevice physicalDevice() { return physicalDevice; }
+    GpuInfo gpuInfo() { return gpuInfo; }
 
     /** Whether the depthClamp feature is enabled (pipelines may clamp depth instead of clipping it). */
     boolean depthClamp() { return depthClamp; }
@@ -171,6 +210,7 @@ final class VulkanDeviceContext implements AutoCloseable {
                 vkDestroyCommandPool(device, commandPool, null);
                 commandPool = 0;
             }
+            DEVICE_MEMORY_CACHE.remove(device.address());
             vkDestroyDevice(device, null);
             device = null;
         }
@@ -257,6 +297,12 @@ final class VulkanDeviceContext implements AutoCloseable {
             PointerBuffer handles = stack.mallocPointer(count.get(0));
             requireSuccess(vkEnumeratePhysicalDevices(instance, count, handles), "vkEnumeratePhysicalDevices");
             String lastFailure = "No physical device satisfies Vulkan 1.3, dynamic rendering, queues, and swapchain requirements.";
+            VkPhysicalDevice bestCandidate = null;
+            int bestRank = -1;
+            long bestVram = -1L;
+            int bestDepthFormat = 0;
+            QueueFamilies bestQueues = null;
+            GpuInfo bestGpuInfo = null;
             for (int index = 0; index < count.get(0); index++) {
                 try (MemoryStack candidateStack = MemoryStack.stackPush()) {
                     VkPhysicalDevice candidate = new VkPhysicalDevice(handles.get(index), instance);
@@ -305,29 +351,113 @@ final class VulkanDeviceContext implements AutoCloseable {
                         lastFailure = properties.deviceNameString() + " cannot present to the SDL surface.";
                         continue;
                     }
-                    physicalDevice = candidate;
-                    depthFormat = candidateDepth;
-                    // Optional: many draws per indirect call, each with its own first instance (the world
-                    // renderer's per-section data). Without them the renderer issues direct draws instead.
-                    multiDrawIndirect = features.features().multiDrawIndirect()
-                            && features.features().drawIndirectFirstInstance();
-                    // Optional: UNORM views of the sRGB swapchain, so the glint blends as vanilla's does.
-                    swapchainMutableFormat = hasExtension(candidate, MUTABLE_FORMAT_EXTENSION);
-                    // Optional: waiting for a present to reach the screen paces V-Sync to the display.
-                    presentWait = supportsPresentWait(candidate, candidateStack);
-                    // Optional: the sky draws at exactly the far plane, after the terrain (WorldRenderer).
-                    depthClamp = features.features().depthClamp();
-                    // Optional: section occlusion culling marks visible boxes from a fragment shader (WorldRenderer).
-                    fragmentStores = features.features().fragmentStoresAndAtomics();
-                    // Optional, Vulkan 1.4 only: textures written from the CPU without a queue round trip.
-                    hostImageCopy = supportsHostImageCopy(candidate, properties.apiVersion(), candidateStack);
-                    graphicsFamily = queues.graphics();
-                    presentFamily = queues.present();
-                    return;
+                    GpuInfo.DeviceType deviceType = classifyDeviceType(properties.deviceType());
+                    int rank = deviceRank(deviceType);
+                    VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.malloc(candidateStack);
+                    org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties(candidate, memProps);
+                    int heapCount = memProps.memoryHeapCount();
+                    boolean[] heapHostVisible = new boolean[heapCount];
+                    int typeCount = memProps.memoryTypeCount();
+                    for (int t = 0; t < typeCount; t++) {
+                        if ((memProps.memoryTypes(t).propertyFlags() & org.lwjgl.vulkan.VK10.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+                            int heapIndex = memProps.memoryTypes(t).heapIndex();
+                            if (heapIndex >= 0 && heapIndex < heapCount) {
+                                heapHostVisible[heapIndex] = true;
+                            }
+                        }
+                    }
+                    long deviceLocalBytes = 0L;
+                    long hostVisibleBytes = 0L;
+                    int deviceLocalHeaps = 0;
+                    boolean allDeviceLocalHostVisible = true;
+                    for (int h = 0; h < heapCount; h++) {
+                        long size = memProps.memoryHeaps(h).size();
+                        if ((memProps.memoryHeaps(h).flags() & org.lwjgl.vulkan.VK10.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                            deviceLocalBytes += size;
+                            deviceLocalHeaps++;
+                            if (!heapHostVisible[h]) {
+                                allDeviceLocalHostVisible = false;
+                            }
+                        }
+                        if (heapHostVisible[h]) {
+                            hostVisibleBytes += size;
+                        }
+                    }
+                    boolean unified = deviceType == GpuInfo.DeviceType.INTEGRATED
+                            || (deviceLocalHeaps > 0 && allDeviceLocalHostVisible);
+                    if (rank > bestRank || (rank == bestRank && deviceLocalBytes > bestVram)) {
+                        boolean candMultiDrawIndirect = features.features().multiDrawIndirect()
+                                && features.features().drawIndirectFirstInstance();
+                        boolean candSwapchainMutableFormat = hasExtension(candidate, MUTABLE_FORMAT_EXTENSION);
+                        boolean candPresentWait = supportsPresentWait(candidate, candidateStack);
+                        boolean candDepthClamp = features.features().depthClamp();
+                        boolean candFragmentStores = features.features().fragmentStoresAndAtomics();
+                        boolean candHostImageCopy = supportsHostImageCopy(candidate, properties.apiVersion(), candidateStack);
+                        bestCandidate = candidate;
+                        bestRank = rank;
+                        bestVram = deviceLocalBytes;
+                        bestDepthFormat = candidateDepth;
+                        bestQueues = queues;
+                        bestGpuInfo = new GpuInfo(
+                                properties.deviceNameString(),
+                                deviceType,
+                                properties.vendorID(),
+                                properties.deviceID(),
+                                properties.apiVersion(),
+                                deviceLocalBytes,
+                                hostVisibleBytes,
+                                unified,
+                                candMultiDrawIndirect,
+                                candFragmentStores,
+                                candDepthClamp,
+                                candHostImageCopy,
+                                candPresentWait,
+                                candSwapchainMutableFormat);
+                    }
                 }
             }
-            throw new IllegalStateException(lastFailure);
+            if (bestCandidate == null) {
+                throw new IllegalStateException(lastFailure);
+            }
+            physicalDevice = bestCandidate;
+            depthFormat = bestDepthFormat;
+            gpuInfo = bestGpuInfo;
+            // Optional: many draws per indirect call, each with its own first instance (the world
+            // renderer's per-section data). Without them the renderer issues direct draws instead.
+            multiDrawIndirect = bestGpuInfo.multiDrawIndirect();
+            // Optional: UNORM views of the sRGB swapchain, so the glint blends as vanilla's does.
+            swapchainMutableFormat = bestGpuInfo.swapchainMutableFormat();
+            // Optional: waiting for a present to reach the screen paces V-Sync to the display.
+            presentWait = bestGpuInfo.presentWait();
+            // Optional: the sky draws at exactly the far plane, after the terrain (WorldRenderer).
+            depthClamp = bestGpuInfo.depthClamp();
+            // Optional: section occlusion culling marks visible boxes from a fragment shader (WorldRenderer).
+            fragmentStores = bestGpuInfo.fragmentStores();
+            // Optional, Vulkan 1.4 only: textures written from the CPU without a queue round trip.
+            hostImageCopy = bestGpuInfo.hostImageCopy();
+            graphicsFamily = bestQueues.graphics();
+            presentFamily = bestQueues.present();
         }
+    }
+
+    private static GpuInfo.DeviceType classifyDeviceType(int vkDeviceType) {
+        return switch (vkDeviceType) {
+            case org.lwjgl.vulkan.VK10.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU -> GpuInfo.DeviceType.DISCRETE;
+            case org.lwjgl.vulkan.VK10.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU -> GpuInfo.DeviceType.INTEGRATED;
+            case org.lwjgl.vulkan.VK10.VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU -> GpuInfo.DeviceType.VIRTUAL;
+            case org.lwjgl.vulkan.VK10.VK_PHYSICAL_DEVICE_TYPE_CPU -> GpuInfo.DeviceType.CPU;
+            default -> GpuInfo.DeviceType.OTHER;
+        };
+    }
+
+    private static int deviceRank(GpuInfo.DeviceType type) {
+        return switch (type) {
+            case DISCRETE -> 4;
+            case INTEGRATED -> 3;
+            case VIRTUAL -> 2;
+            case CPU -> 1;
+            case OTHER -> 0;
+        };
     }
 
     private QueueFamilies findQueueFamilies(VkPhysicalDevice candidate, MemoryStack stack) {
@@ -570,6 +700,7 @@ final class VulkanDeviceContext implements AutoCloseable {
             PointerBuffer address = stack.mallocPointer(1);
             requireSuccess(vkCreateDevice(physicalDevice, create, null, address), "vkCreateDevice");
             device = new VkDevice(address.get(0), physicalDevice, create);
+            DEVICE_MEMORY_CACHE.put(device.address(), CachedDeviceMemory.query(physicalDevice));
             PointerBuffer graphics = stack.mallocPointer(1);
             vkGetDeviceQueue(device, graphicsFamily, 0, graphics);
             graphicsQueue = new VkQueue(graphics.get(0), device);

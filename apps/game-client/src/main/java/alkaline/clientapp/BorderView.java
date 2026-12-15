@@ -63,21 +63,34 @@ final class BorderView implements AutoCloseable {
     void drawWall(VulkanFrame frame, float[] viewProjection, WorldBorder border, int renderDistance, double cameraX,
                   double cameraY, double cameraZ, double feetX, double feetZ, double playerX, double playerZ,
                   long millis) {
+        drawWall(frame, viewProjection, border.minX(), border.maxX(), border.minZ(), border.maxZ(),
+                border.status().color(), border.closestDistance(playerX, playerZ), renderDistance,
+                cameraX, cameraY, cameraZ, feetX, feetZ, playerX, playerZ, millis);
+    }
+
+    void drawWall(VulkanFrame frame, float[] viewProjection,
+                  alkaline.protocol.modern.ModernWorldBorder border, int renderDistance, double cameraX,
+                  double cameraY, double cameraZ, double feetX, double feetZ, double playerX, double playerZ,
+                  long millis) {
+        drawWall(frame, viewProjection, border.minX(), border.maxX(), border.minZ(), border.maxZ(),
+                border.color(), border.closestDistance(playerX, playerZ), renderDistance,
+                cameraX, cameraY, cameraZ, feetX, feetZ, playerX, playerZ, millis);
+    }
+
+    private void drawWall(VulkanFrame frame, float[] viewProjection, double minX, double maxX, double minZ,
+                          double maxZ, int rgb, double closest, int renderDistance, double cameraX,
+                          double cameraY, double cameraZ, double feetX, double feetZ, double playerX, double playerZ,
+                          long millis) {
         if (forcefield == null) {
             return;
         }
         double range = renderDistance * 16;
-        double minX = border.minX();
-        double maxX = border.maxX();
-        double minZ = border.minZ();
-        double maxZ = border.maxZ();
         if (!(playerX >= maxX - range || playerX <= minX + range || playerZ >= maxZ - range
                 || playerZ <= minZ + range)) {
             return;
         }
-        double fade = 1.0 - border.closestDistance(playerX, playerZ) / range;
+        double fade = Math.max(0.0, 1.0 - closest / range);
         fade = Math.pow(fade, 4.0);
-        int rgb = border.status().color();
         int argb = Math.min(255, Math.max(0, (int) Math.round(fade * 255.0))) << 24 | rgb;
         float scroll = (float) (millis % 3000L) / 3000.0F;
         quads.begin(frame, viewProjection);
